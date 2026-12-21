@@ -3,7 +3,7 @@
 # WiseSip
 
 **A video SIP SDK in Rust, built for intercom and calling apps.**
-No PJSIP, no Baresip, no libre: one Rust Core owns every layer, from the sockets up,
+One Rust Core runs the whole call, from SIP signalling to H.264 video,
 behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 
 [![Licence: AGPL-3.0 or commercial](https://img.shields.io/badge/licence-AGPL--3.0%20%7C%20commercial-blue)](#licence)
@@ -14,11 +14,16 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 
 </div>
 
+> **Status: pre-1.0.** Voice and video calls, several accounts and encrypted chat work today, tested against
+> Asterisk. Media is still plain RTP (no SRTP) and there is no STUN, TURN or ICE yet, and the SDKs are built from
+> this checkout rather than installed from a registry. See the [roadmap](#roadmap).
+
 ## Why WiseSip
 
-- **Every layer is ours.** SIP parser, transactions, dialogs, digest auth, SDP offer/answer, RTP/RTCP, the jitter
+- **The call stack is ours.** SIP parser, transactions, dialogs, digest auth, SDP offer/answer, RTP/RTCP, the jitter
   buffer and an H.264 encoder and decoder are written in Rust in this repository. No legacy C SIP stack to patch,
-  audit or license around.
+  audit or license around. The only third-party crypto sits behind plugin traits: rustls for TLS and vodozemac for
+  end-to-end encrypted chat. The rest are general-purpose runtime crates such as tokio.
 - **One Core, every platform.** The same Core runs behind one C ABI ([`wisesip.h`](crates/wisesip-abi/include/wisesip.h)),
   so iOS, macOS, Android, .NET and Python apps get the same calls, the same events and the same fixes.
 - **Native, idiomatic SDKs.** `async`/`await` and SwiftUI views on Apple platforms, coroutines and Compose on Android,
@@ -28,9 +33,11 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 
 ## Features
 
-- **Signalling:** SIP over UDP, TCP and TLS, digest authentication, registration, session timers, SIP MESSAGE.
+- **Signalling:** SIP over UDP, TCP and TLS, digest authentication, registration, session timers.
 - **Video:** our own H.264 Constrained Baseline encoder and decoder, RTCP PLI/FIR picture-loss recovery, camera on/off.
 - **Voice:** G.711, DTMF (RFC 4733 telephone events), mute, hold and resume, call statistics.
+- **Chat:** text over SIP MESSAGE, with optional end-to-end encryption (Olm), in the Swift, Kotlin and Expo SDKs
+  ([ADR 0010](docs/adr/0010-sip-messaging-and-e2e.md)).
 - **Several accounts at once:** one `Phone` per account under an `Accounts` type, call waiting, and a Core audio
   Bridge that merges calls into a conference and splits them again ([details](docs/multi-account.md)).
 - **System call UI and wake-up:** CallKit (`WiseSipCallKit`), Android Telecom (`wisesip-telecom`), and a push
@@ -46,7 +53,7 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 | .NET 10 | C#: `WiseSip`, `WiseSip.Windows` | local NuGet package | [platforms/dotnet](platforms/dotnet/README.md) |
 | Python 3.11+ | `wisesip` (asyncio) | wheel built from this repository | [platforms/python](platforms/python/README.md) |
 | React Native | Expo Module `wisesip-expo` (iOS and Android); samples: softphone and messenger | `platforms/expo/wisesip-expo` | [platforms/expo](platforms/expo/README.md) |
-| macOS, Linux | `wisesip` CLI | `cargo build -p wisesip-cli` | [docs/tls.md](docs/tls.md) |
+| macOS, Linux | `wisesip` CLI | `cargo build -p wisesip-cli` | [example in docs/tls.md](docs/tls.md) |
 
 The SDKs are not published to public package registries yet: build them from this checkout.
 `scripts/pack-sdks.sh` packs the Apple, Android, Expo and Python SDKs; the .NET package comes from `dotnet pack`
@@ -60,6 +67,9 @@ Needs macOS 14, Xcode with Swift 6, Rust stable and Docker.
 scripts/run-pbx.sh                             # Asterisk test PBX in Docker, port 5070
 scripts/run-macos-sample.sh --pair --auto-call # two macOS demo apps, 1001 and 1003, call each other
 ```
+
+Two demo windows open; 1001 calls 1003, which answers by itself, with a synthetic camera picture and tone on both
+sides, so no camera or microphone is needed.
 
 To call the Expo sample on the iOS Simulator instead, as in the GIF above, follow the [demo runbook](docs/demo-runbook.md).
 
@@ -78,7 +88,10 @@ struct PhoneView: View {
         Button("Call 1003") { _ = try? phone?.startCall(to: "1003") }
             .sheet(item: Binding(get: { phone?.activeCall }, set: { _ in })) { CallView($0) }
             .sheet(item: Binding(get: { phone?.incomingCall }, set: { _ in })) { IncomingCallView($0) }
-            .task { phone = try? await Phone.register(.init(user: "1001", password: "test1001", domain: "127.0.0.1", port: 5070)) }
+            .task {
+                phone = try? await Phone.register(
+                    .init(user: "1001", password: "test1001", domain: "127.0.0.1", port: 5070))
+            }
     }
 }
 ```
@@ -159,6 +172,16 @@ flowchart TB
 
 Design decisions are recorded in [`docs/adr/`](docs/adr/) and the vocabulary in [CONTEXT.md](CONTEXT.md).
 
+## Build and test
+
+```bash
+cargo test --workspace   # the Core's tests
+scripts/verify-mvp.sh    # the full gate: real video calls through the test PBX (needs Docker)
+```
+
+Each SDK and sample has its own gate in `scripts/verify-*.sh`; the call scenarios that the Swift, Kotlin, C# and Python SDKs all play
+are in [conformance/](conformance/README.md) (its chat scenarios run on Swift and Kotlin only).
+
 ## Documentation
 
 - [The Swift SDK](docs/swift-sdk.md)
@@ -182,7 +205,7 @@ Not in the Core yet, planned for v1:
 - **Call transfer:** blind and attended (REFER).
 - **More platforms:** a Web SDK (wasm Core for signalling, browser WebRTC for media, [ADR 0003](docs/adr/0003-web-uses-browser-webrtc.md)),
   and Windows verified on real devices.
-- **Interop:** FreeSWITCH and browsers (JsSIP), beyond the Asterisk and baresip (SipSdk `sip_cli`) interop tested today.
+- **Interop:** FreeSWITCH and browsers (JsSIP). Tested today: Asterisk.
 - **Packages:** SDKs published to Swift Package Manager, Maven, NuGet, PyPI and npm.
 
 ## Licence
