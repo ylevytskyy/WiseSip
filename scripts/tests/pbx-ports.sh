@@ -19,10 +19,10 @@ check() {  # <name> <expected> <actual>
 
 # Lines as `lsof -nP -iUDP` prints them on macOS.
 LSOF_ALL='COMMAND     PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
-com.docke 34983 lion  161u  IPv6 0xc4a4db0339d8f0cb      0t0  UDP *:10140
-com.docke 34983 lion  162u  IPv6 0xc4a4db0339d8f0cc      0t0  UDP *:10141
-com.docke 34983 lion  163u  IPv6 0xc4a4db0339d8f0cd      0t0  UDP *:10142
-com.docke 34983 lion  164u  IPv6 0xc4a4db0339d8f0ce      0t0  UDP *:5070'
+com.docke 34983 user  161u  IPv6 0xc4a4db0339d8f0cb      0t0  UDP *:10140
+com.docke 34983 user  162u  IPv6 0xc4a4db0339d8f0cc      0t0  UDP *:10141
+com.docke 34983 user  163u  IPv6 0xc4a4db0339d8f0cd      0t0  UDP *:10142
+com.docke 34983 user  164u  IPv6 0xc4a4db0339d8f0ce      0t0  UDP *:5070'
 
 check "every published port held: nothing missing" "" \
   "$(missing_ports "5070 10140 10141 10142" <<<"$LSOF_ALL")"
@@ -34,21 +34,21 @@ check "several missing ports are named in ascending order, once each" "10128 101
   "$(missing_ports "10188 10140 10176 10128 10176" <<<"$LSOF_ALL")"
 
 check "a port held only as the remote end of a socket does not count" "10150" \
-  "$(missing_ports "10150" <<<'com.docke 1 lion 3u IPv4 0x1 0t0 UDP 127.0.0.1:50000->127.0.0.1:10150')"
+  "$(missing_ports "10150" <<<'com.docke 1 user 3u IPv4 0x1 0t0 UDP 127.0.0.1:50000->127.0.0.1:10150')"
 
 check "a held port that is a prefix of a published one does not count" "10101" \
-  "$(missing_ports "10101" <<<'com.docke 1 lion 3u IPv4 0x1 0t0 UDP *:1010')"
+  "$(missing_ports "10101" <<<'com.docke 1 user 3u IPv4 0x1 0t0 UDP *:1010')"
 
 check "no lsof output: every published port is missing" "10100 10101" \
   "$(missing_ports "10100 10101" </dev/null)"
 
 check "a socket bound to a loopback address only does not count (Docker's listener binds every address)" "10128 10140" \
-  "$(missing_ports "10128 10140" <<<'foo 1 lion 3u IPv6 0x1 0t0 UDP [::1]:10128
-foo 1 lion 4u IPv4 0x2 0t0 UDP 127.0.0.1:10140')"
+  "$(missing_ports "10128 10140" <<<'foo 1 user 3u IPv6 0x1 0t0 UDP [::1]:10128
+foo 1 user 4u IPv4 0x2 0t0 UDP 127.0.0.1:10140')"
 
 check "listeners on 0.0.0.0 and [::] count" "" \
-  "$(missing_ports "10150 10151" <<<'com.docke 1 lion 3u IPv4 0x1 0t0 UDP 0.0.0.0:10150
-com.docke 1 lion 4u IPv6 0x2 0t0 UDP [::]:10151')"
+  "$(missing_ports "10150 10151" <<<'com.docke 1 user 3u IPv4 0x1 0t0 UDP 0.0.0.0:10150
+com.docke 1 user 4u IPv6 0x2 0t0 UDP [::]:10151')"
 
 check "the published UDP ports are read from docker port's lines, TCP and duplicates left out" "5070 10100 10101" \
   "$(published_udp_ports <<<'5070/udp -> 0.0.0.0:5070
