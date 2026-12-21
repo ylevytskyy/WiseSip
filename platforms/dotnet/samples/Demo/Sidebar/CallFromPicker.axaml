@@ -1,0 +1,26 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Sidebar.CallFromPicker"
+             x:DataType="m:PhoneModelObserver">
+  <!-- Swift DialerView Picker (Dialer.tsx): "Call from" and the account chosen, and under it the list of accounts while it is open. -->
+  <StackPanel Spacing="12">
+    <Grid ColumnDefinitions="Auto,*">
+      <d:AppText Text="{d:T dialerFromAccount}" Size="10" Tone="Secondary" VerticalAlignment="Center" Margin="0,0,8,0" />
+      <d:PressableScale x:Name="Chosen" Grid.Column="1" VerticalAlignment="Center" MinHeight="20" CornerRadius="5" Background="#57585E"
+                        Padding="8,0,4,2" AutomationProperties.Name="{d:T dialerFromAccount}">
+        <Grid ColumnDefinitions="*,Auto">
+          <d:AppText x:Name="ChosenLabel" Size="13" Weight="Semibold" Lines="1" Foreground="White" VerticalAlignment="Center" />
+          <d:Icon Grid.Column="1" Symbol="chevron.up.chevron.down" Size="11" VerticalAlignment="Center" />
+        </Grid>
+      </d:PressableScale>
+    </Grid>
+    <Grid x:Name="List" AutomationProperties.AutomationId="dial-from-list" IsVisible="False">
+      <Border x:Name="ListFill" CornerRadius="8" />
+      <StackPanel x:Name="ListRows" Margin="1,5" />
+      <!-- The border is its own layer over the fill, as CSS paints it (Avalonia's own border stops the fill half way in). -->
+      <Border x:Name="ListOutline" CornerRadius="8" BorderThickness="1" IsHitTestVisible="False" />
+    </Grid>
+  </StackPanel>
+</UserControl>

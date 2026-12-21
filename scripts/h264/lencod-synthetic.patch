@@ -1,0 +1,181 @@
+diff --color -ru jm-a/source/app/lencod/configfile.h jm-b/source/app/lencod/configfile.h
+--- jm-a/source/app/lencod/configfile.h	2023-04-20 01:05:17
++++ jm-b/source/app/lencod/configfile.h	2026-11-16 11:38:17
+@@ -90,6 +90,9 @@
+     {"TraceFile",                &cfgparams.TraceFile,                    1,   0.0,                       0,  0.0,              0.0,             FILE_NAME_SIZE, },
+     {"StatsFile",                &cfgparams.StatsFile,                    1,   0.0,                       0,  0.0,              0.0,             FILE_NAME_SIZE, },
+     {"DisposableP",              &cfgparams.DisposableP,                  0,   0.0,                       1,  0.0,              1.0,                             },
++    {"SyntheticMmco5Period",     &cfgparams.SyntheticMmco5Period,         0,   0.0,                       1,  0.0,              1000.0,                          },
++    {"SyntheticMmco6Period",     &cfgparams.SyntheticMmco6Period,         0,   0.0,                       1,  0.0,              1000.0,                          },
++    {"SyntheticFrameNumGapAt",   &cfgparams.SyntheticFrameNumGapAt,       0,   0.0,                       1,  0.0,              1000.0,                          },
+     {"SetFirstAsLongTerm",       &cfgparams.SetFirstAsLongTerm,           0,   0.0,                       1,  0.0,              1.0,                             },
+     {"MultiSourceData",          &cfgparams.MultiSourceData,              0,   0.0,                       0,  0.0,              2.0,                             },
+     {"InputFile3",               &cfgparams.input_file3.fname,            1,   0.0,                       0,  0.0,              0.0,             FILE_NAME_SIZE, },
+diff --color -ru jm-a/source/app/lencod/lencod.c jm-b/source/app/lencod/lencod.c
+--- jm-a/source/app/lencod/lencod.c	2023-04-20 01:05:17
++++ jm-b/source/app/lencod/lencod.c	2026-11-16 11:38:17
+@@ -682,6 +682,12 @@
+     p_Vid->p_CurrEncodePar->frame_num++;
+     p_Vid->p_CurrEncodePar->frame_num %= p_Vid->max_frame_num;
+   }
++  if (p_Vid->p_Inp->SyntheticFrameNumGapAt != 0 && p_Vid->number == p_Vid->p_Inp->SyntheticFrameNumGapAt)
++  {
++    // WiseSip: skip one frame_num value (gap)
++    p_Vid->p_CurrEncodePar->frame_num++;
++    p_Vid->p_CurrEncodePar->frame_num %= p_Vid->max_frame_num;
++  }
+   p_Vid->frame_num = p_Vid->p_CurrEncodePar->frame_num;
+ 
+   //set bitdepth info;
+@@ -990,6 +996,14 @@
+     }
+ 
+     p_Vid->p_CurrEncodePar->last_ref_idc = p_Vid->nal_reference_idc ? 1 : 0;
++
++    if (p_Vid->last_has_mmco_5)
++    {
++      // WiseSip: after MMCO 5 the picture counts as frame_num 0 and picture order restarts at it
++      p_Vid->p_CurrEncodePar->frame_num = 0;
++      p_Vid->last_mmco_5_code_order = p_Vid->curr_frm_idx;
++      p_Vid->last_mmco_5_disp_order = p_Vid->frame_no;
++    }
+ 
+     // if key frame is encoded, encode one redundant frame
+     if (p_Inp->redundant_pic_flag && p_Vid->key_frame)
+diff --color -ru jm-a/source/app/lencod/mmco.c jm-b/source/app/lencod/mmco.c
+--- jm-a/source/app/lencod/mmco.c	2023-04-20 01:05:17
++++ jm-b/source/app/lencod/mmco.c	2026-11-16 11:38:30
+@@ -53,6 +53,62 @@
+   }
+ }
+ 
++
++/*!
++ ************************************************************************
++ * \brief
++ *    WiseSip: queue MMCO 5, or MMCO 4 + 6 (preceded by MMCO 1 on the oldest
++ *    short-term frame when the reference buffer is full), for the current picture.
++ ************************************************************************
++ */
++static DecRefPicMarking_t *mmco_node(int operation, DecRefPicMarking_t *next)
++{
++  DecRefPicMarking_t *node = (DecRefPicMarking_t*) calloc (1, sizeof (DecRefPicMarking_t));
++  if (node == NULL)
++    no_mem_exit("mmco_synthetic: node");
++  node->memory_management_control_operation = operation;
++  node->Next = next;
++  return node;
++}
++
++void mmco_synthetic(DecodedPictureBuffer *p_Dpb, int current_pic_num, int kind)
++{
++  VideoParameters *p_Vid = p_Dpb->p_Vid;
++  DecRefPicMarking_t *list = mmco_node(0, NULL);
++
++  if (kind == 5)
++  {
++    list = mmco_node(5, list);
++  }
++  else
++  {
++    DecRefPicMarking_t *six = mmco_node(6, list);
++    DecRefPicMarking_t *four = mmco_node(4, six);
++    unsigned i;
++    int oldest = 0, have_oldest = 0;
++    six->long_term_frame_idx = 0;
++    four->max_long_term_frame_idx_plus1 = 1;
++    list = four;
++    if (p_Dpb->ltref_frames_in_buffer == 0 && p_Dpb->ref_frames_in_buffer >= p_Vid->active_sps->num_ref_frames)
++    {
++      for (i = 0; i < p_Dpb->ref_frames_in_buffer; i++)
++      {
++        if (!p_Dpb->fs_ref[i]->is_long_term && (!have_oldest || p_Dpb->fs_ref[i]->frame->pic_num < oldest))
++        {
++          oldest = p_Dpb->fs_ref[i]->frame->pic_num;
++          have_oldest = 1;
++        }
++      }
++      if (have_oldest)
++      {
++        list = mmco_node(1, four);
++        list->difference_of_pic_nums_minus1 = current_pic_num - oldest - 1;
++      }
++    }
++  }
++  p_Vid->dec_ref_pic_marking_buffer = list;
++}
++
+ #if HM50_LIKE_MMCO
+ void hm50_ref_management_frame_pic(DecodedPictureBuffer *p_Dpb, int current_pic_num)
+ {
+diff --color -ru jm-a/source/app/lencod/mmco.h jm-b/source/app/lencod/mmco.h
+--- jm-a/source/app/lencod/mmco.h	2023-04-20 01:05:17
++++ jm-b/source/app/lencod/mmco.h	2026-11-16 11:38:30
+@@ -16,6 +16,7 @@
+ #define _MMCO_H_
+ 
+ extern void mmco_long_term(VideoParameters *p_Vid, int current_pic_num);
++extern void mmco_synthetic(DecodedPictureBuffer *p_Dpb, int current_pic_num, int kind);
+ extern void poc_based_ref_management_frame_pic(DecodedPictureBuffer *p_Dpb, int current_pic_num);
+ #if CRA
+ extern void cra_ref_management_frame_pic(DecodedPictureBuffer *p_Dpb, int current_pic_num);
+diff --color -ru jm-a/source/app/lencod/params.h jm-b/source/app/lencod/params.h
+--- jm-a/source/app/lencod/params.h	2023-04-20 01:05:17
++++ jm-b/source/app/lencod/params.h	2026-11-16 11:38:17
+@@ -63,6 +63,9 @@
+   int slice_mode;                       //!< Indicate what algorithm to use for setting slices
+   int slice_argument;                   //!< Argument to the specified slice algorithm
+   int UseConstrainedIntraPred;          //!< 0: Inter MB pixels are allowed for intra prediction 1: Not allowed
++  int  SyntheticMmco5Period;            //!< WiseSip: every Nth coded reference picture carries MMCO 5 (0: never)
++  int  SyntheticMmco6Period;            //!< WiseSip: every Nth coded reference picture carries MMCO 4 + MMCO 6 (0: never)
++  int  SyntheticFrameNumGapAt;          //!< WiseSip: coded picture index that skips one frame_num value; also sets gaps_in_frame_num_value_allowed_flag (0: never)
+   int  SetFirstAsLongTerm;              //!< Support for temporal considerations for CB plus encoding
+   int  infile_header;                   //!< If input file has a header set this to the length of the header
+   int  MultiSourceData;
+diff --color -ru jm-a/source/app/lencod/parset.c jm-b/source/app/lencod/parset.c
+--- jm-a/source/app/lencod/parset.c	2023-04-20 01:05:17
++++ jm-b/source/app/lencod/parset.c	2026-11-16 11:38:17
+@@ -286,7 +286,7 @@
+ 
+   // needs to be set according to profile
+   sps->constrained_set0_flag = FALSE;
+-  sps->constrained_set1_flag = FALSE;
++  sps->constrained_set1_flag = (Boolean) (sps->profile_idc == 66); // WiseSip: Constrained Baseline (no B, no CABAC, frame coding only)
+   sps->constrained_set2_flag = FALSE;
+ 
+   if ( (sps->level_idc == 9) && !is_FREXT_profile(sps->profile_idc) ) // Level 1.b
+@@ -336,7 +336,7 @@
+   sps->num_ref_frames = (unsigned char) p_Inp->num_ref_frames;
+ 
+   //required_frame_num_update_behaviour_flag hardcoded to zero
+-  sps->gaps_in_frame_num_value_allowed_flag = FALSE;    // double check
++  sps->gaps_in_frame_num_value_allowed_flag = (Boolean) (p_Inp->SyntheticFrameNumGapAt != 0);
+ 
+   sps->frame_mbs_only_flag = (Boolean) !(p_Inp->PicInterlace || p_Inp->MbInterlace);
+ 
+diff --color -ru jm-a/source/app/lencod/slice.c jm-b/source/app/lencod/slice.c
+--- jm-a/source/app/lencod/slice.c	2023-04-20 01:05:17
++++ jm-b/source/app/lencod/slice.c	2026-11-16 11:38:17
+@@ -1488,8 +1488,21 @@
+   }
+ #endif
+ 
++  // WiseSip: MMCO 5 / MMCO 4 + 6 on every Nth coded reference picture
++  if (p_Vid->nal_reference_idc && !p_Vid->currentPicture->idr_flag && p_Vid->structure == FRAME && p_Vid->dec_ref_pic_marking_buffer == NULL)
++  {
++    if (p_Inp->SyntheticMmco5Period && p_Vid->number > 0 && p_Vid->number % p_Inp->SyntheticMmco5Period == 0)
++      mmco_synthetic(p_Dpb, p_Vid->frame_num, 5);
++    else if (p_Inp->SyntheticMmco6Period && p_Vid->number > 0 && p_Vid->number % p_Inp->SyntheticMmco6Period == 0)
++      mmco_synthetic(p_Dpb, p_Vid->frame_num, 6);
++  }
++
+   //Perform memory management based on poc distances  
+-  if (p_Inp->SetFirstAsLongTerm && p_Vid->number == 0)
++  if (p_Vid->dec_ref_pic_marking_buffer != NULL)
++  {
++    // already set above
++  }
++  else if (p_Inp->SetFirstAsLongTerm && p_Vid->number == 0)
+   {
+     mmco_long_term(p_Vid, p_Vid->number);
+   }

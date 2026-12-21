@@ -1,0 +1,3 @@
+# 0008 — Several accounts: one Phone each, plus a Core Bridge for conferences
+
+Several SIP accounts run as one `Phone` per account, each with its own socket and registration, collected by an `Accounts` type in every Platform SDK; audio for concurrent calls goes through one shared Core `Bridge` (the only mixer, written once in Rust) that owns the device audio and joins merged calls into a conference. One `Phone` holding N registrations on one transport (the PJSIP/baresip model) lost: it changes the Core driver, every ABI event and every binding, and pays off only for dozens of accounts or a provider that needs one source port; revisit if either appears.

@@ -1,0 +1,935 @@
+//! Account-level operations on top of the [`Driver`]: REGISTER here, calls in `call.rs`.
+
+use crate::driver::{Driver, TxError};
+use std::{
+    collections::hash_map::RandomState,
+    fmt,
+    hash::{BuildHasher, Hash, Hasher},
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use wisesip_sip::digest::has_control_char;
+use wisesip_sip::registration::{Registration, RegistrationConfig, RegistrationEvent};
+use wisesip_sip::{Request, Response};
+
+/// Lifetime requested in REGISTER, in seconds.
+const REQUESTED_EXPIRES: u32 = 3600;
+
+/// How often a UDP registration sends its keep-alive datagram.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How the account reaches its registrar. It has to be the transport of the driver the
+/// account is used on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Udp,
+    Tcp,
+    Tls,
+}
+
+#[derive(Clone)]
+pub struct Account {
+    pub user: String,
+    pub password: String,
+    pub domain: String,
+    pub port: u16,
+    pub transport: Transport,
+    /// Where every request goes instead of `domain` and `port`: `"host:port"`, or `"host"`
+    /// for port 5060 (5061 over TLS). `None` sends them to `domain`.
+    pub outbound_proxy: Option<String>,
+}
+
+impl Account {
+    /// The host and port requests are sent to.
+    pub fn server(&self) -> (String, u16) {
+        let default_port = if self.transport == Transport::Tls {
+            5061
+        } else {
+            5060
+        };
+        match &self.outbound_proxy {
+            None if self.port == 0 && self.transport == Transport::Tls => {
+                (self.domain.clone(), default_port)
+            }
+            None => (self.domain.clone(), self.port),
+            Some(proxy) => {
+                // Not a form we know: the whole string is the host, so resolving it fails.
+                let whole = || (proxy.clone(), default_port);
+                let port = |p: &str| p.parse::<u16>().ok().filter(|&p| p != 0);
+                // An IPv6 address has colons of its own: with a port it comes in brackets.
+                if let Some(inner) = proxy.strip_prefix('[') {
+                    let Some((host, rest)) = inner.split_once(']') else {
+                        return whole();
+                    };
+                    if host.parse::<std::net::Ipv6Addr>().is_err() {
+                        return whole();
+                    }
+                    return match rest {
+                        "" => (host.to_string(), default_port),
+                        _ => match rest.strip_prefix(':').and_then(port) {
+                            Some(p) => (host.to_string(), p),
+                            None => whole(),
+                        },
+                    };
+                }
+                if proxy.parse::<std::net::Ipv6Addr>().is_ok() {
+                    return whole();
+                }
+                match proxy.rsplit_once(':') {
+                    None => whole(),
+                    Some((host, p)) => match port(p) {
+                        Some(p) if !host.is_empty() => (host.to_string(), p),
+                        _ => whole(),
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// The password stays out of logs and error output.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("user", &self.user)
+            .field("password", &"<hidden>")
+            .field("domain", &self.domain)
+            .field("port", &self.port)
+            .field("transport", &self.transport)
+            .field("outbound_proxy", &self.outbound_proxy)
+            .finish()
+    }
+}
+
+/// A successful registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registered {
+    pub expires: u32,
+}
+
+#[derive(Debug)]
+pub enum RegisterError {
+    /// The registrar refused with a final status other than an authentication failure.
+    Rejected {
+        status: u16,
+        reason: String,
+    },
+    /// Credentials were refused (401, 403 or 407 after one authenticated attempt).
+    AuthFailed {
+        status: u16,
+    },
+    Timeout,
+    Transport(io::Error),
+    /// The account cannot be put on the wire (for example a control character in a field).
+    InvalidAccount(String),
+}
+
+impl fmt::Display for RegisterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegisterError::Rejected { status, reason } => write!(f, "{status} {reason}"),
+            RegisterError::AuthFailed { status } => {
+                write!(f, "{status} authentication failed")
+            }
+            RegisterError::Timeout => f.write_str("registration timed out"),
+            RegisterError::Transport(e) => write!(f, "transport error: {e}"),
+            RegisterError::InvalidAccount(why) => write!(f, "invalid account: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for RegisterError {}
+
+impl From<TxError> for RegisterError {
+    fn from(e: TxError) -> Self {
+        match e {
+            TxError::Timeout => RegisterError::Timeout,
+            TxError::Transport(e) => RegisterError::Transport(e),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Client {
+    pub(crate) driver: Driver,
+    keepalive_interval: Duration,
+    /// How many calls are over for us and still have to send their BYE, or to get its answer.
+    leaving: watch::Sender<usize>,
+    /// Keeps the lookup for a call open until it is told (test hook).
+    #[cfg(test)]
+    pub(crate) lookup_gate: Option<std::sync::Arc<Checkpoint>>,
+    /// Keeps a phone from listening, once registered, until it is told (test hook).
+    #[cfg(test)]
+    pub(crate) listen_gate: Option<std::sync::Arc<Checkpoint>>,
+}
+
+/// A place where a task waits in a test until it is let go, and says that it is there. A release
+/// is for the next task that has come or comes to wait and has not been released; one that was
+/// given up (its future dropped) has used it.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Checkpoint {
+    pub(crate) reached: tokio::sync::Notify,
+    arrivals: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl Checkpoint {
+    pub(crate) async fn wait(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let ticket = self.arrivals.fetch_add(1, SeqCst);
+        self.reached.notify_one();
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.released.load(SeqCst) > ticket {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+}
+
+/// One of the calls that [`Client::all_left`] waits for, until it is dropped.
+pub(crate) struct Leaving(watch::Sender<usize>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.send_modify(|calls| *calls -= 1);
+    }
+}
+
+impl Client {
+    pub fn new(driver: Driver) -> Client {
+        Client {
+            driver,
+            keepalive_interval: KEEPALIVE_INTERVAL,
+            leaving: watch::Sender::new(0),
+            #[cfg(test)]
+            lookup_gate: None,
+            #[cfg(test)]
+            listen_gate: None,
+        }
+    }
+
+    pub(crate) fn leaving(&self) -> Leaving {
+        self.leaving.send_modify(|calls| *calls += 1);
+        Leaving(self.leaving.clone())
+    }
+
+    /// Wait until no call is leaving.
+    pub(crate) async fn all_left(&self) {
+        let _ = self.leaving.subscribe().wait_for(|calls| *calls == 0).await;
+    }
+
+    /// Send the keep-alive of a UDP registration this often instead of every 15 s.
+    pub fn with_keepalive_interval(mut self, interval: Duration) -> Client {
+        self.keepalive_interval = interval;
+        self
+    }
+
+    /// REGISTER `account`, answering one digest challenge. Each request is sent once per
+    /// challenge: a second 401/403 is final. The registration is left to expire by itself.
+    pub async fn register(&self, account: Account) -> Result<Registered, RegisterError> {
+        let (_, _, expires) = self.start_registration(account).await?;
+        Ok(Registered { expires })
+    }
+
+    /// Register `account` and keep it registered: a background task refreshes the registration
+    /// at 90% of its lifetime until the handle is dropped or
+    /// [`unregister`](RegistrationHandle::unregister) is called.
+    pub async fn keep_registered(
+        &self,
+        account: Account,
+    ) -> Result<RegistrationHandle, RegisterError> {
+        let (registration, target, expires) = self.start_registration(account).await?;
+        Ok(self.keep(registration, target, expires))
+    }
+
+    /// Hand a registered `registration` to the task that refreshes it.
+    fn keep(
+        &self,
+        registration: Registration,
+        target: SocketAddr,
+        expires: u32,
+    ) -> RegistrationHandle {
+        keep_on(
+            self.driver.clone(),
+            registration,
+            target,
+            expires,
+            self.keepalive_interval,
+        )
+    }
+
+    /// Like [`keep_registered`](Self::keep_registered), answering the challenge from `ha1`
+    /// (the MD5 of `user:realm:password`, lower-case hex) instead of `account.password`, which is
+    /// not used. `contact_host` (`host:port`) is put in Contact instead of this client's own
+    /// socket address, for a proxy that registers on behalf of a user at a socket of its own.
+    pub async fn keep_registered_with_ha1(
+        &self,
+        account: Account,
+        ha1: String,
+        contact_host: Option<String>,
+    ) -> Result<RegistrationHandle, RegisterError> {
+        let (registration, target, expires) = self
+            .start_registration_as(account, Some(ha1), contact_host)
+            .await?;
+        Ok(self.keep(registration, target, expires))
+    }
+
+    /// What follows `host:port` in our Contact URIs: the transport, when it is not UDP.
+    pub(crate) fn contact_parameters(&self) -> &'static str {
+        match self.driver.transport() {
+            Transport::Udp => "",
+            Transport::Tcp => ";transport=tcp",
+            Transport::Tls => ";transport=tls",
+        }
+    }
+
+    /// Where a call's media sockets bind: every interface of the signalling socket's address
+    /// family. (Over TCP the signalling socket has one local address, which may be loopback;
+    /// the far end's media address need not be reachable from there.)
+    pub(crate) fn media_bind_address(&self) -> std::net::IpAddr {
+        match self.driver.local_addr() {
+            SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+        }
+    }
+
+    /// Build the registration and run its first REGISTER cycle.
+    async fn start_registration(
+        &self,
+        account: Account,
+    ) -> Result<(Registration, SocketAddr, u32), RegisterError> {
+        self.start_registration_as(account, None, None).await
+    }
+
+    /// [`start_registration`](Self::start_registration), optionally from HA1 and with a Contact
+    /// `host:port` of the caller's choice.
+    async fn start_registration_as(
+        &self,
+        account: Account,
+        ha1: Option<String>,
+        contact_host: Option<String>,
+    ) -> Result<(Registration, SocketAddr, u32), RegisterError> {
+        if account.transport != self.driver.transport() {
+            return Err(RegisterError::InvalidAccount(format!(
+                "the account's transport is {:?}, which is not this connection's",
+                account.transport
+            )));
+        }
+        for (name, value) in [("user", &account.user), ("domain", &account.domain)] {
+            if has_control_char(value) {
+                return Err(RegisterError::InvalidAccount(format!(
+                    "{name} contains a control character"
+                )));
+            }
+        }
+        let (host, port) = account.server();
+        let target = resolve(&host, port, self.driver.local_addr())
+            .await
+            .map_err(RegisterError::Transport)?;
+        let contact = self.driver.contact_addr(target);
+        let ids = Ids::new();
+        let mut registration = Registration::new(RegistrationConfig {
+            user: account.user,
+            password: account.password,
+            domain: account.domain,
+            contact_host: contact_host
+                .unwrap_or_else(|| format!("{contact}{}", self.contact_parameters())),
+            call_id: format!("{}@{}", ids.next(), contact.ip()),
+            from_tag: ids.next(),
+            cnonce: ids.next(),
+            expires: REQUESTED_EXPIRES,
+        })
+        .map_err(|e| RegisterError::InvalidAccount(e.to_string()))?;
+        if let Some(ha1) = ha1 {
+            registration = registration.with_ha1(ha1);
+        }
+        let request = registration.register(Instant::now());
+        let expires = cycle(&self.driver, &mut registration, request, target).await?;
+        Ok((registration, target, expires))
+    }
+}
+
+/// How the requests of a registration reach the registrar. The [`Driver`] is one wire (its own
+/// socket); a proxy that registers for its users from a socket of its own supplies another, so
+/// that the registrar's idea of the Contact's address is that socket.
+pub trait RegisterWire: Clone + Send + Sync + 'static {
+    /// Send `request` to `to` (the wire puts its own Via on it, and sends it again when UDP
+    /// loses it) and resolve to its final response.
+    fn exchange(
+        &self,
+        request: Request,
+        to: SocketAddr,
+    ) -> impl Future<Output = Result<Response, TxError>> + Send;
+
+    /// Send the keep-alive datagram to `to`.
+    fn keepalive(&self, to: SocketAddr);
+}
+
+impl RegisterWire for Driver {
+    fn exchange(
+        &self,
+        request: Request,
+        to: SocketAddr,
+    ) -> impl Future<Output = Result<Response, TxError>> + Send {
+        self.send_request(request, to)
+    }
+
+    fn keepalive(&self, to: SocketAddr) {
+        self.send_keepalive(to);
+    }
+}
+
+/// Hand a registered `registration` to the task that refreshes it over `wire`.
+fn keep_on<W: RegisterWire>(
+    wire: W,
+    registration: Registration,
+    target: SocketAddr,
+    expires: u32,
+    keepalive_every: Duration,
+) -> RegistrationHandle {
+    let (unregister, unregister_rx) = mpsc::channel(1);
+    let (lost_tx, lost) = oneshot::channel();
+    let loss: Arc<Loss> = Arc::default();
+    let task = tokio::spawn(keep_alive(
+        wire,
+        registration,
+        target,
+        unregister_rx,
+        (loss.clone(), lost_tx),
+        keepalive_every,
+    ));
+    RegistrationHandle {
+        expires,
+        unregister,
+        lost: Some(lost),
+        loss,
+        task,
+    }
+}
+
+/// Register `account` at `target` over `wire`, answering the challenge from `ha1`, with
+/// `contact_host` (`host:port`) in Contact, and keep it registered like
+/// [`Client::keep_registered_with_ha1`] does on the driver's own socket.
+pub async fn keep_registered_on<W: RegisterWire>(
+    wire: W,
+    account: Account,
+    ha1: String,
+    contact_host: String,
+    target: SocketAddr,
+) -> Result<RegistrationHandle, RegisterError> {
+    for (name, value) in [("user", &account.user), ("domain", &account.domain)] {
+        if has_control_char(value) {
+            return Err(RegisterError::InvalidAccount(format!(
+                "{name} contains a control character"
+            )));
+        }
+    }
+    let ids = Ids::new();
+    let host = contact_host
+        .rsplit_once(':')
+        .map_or(contact_host.as_str(), |(host, _)| host)
+        .trim_matches(['[', ']'])
+        .to_string();
+    let mut registration = Registration::new(RegistrationConfig {
+        user: account.user,
+        password: account.password,
+        domain: account.domain,
+        contact_host,
+        call_id: format!("{}@{host}", ids.next()),
+        from_tag: ids.next(),
+        cnonce: ids.next(),
+        expires: REQUESTED_EXPIRES,
+    })
+    .map_err(|e| RegisterError::InvalidAccount(e.to_string()))?
+    .with_ha1(ha1);
+    let request = registration.register(Instant::now());
+    let expires = cycle(&wire, &mut registration, request, target).await?;
+    Ok(keep_on(
+        wire,
+        registration,
+        target,
+        expires,
+        KEEPALIVE_INTERVAL,
+    ))
+}
+
+/// Send `request` and whatever the registration asks for next, until it is granted or refused.
+/// Returns the granted lifetime in seconds (0 for an unregister).
+async fn cycle<W: RegisterWire>(
+    wire: &W,
+    registration: &mut Registration,
+    mut request: Request,
+    target: SocketAddr,
+) -> Result<u32, RegisterError> {
+    loop {
+        let response = wire.exchange(request, target).await?;
+        match registration.handle_response(&response, Instant::now()) {
+            RegistrationEvent::Send(next) => request = next,
+            RegistrationEvent::Registered { expires } => return Ok(expires),
+            RegistrationEvent::Failed { status, reason } => {
+                return Err(match status {
+                    401 | 403 | 407 => RegisterError::AuthFailed { status },
+                    _ => RegisterError::Rejected { status, reason },
+                });
+            }
+        }
+    }
+}
+
+/// What is to be done as soon as a registration is lost, before anyone is told, who may be busy.
+#[derive(Default)]
+struct Loss(Mutex<LossState>);
+
+#[derive(Default)]
+struct LossState {
+    happened: bool,
+    then: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Loss {
+    fn state(&self) -> MutexGuard<'_, LossState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Do `then` when it happens: now, if it has.
+    fn then(&self, then: impl FnOnce() + Send + 'static) {
+        let mut state = self.state();
+        if !state.happened {
+            state.then = Some(Box::new(then));
+            return;
+        }
+        drop(state);
+        then();
+    }
+
+    fn happens(&self) {
+        let then = {
+            let mut state = self.state();
+            state.happened = true;
+            state.then.take()
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+}
+
+impl fmt::Debug for Loss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Loss").finish_non_exhaustive()
+    }
+}
+
+/// A registration that a background task keeps alive. Dropping it stops the refreshes and
+/// leaves the registration to expire; [`unregister`](Self::unregister) removes it.
+#[derive(Debug)]
+pub struct RegistrationHandle {
+    expires: u32,
+    unregister: mpsc::Sender<oneshot::Sender<Result<(), RegisterError>>>,
+    /// `None` once the channel has ended: a oneshot receiver panics when polled after it
+    /// completed.
+    lost: Option<oneshot::Receiver<RegisterError>>,
+    loss: Arc<Loss>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RegistrationHandle {
+    /// The lifetime the registrar granted at first, in seconds.
+    pub fn expires(&self) -> u32 {
+        self.expires
+    }
+
+    /// Have `then` done as soon as a refresh has failed, by the task that refreshes and before
+    /// [`lost`](Self::lost) resolves: whoever waits for that may be busy. It must not block. One
+    /// that has failed already has it done now.
+    pub(crate) fn when_lost(&self, then: impl FnOnce() + Send + 'static) {
+        self.loss.then(then);
+    }
+
+    /// Resolves when a refresh failed: the registrar refused it or stopped answering. Never
+    /// resolves while the registration is healthy.
+    pub async fn lost(&mut self) -> RegisterError {
+        if let Some(receiver) = &mut self.lost {
+            let ended = receiver.await;
+            self.lost = None;
+            if let Ok(error) = ended {
+                return error;
+            }
+        }
+        // The task ended without an error to report (it was told to unregister), or the error
+        // was handed out already: nothing more will come.
+        std::future::pending().await
+    }
+
+    /// Remove the registration (`Expires: 0`) and wait for the registrar's answer.
+    pub async fn unregister(self) -> Result<(), RegisterError> {
+        let (done, result) = oneshot::channel();
+        let gone = || {
+            RegisterError::Transport(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the registration has already ended",
+            ))
+        };
+        self.unregister.send(done).await.map_err(|_| gone())?;
+        result.await.map_err(|_| gone())?
+    }
+}
+
+impl Drop for RegistrationHandle {
+    fn drop(&mut self) {
+        // After an unregister the task has already returned and this does nothing.
+        if !self.unregister.is_closed() {
+            self.task.abort();
+        }
+    }
+}
+
+/// The task behind a [`RegistrationHandle`]: refresh when due, unregister when asked.
+async fn keep_alive<W: RegisterWire>(
+    wire: W,
+    mut registration: Registration,
+    target: SocketAddr,
+    mut unregister: mpsc::Receiver<oneshot::Sender<Result<(), RegisterError>>>,
+    (loss, lost): (Arc<Loss>, oneshot::Sender<RegisterError>),
+    keepalive_every: Duration,
+) {
+    // The first keep-alive is due one interval after the registration was granted.
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + keepalive_every,
+        keepalive_every,
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let refresh_at = registration
+            .next_refresh()
+            .map(tokio::time::Instant::from_std);
+        tokio::select! {
+            _ = keepalive.tick() => wire.keepalive(target),
+            asked = unregister.recv() => {
+                // `None`: the handle was dropped; the registration is left to expire.
+                let Some(done) = asked else { return };
+                let request = registration.unregister(Instant::now());
+                let result = cycle(&wire, &mut registration, request, target).await;
+                let _ = done.send(result.map(|_| ()));
+                return;
+            }
+            () = sleep_until(refresh_at) => {
+                let Some(request) = registration.poll_refresh(Instant::now()) else {
+                    continue;
+                };
+                if let Err(e) = cycle(&wire, &mut registration, request, target).await {
+                    loss.happens();
+                    let _ = lost.send(e);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolve `domain` to an address of the same family as the bound socket `local`.
+pub(crate) async fn resolve(domain: &str, port: u16, local: SocketAddr) -> io::Result<SocketAddr> {
+    let found = crate::lookup::lookup(domain, port).await?;
+    pick_family(&found, local, domain)
+}
+
+fn pick_family(found: &[SocketAddr], local: SocketAddr, domain: &str) -> io::Result<SocketAddr> {
+    if found.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot resolve {domain}"),
+        ));
+    }
+    found
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4() == local.is_ipv4())
+        .ok_or_else(|| {
+            let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{domain} has no {family} address, but the local socket is {family}"),
+            )
+        })
+}
+
+/// Unique-enough tokens for Call-ID, tag and cnonce (uniqueness, not secrecy, is required).
+pub(crate) struct Ids {
+    state: RandomState,
+    /// Atomic so that a future holding `&Ids` across an await stays `Send`.
+    counter: AtomicU64,
+}
+
+impl Ids {
+    pub(crate) fn new() -> Self {
+        Ids {
+            state: RandomState::new(),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn next(&self) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut h = self.state.build_hasher();
+        n.hash(&mut h);
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+            .hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Whoever hears of the loss finds that what is to be done for it has been done, also when
+    /// that was said only after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_to_be_done_for_a_loss_is_done_before_anyone_is_told() {
+        /// It grants 1 s, and refuses the refresh after it.
+        #[derive(Clone, Default)]
+        struct Wire(Arc<AtomicBool>);
+        impl RegisterWire for Wire {
+            async fn exchange(&self, request: Request, _: SocketAddr) -> Result<Response, TxError> {
+                if self.0.swap(true, Ordering::SeqCst) {
+                    return Ok(Response::for_request(&request, 503, "Service Unavailable"));
+                }
+                let mut ok = Response::for_request(&request, 200, "OK");
+                ok.headers.push("Expires", "1");
+                Ok(ok)
+            }
+
+            fn keepalive(&self, _: SocketAddr) {}
+        }
+        let account = Account {
+            outbound_proxy: None,
+            user: "1001".into(),
+            password: String::new(),
+            domain: "127.0.0.1".into(),
+            port: 5060,
+            transport: Transport::Udp,
+        };
+        let to = "127.0.0.1:5060".parse().unwrap();
+        let (ha1, host) = (String::new(), "127.0.0.1:5070".to_string());
+        let kept = keep_registered_on(Wire::default(), account, ha1, host, to).await;
+        let mut registration = kept.unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let doing = done.clone();
+        registration.when_lost(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            doing.store(true, Ordering::SeqCst);
+        });
+        assert!(!done.load(Ordering::SeqCst), "nothing is lost yet");
+        let lost = tokio::time::timeout(Duration::from_secs(10), registration.lost());
+        assert!(matches!(
+            lost.await,
+            Ok(RegisterError::Rejected { status: 503, .. })
+        ));
+        assert!(done.load(Ordering::SeqCst), "told before it was done");
+        let late = Arc::new(AtomicBool::new(false));
+        let doing = late.clone();
+        registration.when_lost(move || doing.store(true, Ordering::SeqCst));
+        assert!(late.load(Ordering::SeqCst), "it is lost already");
+    }
+
+    /// A wire that grants the registration for an hour and has nothing else to say.
+    #[derive(Clone)]
+    struct Granting;
+    impl RegisterWire for Granting {
+        async fn exchange(&self, request: Request, _: SocketAddr) -> Result<Response, TxError> {
+            let mut ok = Response::for_request(&request, 200, "OK");
+            ok.headers.push("Expires", "3600");
+            Ok(ok)
+        }
+
+        fn keepalive(&self, _: SocketAddr) {}
+    }
+
+    async fn granted() -> RegistrationHandle {
+        let account = Account {
+            outbound_proxy: None,
+            user: "1001".into(),
+            password: String::new(),
+            domain: "127.0.0.1".into(),
+            port: 5060,
+            transport: Transport::Udp,
+        };
+        let to = "127.0.0.1:5060".parse().unwrap();
+        keep_registered_on(
+            Granting,
+            account,
+            String::new(),
+            "127.0.0.1:5070".into(),
+            to,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn lost_asked_again_after_the_task_ended_without_an_error_waits_on_and_does_not_panic() {
+        let mut registration = granted().await;
+        // The task ends with nothing to report: its end of the channel is dropped unsent.
+        registration.task.abort();
+        let first = tokio::time::timeout(Duration::from_millis(200), registration.lost()).await;
+        assert!(first.is_err(), "no loss to report: {first:?}");
+        let second = tokio::time::timeout(Duration::from_millis(200), registration.lost()).await;
+        assert!(second.is_err(), "no loss to report: {second:?}");
+    }
+
+    #[test]
+    fn an_account_printed_for_debugging_does_not_show_its_password() {
+        let account = super::Account {
+            outbound_proxy: None,
+            user: "1001".into(),
+            password: "s3cret-pw".into(),
+            domain: "example.com".into(),
+            port: 5060,
+            transport: super::Transport::Udp,
+        };
+        let printed = format!("{account:?}");
+        assert!(!printed.contains("s3cret-pw"), "{printed}");
+        assert!(
+            printed.contains("1001") && printed.contains("example.com"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn the_server_of_an_account_is_its_outbound_proxy_or_else_its_domain_and_port() {
+        let with = |proxy: Option<&str>| Account {
+            user: "1001".into(),
+            password: "pw".into(),
+            domain: "pbx.example".into(),
+            port: 5061,
+            transport: Transport::Udp,
+            outbound_proxy: proxy.map(Into::into),
+        };
+        assert_eq!(with(Some("10.0.0.1")).server(), ("10.0.0.1".into(), 5060));
+        assert_eq!(
+            with(Some("10.0.0.1:5080")).server(),
+            ("10.0.0.1".into(), 5080)
+        );
+        assert_eq!(with(None).server(), ("pbx.example".into(), 5061));
+        // An IPv6 address has colons of its own: bare it is all host, with a port it is bracketed.
+        assert_eq!(with(Some("::1")).server(), ("::1".into(), 5060));
+        assert_eq!(
+            with(Some("2001:db8::7")).server(),
+            ("2001:db8::7".into(), 5060)
+        );
+        assert_eq!(with(Some("[::1]")).server(), ("::1".into(), 5060));
+        assert_eq!(with(Some("[::1]:5080")).server(), ("::1".into(), 5080));
+        assert_eq!(
+            with(Some("proxy.example:5080")).server(),
+            ("proxy.example".into(), 5080)
+        );
+        // Anything else comes back whole with port 5060, so that resolving it fails.
+        for bad in ["[::1]:x", "[::1]:", "[::1]junk", "[::1", "10.0.0.1:0"] {
+            assert_eq!(with(Some(bad)).server(), (bad.into(), 5060), "{bad}");
+        }
+    }
+
+    const V4: &str = "0.0.0.0:0";
+
+    #[tokio::test]
+    async fn localhost_resolves_to_an_ipv4_address_for_an_ipv4_socket() {
+        // It uses the lookups of the whole process, which the other tests count.
+        let _serial = crate::lookup::hooks::SERIAL.lock().await;
+        let got = resolve("localhost", 5070, V4.parse().unwrap())
+            .await
+            .expect("resolve");
+        assert!(got.is_ipv4(), "got {got}");
+    }
+
+    #[test]
+    fn the_first_address_of_the_socket_family_wins_over_an_earlier_other_family() {
+        let found: Vec<SocketAddr> = vec![
+            "[::1]:5070".parse().unwrap(),
+            "127.0.0.1:5070".parse().unwrap(),
+        ];
+        let got = pick_family(&found, V4.parse().unwrap(), "h").unwrap();
+        assert_eq!(got, "127.0.0.1:5070".parse().unwrap());
+    }
+
+    #[test]
+    fn no_address_of_the_socket_family_is_a_clear_error() {
+        let found: Vec<SocketAddr> = vec!["[::1]:5070".parse().unwrap()];
+        let err = pick_family(&found, V4.parse().unwrap(), "h").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "h has no IPv4 address, but the local socket is IPv4"
+        );
+    }
+
+    async fn client() -> Client {
+        let t = crate::UdpTransport::bind(V4.parse().unwrap())
+            .await
+            .unwrap();
+        Client::new(Driver::start(t))
+    }
+
+    fn account(user: &str, domain: &str) -> Account {
+        Account {
+            outbound_proxy: None,
+            user: user.into(),
+            password: "pw".into(),
+            domain: domain.into(),
+            port: 9,
+            transport: Transport::Udp,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_user_with_a_line_break_is_refused_before_anything_is_sent() {
+        let err = client()
+            .await
+            .register(account("a\r\nX: 1", "localhost"))
+            .await;
+        assert!(
+            matches!(&err, Err(RegisterError::InvalidAccount(m)) if m == "user contains a control character"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_domain_with_a_line_break_is_refused_before_anything_is_sent() {
+        let err = client()
+            .await
+            .register(account("1001", "localhost\r\nX: 1"))
+            .await;
+        assert!(
+            matches!(&err, Err(RegisterError::InvalidAccount(m)) if m.starts_with("domain")),
+            "{err:?}"
+        );
+    }
+}

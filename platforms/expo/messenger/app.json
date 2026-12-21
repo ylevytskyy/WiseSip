@@ -1,0 +1,55 @@
+{
+  "expo": {
+    "name": "WiseSip Messenger",
+    "slug": "wise_sip_messenger",
+    "version": "1.0.0",
+    "orientation": "default",
+    "scheme": "wisesip-messenger",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "org.wisesip.messenger.expo",
+      "deploymentTarget": "17.0",
+      "infoPlist": {
+        "NSCameraUsageDescription": "WiseSip Messenger sends your camera picture in video calls.",
+        "NSLocalNetworkUsageDescription": "WiseSip Messenger connects to the server of your account, which may be on your local network.",
+        "NSMicrophoneUsageDescription": "WiseSip Messenger sends your voice in calls."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "package": "org.wisesip.messenger.expo",
+      "allowBackup": false,
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-asset",
+      "expo-secure-store",
+      "expo-sqlite",
+      "wisesip-expo",
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "deploymentTarget": "17.0"
+          },
+          "android": {
+            "minSdkVersion": 26
+          }
+        }
+      ]
+    ]
+  }
+}

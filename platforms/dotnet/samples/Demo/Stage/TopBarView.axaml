@@ -1,0 +1,25 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:dc="clr-namespace:Demo.Design.Controls"
+             xmlns:s="clr-namespace:Demo.Stage"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Stage.TopBarView"
+             x:DataType="m:PhoneModelObserver">
+  <!-- TopBar.tsx: the two pane toggles (32 by 28) and, over a running call, the call header between them. -->
+  <Grid Height="28" ColumnDefinitions="Auto,*,Auto">
+    <Border x:Name="DialerSlot">
+      <d:PressableScale x:Name="DialerToggle" AutomationProperties.Name="{d:T stageToggleDialerName}">
+        <dc:StageGlass Radius="8" Width="32" Height="28">
+          <d:Icon x:Name="DialerIcon" Symbol="sidebar.left" Size="13" HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </dc:StageGlass>
+      </d:PressableScale>
+    </Border>
+    <Panel x:Name="HeaderSlot" Grid.Column="1" Margin="18,0" HorizontalAlignment="Left" />
+    <d:PressableScale x:Name="InspectorToggle" Grid.Column="2" AutomationProperties.Name="{d:T stageToggleInspectorName}">
+      <dc:StageGlass Radius="8" Width="32" Height="28">
+        <d:Icon x:Name="InspectorIcon" Symbol="sidebar.right" Size="13" HorizontalAlignment="Center" VerticalAlignment="Center" />
+      </dc:StageGlass>
+    </d:PressableScale>
+  </Grid>
+</UserControl>

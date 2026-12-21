@@ -1,0 +1,29 @@
+{
+  "name": "commands in the wrong state",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a"},
+    {"do": "start", "phone": "b"},
+    {"expect": "registration", "phone": "a", "state": "registered"},
+    {"expect": "registration", "phone": "b", "state": "registered"},
+    {"do": "answer", "phone": "b", "error": "no_such_call"},
+    {"do": "dial", "phone": "a", "to": "b", "video": false},
+    {"expect": "call", "phone": "b", "state": "incoming"},
+    {"do": "answer", "phone": "b", "video": false},
+    {"expect": "call", "phone": "a", "state": "active"},
+    {"expect": "call", "phone": "b", "state": "active"},
+    {"do": "dial", "phone": "a", "to": "b", "video": false, "error": "busy"},
+    {"do": "answer", "phone": "b", "error": "wrong_state"},
+    {"do": "resume", "phone": "a", "error": "wrong_state"},
+    {"do": "hold", "phone": "a"},
+    {"expect": "call", "phone": "a", "state": "active", "held": true},
+    {"do": "hold", "phone": "a", "error": "wrong_state"},
+    {"do": "resume", "phone": "a"},
+    {"expect": "call", "phone": "a", "state": "active", "held": false},
+    {"do": "dtmf", "phone": "a", "digits": "1x", "error": "invalid_argument"},
+    {"do": "hang_up", "phone": "a"},
+    {"expect": "call", "phone": "a", "state": "ended", "end": ["local_hangup"]},
+    {"expect": "call", "phone": "b", "state": "ended", "end": ["remote_hangup"]},
+    {"do": "hold", "phone": "a", "error": "no_such_call"}
+  ]
+}

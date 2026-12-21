@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+# The codec is too slow unoptimized: about 1 picture a second per stream, so the video tests
+# of wisesip-core fail in a debug build (T54, C35).
+[profile.dev.package.wisesip-h264]
+opt-level = 3

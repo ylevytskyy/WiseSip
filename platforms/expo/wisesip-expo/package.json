@@ -1,0 +1,33 @@
+{
+  "name": "wisesip-expo",
+  "version": "0.1.0",
+  "description": "Expo Module over the WiseSip SDK (iOS: Swift sources compiled into the pod)",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "private": true,
+  "scripts": {
+    "test": "jest",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "expo": "*",
+    "react": "*",
+    "react-native": "*"
+  },
+  "devDependencies": {
+    "expo": "~58.1.0",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "jest": "^30.5.2",
+    "jest-expo": "^58.0.16",
+    "@types/jest": "^30.0.0",
+    "@types/react": "~19.3.0",
+    "typescript": "~6.0.3"
+  },
+  "jest": {
+    "preset": "jest-expo",
+    "testPathIgnorePatterns": [
+      "/node_modules/"
+    ]
+  }
+}

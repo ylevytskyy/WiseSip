@@ -1,0 +1,46 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:s="clr-namespace:Demo.Sidebar"
+             xmlns:v="clr-namespace:Demo.Core.View;assembly=Demo.Core"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Sidebar.DialerView"
+             x:DataType="m:PhoneModelObserver">
+  <!-- Swift DialerView (Dialer.tsx), the idle part: number line, keypad and the Video and Audio buttons. -->
+  <d:Card Radius="14" Padding="9,11">
+    <StackPanel x:Name="Column" Spacing="12">
+      <s:CallFromPicker />
+      <Grid x:Name="NumberLine" Height="34" ColumnDefinitions="*,Auto">
+        <TextBox x:Name="Target" VerticalAlignment="Center" Padding="0" MinHeight="0" MinWidth="0" BorderThickness="0"
+                 Background="Transparent" Foreground="{DynamicResource Brush.Primary}" TextAlignment="Center"
+                 PlaceholderText="{d:T dialerTargetPlaceholder}" AutomationProperties.Name="{d:T dialerTargetPlaceholder}">
+          <TextBox.Template>
+            <ControlTemplate TargetType="TextBox">
+              <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                <Panel>
+                  <TextBlock Text="{TemplateBinding PlaceholderText}" IsVisible="{TemplateBinding Text, Converter={x:Static StringConverters.IsNullOrEmpty}}"
+                             TextAlignment="{TemplateBinding TextAlignment}" LetterSpacing="{TemplateBinding LetterSpacing}"
+                             LineHeight="{TemplateBinding LineHeight}" Foreground="{DynamicResource Brush.Tertiary}" />
+                  <TextPresenter Name="PART_TextPresenter" Text="{TemplateBinding Text, Mode=TwoWay}"
+                                 CaretIndex="{TemplateBinding CaretIndex}" SelectionStart="{TemplateBinding SelectionStart}"
+                                 SelectionEnd="{TemplateBinding SelectionEnd}" TextAlignment="{TemplateBinding TextAlignment}"
+                                 LetterSpacing="{TemplateBinding LetterSpacing}" LineHeight="{TemplateBinding LineHeight}"
+                                 CaretBrush="{TemplateBinding CaretBrush}" SelectionBrush="{TemplateBinding SelectionBrush}"
+                                 SelectionForegroundBrush="{TemplateBinding SelectionForegroundBrush}" />
+                </Panel>
+              </ScrollViewer>
+            </ControlTemplate>
+          </TextBox.Template>
+        </TextBox>
+        <d:AppText x:Name="Tones" AutomationProperties.AutomationId="dialer-tones" IsVisible="False" Rounded="True" Weight="Medium" Lines="1"
+                   TextAlignment="Center" VerticalAlignment="Center" HorizontalAlignment="Center" />
+        <d:PressableScale x:Name="Backspace" Grid.Column="1" Margin="4,0,0,0" VerticalAlignment="Center" IsVisible="False"
+                          AutomationProperties.Name="{d:T dialerDeleteAccessibility}">
+          <d:Icon Symbol="delete.left.fill" Size="14" Foreground="{DynamicResource Brush.Secondary}" />
+        </d:PressableScale>
+      </Grid>
+      <d:Keypad x:Name="Pad" KeySize="52" />
+      <Grid x:Name="CallButtons" ColumnDefinitions="*,10,*" AutomationProperties.AutomationId="dial-buttons" />
+    </StackPanel>
+  </d:Card>
+</UserControl>

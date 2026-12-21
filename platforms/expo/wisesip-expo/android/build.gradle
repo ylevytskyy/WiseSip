@@ -1,0 +1,32 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'org.wisesip.expo'
+version = '0.1.0'
+
+android {
+  namespace "org.wisesip.expo"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+}
+
+dependencies {
+  // The Kotlin SDK: a Gradle project of the app when its settings.gradle includes :wisesip (in the repository the config plugin
+  // includes platforms/android/wisesip), else the Maven artifact from mavenLocal() (./gradlew publishToMavenLocal in platforms/android;
+  // the plugin adds mavenLocal()). Override the coordinates with -Pwisesip.coordinates=group:artifact:version. Its coroutines come with it (api).
+  if (rootProject.findProject(':wisesip') != null) {
+    implementation project(':wisesip')
+  } else {
+    implementation(providers.gradleProperty('wisesip.coordinates').orElse('org.wisesip:wisesip:0.0.0').get())
+    // The artifact is built with a newer Kotlin than the app's (Expo's); its metadata is newer than that compiler's, which refuses it by default.
+    tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+      compilerOptions.freeCompilerArgs.add('-Xskip-metadata-version-check')
+    }
+  }
+
+  testImplementation 'junit:junit:4.13.2'
+}

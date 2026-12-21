@@ -1,0 +1,4 @@
+node_modules
+ios/Pods
+ios/WiseSipSDK
+ios/WiseSipCore.xcframework

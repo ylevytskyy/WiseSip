@@ -1,0 +1,22 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:s="clr-namespace:Demo.Sidebar"
+             xmlns:v="clr-namespace:Demo.Core.View;assembly=Demo.Core"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Sidebar.SidebarView"
+             x:DataType="m:PhoneModelObserver"
+             AutomationProperties.AutomationId="sidebar">
+  <!-- Swift SidebarView (Sidebar.tsx): brand row, then the accounts, the media source, the dialer and the recents in a column with gap 14. -->
+  <Border x:Name="Frame" Background="{DynamicResource Brush.Panel}" Padding="16,40,16,14">
+    <Grid RowDefinitions="Auto,*">
+      <Grid Height="26" ColumnDefinitions="Auto,Auto,*,Auto">
+        <d:BrandMark Size="26" VerticalAlignment="Center" />
+        <d:AppText Grid.Column="1" Text="WiseSip" Size="17" Weight="Bold" Rounded="True" Margin="9,0,0,0" VerticalAlignment="Center" />
+        <!-- (26 - 21) / 2 is 2.5: the browser puts the capsule at 3, Avalonia's rounding at 2. -->
+        <s:RegistrationBadge Grid.Column="3" Registration="{Binding State.Registration}" VerticalAlignment="Top" Margin="0,3,0,0" />
+      </Grid>
+      <Panel x:Name="Body" Grid.Row="1" Margin="0,14,0,0" />
+    </Grid>
+  </Border>
+</UserControl>

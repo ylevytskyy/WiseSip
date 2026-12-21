@@ -1,0 +1,3 @@
+[test]
+# Only the unit tests; e2e/ holds Playwright specs that bun test cannot run.
+root = "scripts"

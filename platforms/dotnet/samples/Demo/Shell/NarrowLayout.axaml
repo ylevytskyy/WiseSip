@@ -1,0 +1,11 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:shell="clr-namespace:Demo.Shell"
+             xmlns:s="clr-namespace:Demo.Stage"
+             x:Class="Demo.Shell.NarrowLayout">
+  <!-- Shell.tsx narrow branch: the stage fills the window; the sidebar or the inspector slides over it as a panel (PanelLayer). -->
+  <Grid ClipToBounds="True" Background="{DynamicResource Brush.Stage}">
+    <s:StageView />
+    <shell:PanelLayer />
+  </Grid>
+</UserControl>

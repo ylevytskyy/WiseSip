@@ -1,0 +1,37 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:i="clr-namespace:Demo.Inspector"
+             x:Class="Demo.Inspector.EventsLogView"
+             AutomationProperties.AutomationId="events-log">
+  <!-- Swift EventLogView (EventsLog.tsx): a 16 high header (title, count, copy and clear) over the list in an inset well; gap 5. -->
+  <Grid RowDefinitions="16,*" RowSpacing="5">
+    <Grid ColumnDefinitions="Auto,Auto,*,Auto">
+      <d:AppText Text="{d:T inspectorEventsTitle}" Size="13" Weight="Semibold" VerticalAlignment="Center" />
+      <Border x:Name="CountBadge" Grid.Column="1" Margin="6,0,0,0" Padding="6,1.5" CornerRadius="999" VerticalAlignment="Center"
+              Background="{DynamicResource Brush.ControlFill}" AutomationProperties.AutomationId="events-count">
+        <d:AppText x:Name="Count" Size="10" Weight="Semibold" Digits="True" LineHeight="12" />
+      </Border>
+      <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6.5" VerticalAlignment="Center">
+        <i:PlainButton x:Name="CopyButton" Width="13" AutomationProperties.Name="{d:T inspectorCopyEvents}">
+          <d:Icon Symbol="doc.on.doc" Size="12" Foreground="{DynamicResource Brush.Secondary}" />
+        </i:PlainButton>
+        <i:PlainButton x:Name="ClearButton" Width="13" AutomationProperties.Name="{d:T inspectorClearEvents}">
+          <d:Icon Symbol="trash" Size="12" Foreground="{DynamicResource Brush.Secondary}" />
+        </i:PlainButton>
+      </StackPanel>
+    </Grid>
+    <Border Grid.Row="1" CornerRadius="12" BorderThickness="1" ClipToBounds="True"
+            Background="{DynamicResource Brush.Input}" BorderBrush="{DynamicResource Brush.Hairline}">
+      <ScrollViewer x:Name="Scroller" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <ItemsControl x:Name="Rows" Margin="9,10,36,9">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Spacing="7" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+        </ItemsControl>
+      </ScrollViewer>
+    </Border>
+  </Grid>
+</UserControl>

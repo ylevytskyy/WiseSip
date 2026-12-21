@@ -1,0 +1,12 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Demo.Stage.BackdropView"
+             AutomationProperties.AutomationId="stage-backdrop"
+             IsHitTestVisible="False"
+             UseLayoutRounding="False">
+  <!-- Backdrop.tsx: two soft lights of the brand's colours, drawn without the blur as the reference pictures are. -->
+  <Canvas x:Name="Lights" ClipToBounds="True">
+    <Ellipse x:Name="Violet" />
+    <Ellipse x:Name="Cyan" />
+  </Canvas>
+</UserControl>

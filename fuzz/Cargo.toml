@@ -1,0 +1,69 @@
+[package]
+name = "wisesip-sip-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wisesip-h264 = { path = "../crates/wisesip-h264" }
+wisesip-rtp = { path = "../crates/wisesip-rtp" }
+wisesip-sdp = { path = "../crates/wisesip-sdp" }
+wisesip-sip = { path = "../crates/wisesip-sip" }
+wisesip-video = { path = "../crates/wisesip-video" }
+
+# Keep the fuzz crate out of the main workspace (members = ["crates/*"]).
+[workspace]
+
+[[bin]]
+name = "sip_parse"
+path = "fuzz_targets/sip_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h264_decode"
+path = "fuzz_targets/h264_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sdp_parse"
+path = "fuzz_targets/sdp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h264_depacketize"
+path = "fuzz_targets/h264_depacketize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtp_parse"
+path = "fuzz_targets/rtp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sip_frame"
+path = "fuzz_targets/sip_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "video_stream"
+path = "fuzz_targets/video_stream.rs"
+test = false
+doc = false
+bench = false

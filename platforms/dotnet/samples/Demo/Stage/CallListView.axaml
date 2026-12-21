@@ -1,0 +1,7 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Demo.Stage.CallListView"
+             MaxWidth="560">
+  <!-- CallList.tsx: every account's call, one card each (8 apart), with the Merge calls button above them when two or more can join. -->
+  <StackPanel x:Name="Column" Spacing="8" />
+</UserControl>

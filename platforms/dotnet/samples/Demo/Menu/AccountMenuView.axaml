@@ -1,0 +1,24 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Demo.Menu.AccountMenuView">
+  <!-- Swift CallCommands' menu as a macOS context menu (view/menu/AccountMenu.tsx Panel): the panel colours of both schemes.
+       The web build blurs what is behind the panel (backdrop-filter); Avalonia has no such blur, so the translucent fill stays. -->
+  <UserControl.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Dark">
+          <Color x:Key="Menu.Fill">#d12c2c2e</Color>
+          <Color x:Key="Menu.Outline">#29ffffff</Color>
+          <Color x:Key="Menu.Shadow">#80000000</Color>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Light">
+          <Color x:Key="Menu.Fill">#dbf6f6f6</Color>
+          <Color x:Key="Menu.Outline">#1f000000</Color>
+          <Color x:Key="Menu.Shadow">#38000000</Color>
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </UserControl.Resources>
+  <!-- The panels are absolute children of this canvas: the main panel at the anchor, the flyout beside it. -->
+  <Canvas x:Name="Layer" />
+</UserControl>

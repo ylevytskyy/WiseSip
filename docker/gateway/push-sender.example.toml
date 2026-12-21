@@ -1,0 +1,27 @@
+# The push sender's settings (wisesip-push-sender --config). Copy this file to push-sender.toml and edit it.
+# It holds the paths of the key files and ids, not the keys: put the files into the secrets/ directory next to
+# compose.yml (compose.yml mounts it at /etc/wisesip/secrets) and never commit them.
+
+# Where the gateway's JSON POST arrives, inside the compose network. Only the gateway can reach it; leave it.
+listen = "0.0.0.0:8787"
+
+# How long one push may take at Apple or Google, in milliseconds. The gateway waits 3 s for each attempt, so keep
+# this below 3000.
+# vendor_timeout_ms = 2700
+
+# A PEM file of the one root certificate to trust for Apple and Google instead of the system's roots. Only for a
+# proxy that re-signs TLS. Absent: the system's roots.
+# root_ca = "/etc/wisesip/secrets/root-ca.pem"
+
+# iPhones (APNs). Fill in and remove the # in front of each line to turn it on.
+# [apns]
+# The .p8 key file Apple gave out (Apple developer account, Keys, Apple Push Notifications service).
+# key_path = "/etc/wisesip/secrets/AuthKey_XXXXXXXXXX.p8"
+# The 10-character key id (the XXXXXXXXXX of the file name) and your 10-character team id.
+# key_id = "XXXXXXXXXX"
+# team_id = "YYYYYYYYYY"
+
+# Android phones (FCM). Fill in and remove the # in front of each line to turn it on.
+# [fcm]
+# The service-account JSON file of your Firebase project (Project settings, Service accounts, Generate new private key).
+# service_account_path = "/etc/wisesip/secrets/firebase-service-account.json"

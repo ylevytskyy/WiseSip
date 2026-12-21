@@ -1,0 +1,26 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:dc="clr-namespace:Demo.Design.Controls"
+             xmlns:s="clr-namespace:Demo.Stage"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Stage.StageView"
+             x:DataType="m:PhoneModelObserver"
+             AutomationProperties.AutomationId="stage"
+             ClipToBounds="True">
+  <!-- Swift StageView (Stage.tsx): backdrop, the far end's black, the dim, the centre, the call layers, then the controls layer on top. -->
+  <Grid x:Name="Root" Background="{DynamicResource Brush.Stage}">
+    <s:BackdropView />
+    <Border x:Name="Video" Background="Black" Opacity="0" IsHitTestVisible="False" />
+    <!-- rgba(0,0,0,0.55) -->
+    <Border x:Name="Dim" Background="#8C000000" IsVisible="False" IsHitTestVisible="False" />
+    <Panel x:Name="CentreLayer" />
+    <Panel x:Name="PreviewLayer" />
+    <Grid x:Name="TilesLayer" RowDefinitions="Auto,*,92" Margin="14" />
+    <Panel x:Name="ListLayer" AutomationProperties.AutomationId="stage-calls" Margin="14,66,14,14" IsVisible="False" />
+    <Grid x:Name="Controls" AutomationProperties.AutomationId="stage-controls" RowDefinitions="Auto,Auto,*,Auto" Margin="14">
+      <s:TopBarView />
+      <s:StageToastView Grid.Row="1" Margin="0,10,0,10" />
+    </Grid>
+  </Grid>
+</UserControl>

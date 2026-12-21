@@ -1,0 +1,10 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Demo.Shell.ShellView"
+             AutomationProperties.AutomationId="shell">
+  <!-- The panes are built in code (ShellView.axaml.cs): the wide or the narrow tree is mounted, never both, as Shell.tsx does. -->
+  <Grid x:Name="Root" ClipToBounds="True">
+    <Panel x:Name="Body" />
+    <Panel x:Name="Overlays" />
+  </Grid>
+</UserControl>

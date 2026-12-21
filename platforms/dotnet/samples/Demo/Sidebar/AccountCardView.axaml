@@ -1,0 +1,40 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:s="clr-namespace:Demo.Sidebar"
+             xmlns:v="clr-namespace:Demo.Core.View;assembly=Demo.Core"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Sidebar.AccountCardView"
+             x:DataType="m:PhoneModelObserver">
+  <!-- Swift AccountChip (AccountCard.tsx): every switched-on account with its registration. -->
+  <d:Card Radius="14" Padding="9,9,9,10">
+    <StackPanel Spacing="8">
+      <Grid Margin="0,0,0,-1">
+        <d:AppText Text="{d:T accountsTitle}" Size="11" Weight="Semibold" Tone="Secondary" VerticalAlignment="Center" />
+        <d:PressableScale x:Name="MenuButton" HorizontalAlignment="Right" AutomationProperties.Name="{d:T accountMenuLabel}">
+          <d:Icon Symbol="ellipsis.circle" Size="15" />
+        </d:PressableScale>
+      </Grid>
+      <ItemsControl x:Name="Rows">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Spacing="8" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="v:AccountView">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <d:Avatar Peer="{Binding User}" Size="30" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Margin="8,0" Spacing="1" VerticalAlignment="Center">
+                <d:AppText Text="{Binding Label}" Size="13" Weight="Semibold" Lines="1" />
+                <d:AppText Text="{Binding Subtitle}" Size="10" Tone="Secondary" Lines="1" />
+              </StackPanel>
+              <!-- (30 - 21) / 2 is 4.5: the browser puts the capsule at 5, Avalonia's rounding at 4. -->
+              <s:RegistrationBadge Grid.Column="2" Registration="{Binding Registration}" VerticalAlignment="Top" Margin="0,5,0,0" />
+            </Grid>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </StackPanel>
+  </d:Card>
+</UserControl>

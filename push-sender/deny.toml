@@ -1,0 +1,27 @@
+# The push sender's own dependency policy (decisions D4 and F9). It is a separate Cargo workspace, so the root
+# deny.toml (which bans crypto crates) does not apply; this one bans nothing. The licence list is the root
+# list plus what rustls and its roots need; ADR 0006 gets a line saying so (see the slice report).
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+  "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0",
+  # webpki-root-certs (reached through rustls-platform-verifier, a dependency of reqwest): the list of
+  # root certificates is data under a permissive data licence, with no copyleft term (decision F9).
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

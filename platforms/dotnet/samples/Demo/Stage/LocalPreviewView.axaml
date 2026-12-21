@@ -1,0 +1,23 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             x:Class="Demo.Stage.LocalPreviewView"
+             Width="176" Height="132"
+             AutomationProperties.AutomationId="local-preview">
+  <!-- LocalPreview.tsx: what this side sends, small, in the corner (Swift SelfView). Shadow 0 6px 28px rgba(0,0,0,0.5); the live camera
+       picture comes with the native module (milestone 4), so only the placeholders are drawn. -->
+  <Border x:Name="Shadow" CornerRadius="14" BoxShadow="0 6 28 0 #80000000">
+    <Grid>
+      <Border CornerRadius="14" ClipToBounds="True" Background="#1A1A1A">
+        <StackPanel x:Name="Placeholder" Spacing="6" HorizontalAlignment="Center" VerticalAlignment="Center">
+          <d:Icon x:Name="Glyph" Size="20" Foreground="#B3FFFFFF" HorizontalAlignment="Center" />
+          <d:AppText x:Name="Caption" Size="11" Weight="Medium" Foreground="#B3FFFFFF" HorizontalAlignment="Center" />
+        </StackPanel>
+      </Border>
+      <Border Background="#8C000000" CornerRadius="999" Padding="7,3" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="7">
+        <d:AppText Text="{d:T stageSelfYou}" Size="10" Weight="Semibold" Foreground="White" />
+      </Border>
+      <Border CornerRadius="14" BorderThickness="1" BorderBrush="#38FFFFFF" IsHitTestVisible="False" />
+    </Grid>
+  </Border>
+</UserControl>

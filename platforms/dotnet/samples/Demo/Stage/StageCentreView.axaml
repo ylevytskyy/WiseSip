@@ -1,0 +1,11 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:dc="clr-namespace:Demo.Design.Controls"
+             xmlns:s="clr-namespace:Demo.Stage"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Stage.StageCentreView"
+             x:DataType="m:PhoneModelObserver">
+  <!-- AudioCallView.tsx StageCentre: what the middle shows for the focus call. The content is built in code (StageCentreView.axaml.cs). -->
+  <Panel x:Name="Host" />
+</UserControl>

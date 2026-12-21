@@ -1,0 +1,15 @@
+[package]
+name = "wisesip-testproxy"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A registrar and proxy over UDP for tests and conformance runs"
+
+[dependencies]
+wisesip-sip = { path = "../wisesip-sip" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+wisesip-core = { path = "../wisesip-core" }
+wisesip-video = { path = "../wisesip-video" }

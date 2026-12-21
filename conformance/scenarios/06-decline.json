@@ -1,0 +1,15 @@
+{
+  "name": "decline",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a"},
+    {"do": "start", "phone": "b"},
+    {"expect": "registration", "phone": "a", "state": "registered"},
+    {"expect": "registration", "phone": "b", "state": "registered"},
+    {"do": "dial", "phone": "a", "to": "b", "video": true},
+    {"expect": "call", "phone": "b", "state": "incoming"},
+    {"do": "decline", "phone": "b"},
+    {"expect": "call", "phone": "b", "state": "ended", "end": ["local_declined"]},
+    {"expect": "call", "phone": "a", "state": "ended", "end": {"testproxy": ["declined"], "pbx": ["rejected"]}}
+  ]
+}

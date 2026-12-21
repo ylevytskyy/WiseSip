@@ -1,0 +1,17 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:c="clr-namespace:Demo.Design.Controls"
+             x:Class="Demo.Stage.StageToastView">
+  <!-- StageToast.tsx: a short notice in a glass capsule, inert (touches reach the calls under it) and read out by a screen reader. -->
+  <Grid x:Name="Layer" AutomationProperties.AutomationId="toast-layer" IsHitTestVisible="False" IsVisible="False" HorizontalAlignment="Center">
+    <Border x:Name="Alert" AutomationProperties.LiveSetting="Polite">
+      <c:StageGlass AutomationProperties.AutomationId="toast" Radius="999">
+        <StackPanel Orientation="Horizontal" Spacing="6" Margin="14,9">
+          <d:Icon x:Name="Glyph" Size="12.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.StageText}" />
+          <d:AppText x:Name="Words" Size="12.5" Weight="Medium" Tone="Stage" VerticalAlignment="Center" />
+        </StackPanel>
+      </c:StageGlass>
+    </Border>
+  </Grid>
+</UserControl>

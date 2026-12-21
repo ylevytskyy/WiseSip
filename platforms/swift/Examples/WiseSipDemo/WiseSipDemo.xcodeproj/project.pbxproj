@@ -1,0 +1,858 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		03470CC08138C79DEE33CA34 /* AccountPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4E696D745E5E1A7DB72FE14 /* AccountPolicy.swift */; };
+		053F91F8BFF0905B3DCC7E66 /* Peer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0105FBAF35AE5F375E79F1 /* Peer.swift */; };
+		05768C547D88A1648974FF2C /* CallBoardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAD30F464D97945E666A7A2A /* CallBoardTests.swift */; };
+		10B138E6ED71FCE4A5D713BE /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 567789C22BB1F33EB95F4BB2 /* ContentView.swift */; };
+		13312C99D2AEDBE986F40CAC /* StatsHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F61DF6C670BB3C15BF295D /* StatsHistory.swift */; };
+		1513E23543DA2CE99C71E81E /* PhoneStatusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42AA35B10C997235455597A6 /* PhoneStatusTests.swift */; };
+		1AED2F4D9A0E25DBF802DA2A /* InspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C658CB9F9E52A9C56093F4D /* InspectorView.swift */; };
+		1B39882124B3C2313974633C /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DB9D401CE5939323F0F4F1D /* SidebarView.swift */; };
+		1DE2F871AE4A1EF645C9A1F1 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFFC36FBD404615D5C91D98A /* Keychain.swift */; };
+		2908ADB49CBB7680FAC86AF0 /* WiseSip in Frameworks */ = {isa = PBXBuildFile; productRef = 4459B549E82E2ABE5A1A2A78 /* WiseSip */; };
+		2A89CBA1AC8310DBADF69E36 /* WiseSip in Frameworks */ = {isa = PBXBuildFile; productRef = 27B9524624001855A900CEC7 /* WiseSip */; };
+		32BBF460EAF2B2E389E17A48 /* StageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3CE6095C2B62AE187F0DDEF /* StageView.swift */; };
+		33674701EDE2884768BF8DDA /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 6F41971065AD929ED0E74506 /* Localizable.strings */; };
+		39668427A614DD303B33DE9D /* PhoneModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A882006396E19C707377FD56 /* PhoneModel.swift */; };
+		4047DFDF9F56F8F529E76CA5 /* AccountProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D7536DFF20F1B2919EC6059 /* AccountProfile.swift */; };
+		41DF46307AC0A0A74E7CD5F4 /* PhoneStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5728A56AB4E5A6B569328DE /* PhoneStatus.swift */; };
+		47B044F4305E9B1BDDDE297B /* DialFromTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B22E687C068B421D0A8230EC /* DialFromTests.swift */; };
+		51F9050F1AAEFE8ADBC17149 /* AccountSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FD814FDD11FAC723A6BD1AB /* AccountSession.swift */; };
+		563EE759D802495D7F5E442D /* L10n.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37F424037E19255DE2CE8679 /* L10n.swift */; };
+		58775CC7C3F2E65AF8733343 /* AccountEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EBE3115BE16F538A8900CD0 /* AccountEditorView.swift */; };
+		595F0430674E09BD065C1521 /* CallHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D204E59C5D194B0234B3343 /* CallHistoryTests.swift */; };
+		6761A6B37C1DA71DE9E01D4E /* WiseSipDemoKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 5A1DBF554FBF6AF967F57DF0 /* WiseSipDemoKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		6965A1F8146FABB7FDC7E188 /* WiseSipUI in Frameworks */ = {isa = PBXBuildFile; productRef = CA59D208A8B87F7E557337D8 /* WiseSipUI */; };
+		6F2A6E80142AB60A2CDEC913 /* CallBoard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7964E5B0E39F46CBA678FA7A /* CallBoard.swift */; };
+		729D2B88D4FA976BE5A1CAFB /* VideoRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3178B622E64C629E8CEE8BDC /* VideoRenderer.swift */; };
+		792774CD67BBCAAEEE0A6736 /* CallListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD44A0610F4A5587134C8CBE /* CallListView.swift */; };
+		7B095388F23FFDEF24FCEC40 /* Localizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B159B64376BD4BDD65D472A /* Localizer.swift */; };
+		7D706DF1DCA340626A02263B /* guard.c in Sources */ = {isa = PBXBuildFile; fileRef = 416AEF195E4DB4EBC912DF0D /* guard.c */; };
+		7E9D3D4EAE687F36168CEE13 /* Launch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50833E843977259DF374BFF /* Launch.swift */; };
+		865488AE3AE8840DD558B5D0 /* WiseSipDemoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7320522A6D3F04336E436F61 /* WiseSipDemoApp.swift */; };
+		89DEF064D68842AF585A8802 /* LogTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 987F4D3016F8AA480FC60E62 /* LogTime.swift */; };
+		A4B10FE277DDA053E9C73960 /* WiseSipDemoKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5A1DBF554FBF6AF967F57DF0 /* WiseSipDemoKit.framework */; };
+		A84771711E49B8281C8CA482 /* AccountStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C816EC75A1A31CFF1128A6 /* AccountStoreTests.swift */; };
+		AA2FA991C48594C6B0B344FA /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD823A9FB47D94716441BA42 /* Theme.swift */; };
+		ADE6FB6996997825DB027E46 /* LogTimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B81C9896C07E244A779A622C /* LogTimeTests.swift */; };
+		B0D4EA585D45BF988E3A883F /* AccountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECD9E80116D734B07E8B1650 /* AccountStore.swift */; };
+		B19F8ACE8179832592A2E077 /* WiseSipDemoKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5A1DBF554FBF6AF967F57DF0 /* WiseSipDemoKit.framework */; };
+		B1A3DE3504648663B75D7D7C /* WiseSipDemoKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 5A1DBF554FBF6AF967F57DF0 /* WiseSipDemoKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		B1F2232DE52832143AA084DA /* CallHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD425C98E385B5CBEEF3A44D /* CallHistory.swift */; };
+		C2210F3652A8569A15E6FD4D /* TestGuardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E13F32F8FAC5CCD4536CE23B /* TestGuardTests.swift */; };
+		C28AE77EBC1E800106CFBB69 /* ThemePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 402A7D244FB8FDC4B514833D /* ThemePalette.swift */; };
+		C39AC04741F0ACA82FA066B1 /* WiseSip in Frameworks */ = {isa = PBXBuildFile; productRef = BF7E5DF7C48551B8D1A6444E /* WiseSip */; };
+		C4586A01BD0500E1C3B667B4 /* PhoneEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 513F8C2C585523DCC19E4AD1 /* PhoneEvent.swift */; };
+		C4B5DFE8438CBFBE90516AA5 /* StatsHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E92F9FEE4411D6B7FDFFC4B /* StatsHistoryTests.swift */; };
+		CB8C75D9DA86CD5050D6C9E2 /* LaunchOptionsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2CE99782F8F12A77176CFC5 /* LaunchOptionsTests.swift */; };
+		CE0F7A8836E86005AA8881A2 /* CallTilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ABB0B3D1D21C5382C044A12 /* CallTilesView.swift */; };
+		D743B88AB532DB44F60ACBCF /* DSComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91F718AA14ECF10DD8A2B0DD /* DSComponents.swift */; };
+		DE722AA99CC5CD988E70B60A /* DialFrom.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12E1A77903C2D8098B20FAD1 /* DialFrom.swift */; };
+		DF505263C7D57302F2C4CF4D /* AccountPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65BF393F21767086E6689550 /* AccountPolicyTests.swift */; };
+		E043EB88B22F2D7FEA104FDA /* PeerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4C032182AFFF4A4436DA4E5 /* PeerTests.swift */; };
+		E704E78AD5B386B64E38D871 /* LocalizationParityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 293B90381F41C83314A61AA4 /* LocalizationParityTests.swift */; };
+		F78395C9BCC3D51CA2525ECD /* DesignTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = D219DD3F7EADE395DB727FAB /* DesignTokens.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		18F4710AC643953A660A7346 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 5D0995A14F170228BDB82BDB /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 5FF87122DF9560EEB85D25AA;
+			remoteInfo = WiseSipDemoKit;
+		};
+		D1D93DB4460906E4B21CD539 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 5D0995A14F170228BDB82BDB /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 5FF87122DF9560EEB85D25AA;
+			remoteInfo = WiseSipDemoKit;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		25803CA18DC6FCD5D0C9E0FE /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				B1A3DE3504648663B75D7D7C /* WiseSipDemoKit.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		716E42F9C8E71D8EE7C59924 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				6761A6B37C1DA71DE9E01D4E /* WiseSipDemoKit.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0D7536DFF20F1B2919EC6059 /* AccountProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountProfile.swift; sourceTree = "<group>"; };
+		0DE50210E49482F5A20F327F /* WiseSipDemoKitTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WiseSipDemoKitTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		0E92F9FEE4411D6B7FDFFC4B /* StatsHistoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsHistoryTests.swift; sourceTree = "<group>"; };
+		12E1A77903C2D8098B20FAD1 /* DialFrom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialFrom.swift; sourceTree = "<group>"; };
+		1C658CB9F9E52A9C56093F4D /* InspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorView.swift; sourceTree = "<group>"; };
+		293B90381F41C83314A61AA4 /* LocalizationParityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalizationParityTests.swift; sourceTree = "<group>"; };
+		3178B622E64C629E8CEE8BDC /* VideoRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoRenderer.swift; sourceTree = "<group>"; };
+		37F424037E19255DE2CE8679 /* L10n.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = L10n.swift; sourceTree = "<group>"; };
+		3D204E59C5D194B0234B3343 /* CallHistoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallHistoryTests.swift; sourceTree = "<group>"; };
+		3FD814FDD11FAC723A6BD1AB /* AccountSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountSession.swift; sourceTree = "<group>"; };
+		402A7D244FB8FDC4B514833D /* ThemePalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemePalette.swift; sourceTree = "<group>"; };
+		416AEF195E4DB4EBC912DF0D /* guard.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = guard.c; sourceTree = "<group>"; };
+		42AA35B10C997235455597A6 /* PhoneStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneStatusTests.swift; sourceTree = "<group>"; };
+		4ABB0B3D1D21C5382C044A12 /* CallTilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallTilesView.swift; sourceTree = "<group>"; };
+		513F8C2C585523DCC19E4AD1 /* PhoneEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneEvent.swift; sourceTree = "<group>"; };
+		567789C22BB1F33EB95F4BB2 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		5A1DBF554FBF6AF967F57DF0 /* WiseSipDemoKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = WiseSipDemoKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		65BF393F21767086E6689550 /* AccountPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountPolicyTests.swift; sourceTree = "<group>"; };
+		72B956FA8558203A9DB4BDA4 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		73137627F7522BC7486D74C3 /* uk */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = uk; path = uk.lproj/Localizable.strings; sourceTree = "<group>"; };
+		7320522A6D3F04336E436F61 /* WiseSipDemoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiseSipDemoApp.swift; sourceTree = "<group>"; };
+		7964E5B0E39F46CBA678FA7A /* CallBoard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallBoard.swift; sourceTree = "<group>"; };
+		7B159B64376BD4BDD65D472A /* Localizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localizer.swift; sourceTree = "<group>"; };
+		7EBE3115BE16F538A8900CD0 /* AccountEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountEditorView.swift; sourceTree = "<group>"; };
+		7F7914ED234C462E9BD5891B /* pl */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pl; path = pl.lproj/Localizable.strings; sourceTree = "<group>"; };
+		91F718AA14ECF10DD8A2B0DD /* DSComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DSComponents.swift; sourceTree = "<group>"; };
+		932D2D828C6DA0E5726B6B3A /* swift */ = {isa = PBXFileReference; lastKnownFileType = folder; name = swift; path = ../..; sourceTree = SOURCE_ROOT; };
+		987F4D3016F8AA480FC60E62 /* LogTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogTime.swift; sourceTree = "<group>"; };
+		9DB9D401CE5939323F0F4F1D /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
+		A50833E843977259DF374BFF /* Launch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Launch.swift; sourceTree = "<group>"; };
+		A6F61DF6C670BB3C15BF295D /* StatsHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsHistory.swift; sourceTree = "<group>"; };
+		A882006396E19C707377FD56 /* PhoneModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneModel.swift; sourceTree = "<group>"; };
+		B22E687C068B421D0A8230EC /* DialFromTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialFromTests.swift; sourceTree = "<group>"; };
+		B81C9896C07E244A779A622C /* LogTimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogTimeTests.swift; sourceTree = "<group>"; };
+		BAD30F464D97945E666A7A2A /* CallBoardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallBoardTests.swift; sourceTree = "<group>"; };
+		C4E696D745E5E1A7DB72FE14 /* AccountPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountPolicy.swift; sourceTree = "<group>"; };
+		CFFC36FBD404615D5C91D98A /* Keychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
+		D219DD3F7EADE395DB727FAB /* DesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokens.swift; sourceTree = "<group>"; };
+		D2CE99782F8F12A77176CFC5 /* LaunchOptionsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchOptionsTests.swift; sourceTree = "<group>"; };
+		D3CE6095C2B62AE187F0DDEF /* StageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageView.swift; sourceTree = "<group>"; };
+		D5728A56AB4E5A6B569328DE /* PhoneStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneStatus.swift; sourceTree = "<group>"; };
+		D6C816EC75A1A31CFF1128A6 /* AccountStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountStoreTests.swift; sourceTree = "<group>"; };
+		D8A122C7FE833F5AA668B73D /* WiseSipDemo.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WiseSipDemo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		DC0105FBAF35AE5F375E79F1 /* Peer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Peer.swift; sourceTree = "<group>"; };
+		DD823A9FB47D94716441BA42 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		E13F32F8FAC5CCD4536CE23B /* TestGuardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestGuardTests.swift; sourceTree = "<group>"; };
+		ECD9E80116D734B07E8B1650 /* AccountStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountStore.swift; sourceTree = "<group>"; };
+		F4C032182AFFF4A4436DA4E5 /* PeerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerTests.swift; sourceTree = "<group>"; };
+		FD425C98E385B5CBEEF3A44D /* CallHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallHistory.swift; sourceTree = "<group>"; };
+		FD44A0610F4A5587134C8CBE /* CallListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallListView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		8082AD2A688F0E16BD70A2A2 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B19F8ACE8179832592A2E077 /* WiseSipDemoKit.framework in Frameworks */,
+				C39AC04741F0ACA82FA066B1 /* WiseSip in Frameworks */,
+				6965A1F8146FABB7FDC7E188 /* WiseSipUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8385A792A079F1B3CC0E9263 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2A89CBA1AC8310DBADF69E36 /* WiseSip in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DAE3BCA3A617D01A1644C333 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A4B10FE277DDA053E9C73960 /* WiseSipDemoKit.framework in Frameworks */,
+				2908ADB49CBB7680FAC86AF0 /* WiseSip in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		045963F02BF872D8C956EE62 /* WiseSipDemoKit */ = {
+			isa = PBXGroup;
+			children = (
+				C4E696D745E5E1A7DB72FE14 /* AccountPolicy.swift */,
+				0D7536DFF20F1B2919EC6059 /* AccountProfile.swift */,
+				ECD9E80116D734B07E8B1650 /* AccountStore.swift */,
+				7964E5B0E39F46CBA678FA7A /* CallBoard.swift */,
+				FD425C98E385B5CBEEF3A44D /* CallHistory.swift */,
+				12E1A77903C2D8098B20FAD1 /* DialFrom.swift */,
+				A50833E843977259DF374BFF /* Launch.swift */,
+				987F4D3016F8AA480FC60E62 /* LogTime.swift */,
+				DC0105FBAF35AE5F375E79F1 /* Peer.swift */,
+				513F8C2C585523DCC19E4AD1 /* PhoneEvent.swift */,
+				D5728A56AB4E5A6B569328DE /* PhoneStatus.swift */,
+				A6F61DF6C670BB3C15BF295D /* StatsHistory.swift */,
+			);
+			name = WiseSipDemoKit;
+			path = Sources/WiseSipDemoKit;
+			sourceTree = "<group>";
+		};
+		0758B79195BC434BBB3549E4 /* WiseSipDemo */ = {
+			isa = PBXGroup;
+			children = (
+				7EBE3115BE16F538A8900CD0 /* AccountEditorView.swift */,
+				3FD814FDD11FAC723A6BD1AB /* AccountSession.swift */,
+				FD44A0610F4A5587134C8CBE /* CallListView.swift */,
+				4ABB0B3D1D21C5382C044A12 /* CallTilesView.swift */,
+				567789C22BB1F33EB95F4BB2 /* ContentView.swift */,
+				1C658CB9F9E52A9C56093F4D /* InspectorView.swift */,
+				CFFC36FBD404615D5C91D98A /* Keychain.swift */,
+				A882006396E19C707377FD56 /* PhoneModel.swift */,
+				9DB9D401CE5939323F0F4F1D /* SidebarView.swift */,
+				D3CE6095C2B62AE187F0DDEF /* StageView.swift */,
+				DD823A9FB47D94716441BA42 /* Theme.swift */,
+				3178B622E64C629E8CEE8BDC /* VideoRenderer.swift */,
+				7320522A6D3F04336E436F61 /* WiseSipDemoApp.swift */,
+				CE958166E2CDFA23181FAE55 /* DesignSystem */,
+				71E721293F94A54ADF655C64 /* Localization */,
+				E19D4440F3FE51F023D1DBD2 /* Resources */,
+			);
+			name = WiseSipDemo;
+			path = Sources/WiseSipDemo;
+			sourceTree = "<group>";
+		};
+		265187DFAE45924592883795 = {
+			isa = PBXGroup;
+			children = (
+				8A3999D328B21A6783064857 /* Packages */,
+				0758B79195BC434BBB3549E4 /* WiseSipDemo */,
+				045963F02BF872D8C956EE62 /* WiseSipDemoKit */,
+				E934F8B3330025830B565CA5 /* WiseSipDemoKitTests */,
+				2A85ECC7708A50FF45D0D7AE /* WiseSipTestGuard */,
+				7B8AE3FA737E4881F123B15D /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		2A85ECC7708A50FF45D0D7AE /* WiseSipTestGuard */ = {
+			isa = PBXGroup;
+			children = (
+				416AEF195E4DB4EBC912DF0D /* guard.c */,
+			);
+			name = WiseSipTestGuard;
+			path = ../../Sources/WiseSipTestGuard;
+			sourceTree = "<group>";
+		};
+		71E721293F94A54ADF655C64 /* Localization */ = {
+			isa = PBXGroup;
+			children = (
+				37F424037E19255DE2CE8679 /* L10n.swift */,
+				7B159B64376BD4BDD65D472A /* Localizer.swift */,
+			);
+			path = Localization;
+			sourceTree = "<group>";
+		};
+		7B8AE3FA737E4881F123B15D /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				D8A122C7FE833F5AA668B73D /* WiseSipDemo.app */,
+				5A1DBF554FBF6AF967F57DF0 /* WiseSipDemoKit.framework */,
+				0DE50210E49482F5A20F327F /* WiseSipDemoKitTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		8A3999D328B21A6783064857 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				932D2D828C6DA0E5726B6B3A /* swift */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		CE958166E2CDFA23181FAE55 /* DesignSystem */ = {
+			isa = PBXGroup;
+			children = (
+				D219DD3F7EADE395DB727FAB /* DesignTokens.swift */,
+				91F718AA14ECF10DD8A2B0DD /* DSComponents.swift */,
+				402A7D244FB8FDC4B514833D /* ThemePalette.swift */,
+			);
+			path = DesignSystem;
+			sourceTree = "<group>";
+		};
+		E19D4440F3FE51F023D1DBD2 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				6F41971065AD929ED0E74506 /* Localizable.strings */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		E934F8B3330025830B565CA5 /* WiseSipDemoKitTests */ = {
+			isa = PBXGroup;
+			children = (
+				65BF393F21767086E6689550 /* AccountPolicyTests.swift */,
+				D6C816EC75A1A31CFF1128A6 /* AccountStoreTests.swift */,
+				BAD30F464D97945E666A7A2A /* CallBoardTests.swift */,
+				3D204E59C5D194B0234B3343 /* CallHistoryTests.swift */,
+				B22E687C068B421D0A8230EC /* DialFromTests.swift */,
+				D2CE99782F8F12A77176CFC5 /* LaunchOptionsTests.swift */,
+				293B90381F41C83314A61AA4 /* LocalizationParityTests.swift */,
+				B81C9896C07E244A779A622C /* LogTimeTests.swift */,
+				F4C032182AFFF4A4436DA4E5 /* PeerTests.swift */,
+				42AA35B10C997235455597A6 /* PhoneStatusTests.swift */,
+				0E92F9FEE4411D6B7FDFFC4B /* StatsHistoryTests.swift */,
+				E13F32F8FAC5CCD4536CE23B /* TestGuardTests.swift */,
+			);
+			name = WiseSipDemoKitTests;
+			path = Tests/WiseSipDemoKitTests;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		4C746FA5C4BAEBBA33C708F0 /* WiseSipDemoKitTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 32BDCDDE1A412D738C9BC5AA /* Build configuration list for PBXNativeTarget "WiseSipDemoKitTests" */;
+			buildPhases = (
+				6F0E43DBD9B4F86D4F252381 /* Sources */,
+				DAE3BCA3A617D01A1644C333 /* Frameworks */,
+				25803CA18DC6FCD5D0C9E0FE /* Embed Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				4578E69EE6E49D8B23D54925 /* PBXTargetDependency */,
+			);
+			name = WiseSipDemoKitTests;
+			packageProductDependencies = (
+				4459B549E82E2ABE5A1A2A78 /* WiseSip */,
+			);
+			productName = WiseSipDemoKitTests;
+			productReference = 0DE50210E49482F5A20F327F /* WiseSipDemoKitTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		5FF87122DF9560EEB85D25AA /* WiseSipDemoKit */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FD23F0C66B1EFAD97BE1789D /* Build configuration list for PBXNativeTarget "WiseSipDemoKit" */;
+			buildPhases = (
+				4863037FD25E11AA1A1175A8 /* Sources */,
+				8385A792A079F1B3CC0E9263 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = WiseSipDemoKit;
+			packageProductDependencies = (
+				27B9524624001855A900CEC7 /* WiseSip */,
+			);
+			productName = WiseSipDemoKit;
+			productReference = 5A1DBF554FBF6AF967F57DF0 /* WiseSipDemoKit.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		E5AAE3BD58E0204368B5C2D1 /* WiseSipDemo */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3B0710908F06C7E78E0F9BC7 /* Build configuration list for PBXNativeTarget "WiseSipDemo" */;
+			buildPhases = (
+				6BCF4A16B8EEB6719C412183 /* Sources */,
+				938B798E064FEE3D97B5A03F /* Resources */,
+				8082AD2A688F0E16BD70A2A2 /* Frameworks */,
+				716E42F9C8E71D8EE7C59924 /* Embed Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B881184704F10FEE419A9DD9 /* PBXTargetDependency */,
+			);
+			name = WiseSipDemo;
+			packageProductDependencies = (
+				BF7E5DF7C48551B8D1A6444E /* WiseSip */,
+				CA59D208A8B87F7E557337D8 /* WiseSipUI */,
+			);
+			productName = WiseSipDemo;
+			productReference = D8A122C7FE833F5AA668B73D /* WiseSipDemo.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		5D0995A14F170228BDB82BDB /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					4C746FA5C4BAEBBA33C708F0 = {
+						ProvisioningStyle = Manual;
+					};
+					5FF87122DF9560EEB85D25AA = {
+						ProvisioningStyle = Manual;
+					};
+					E5AAE3BD58E0204368B5C2D1 = {
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = 624214C678F8A81EAF1EC712 /* Build configuration list for PBXProject "WiseSipDemo" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+				pl,
+				uk,
+			);
+			mainGroup = 265187DFAE45924592883795;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				BCCE0E69F7A2889C53164F5A /* XCLocalSwiftPackageReference "../.." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 7B8AE3FA737E4881F123B15D /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				5FF87122DF9560EEB85D25AA /* WiseSipDemoKit */,
+				E5AAE3BD58E0204368B5C2D1 /* WiseSipDemo */,
+				4C746FA5C4BAEBBA33C708F0 /* WiseSipDemoKitTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		938B798E064FEE3D97B5A03F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				33674701EDE2884768BF8DDA /* Localizable.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		4863037FD25E11AA1A1175A8 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				03470CC08138C79DEE33CA34 /* AccountPolicy.swift in Sources */,
+				4047DFDF9F56F8F529E76CA5 /* AccountProfile.swift in Sources */,
+				B0D4EA585D45BF988E3A883F /* AccountStore.swift in Sources */,
+				6F2A6E80142AB60A2CDEC913 /* CallBoard.swift in Sources */,
+				B1F2232DE52832143AA084DA /* CallHistory.swift in Sources */,
+				DE722AA99CC5CD988E70B60A /* DialFrom.swift in Sources */,
+				7E9D3D4EAE687F36168CEE13 /* Launch.swift in Sources */,
+				89DEF064D68842AF585A8802 /* LogTime.swift in Sources */,
+				053F91F8BFF0905B3DCC7E66 /* Peer.swift in Sources */,
+				C4586A01BD0500E1C3B667B4 /* PhoneEvent.swift in Sources */,
+				41DF46307AC0A0A74E7CD5F4 /* PhoneStatus.swift in Sources */,
+				13312C99D2AEDBE986F40CAC /* StatsHistory.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6BCF4A16B8EEB6719C412183 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				58775CC7C3F2E65AF8733343 /* AccountEditorView.swift in Sources */,
+				51F9050F1AAEFE8ADBC17149 /* AccountSession.swift in Sources */,
+				792774CD67BBCAAEEE0A6736 /* CallListView.swift in Sources */,
+				CE0F7A8836E86005AA8881A2 /* CallTilesView.swift in Sources */,
+				10B138E6ED71FCE4A5D713BE /* ContentView.swift in Sources */,
+				D743B88AB532DB44F60ACBCF /* DSComponents.swift in Sources */,
+				F78395C9BCC3D51CA2525ECD /* DesignTokens.swift in Sources */,
+				1AED2F4D9A0E25DBF802DA2A /* InspectorView.swift in Sources */,
+				1DE2F871AE4A1EF645C9A1F1 /* Keychain.swift in Sources */,
+				563EE759D802495D7F5E442D /* L10n.swift in Sources */,
+				7B095388F23FFDEF24FCEC40 /* Localizer.swift in Sources */,
+				39668427A614DD303B33DE9D /* PhoneModel.swift in Sources */,
+				1B39882124B3C2313974633C /* SidebarView.swift in Sources */,
+				32BBF460EAF2B2E389E17A48 /* StageView.swift in Sources */,
+				AA2FA991C48594C6B0B344FA /* Theme.swift in Sources */,
+				C28AE77EBC1E800106CFBB69 /* ThemePalette.swift in Sources */,
+				729D2B88D4FA976BE5A1CAFB /* VideoRenderer.swift in Sources */,
+				865488AE3AE8840DD558B5D0 /* WiseSipDemoApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6F0E43DBD9B4F86D4F252381 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DF505263C7D57302F2C4CF4D /* AccountPolicyTests.swift in Sources */,
+				A84771711E49B8281C8CA482 /* AccountStoreTests.swift in Sources */,
+				05768C547D88A1648974FF2C /* CallBoardTests.swift in Sources */,
+				595F0430674E09BD065C1521 /* CallHistoryTests.swift in Sources */,
+				47B044F4305E9B1BDDDE297B /* DialFromTests.swift in Sources */,
+				CB8C75D9DA86CD5050D6C9E2 /* LaunchOptionsTests.swift in Sources */,
+				E704E78AD5B386B64E38D871 /* LocalizationParityTests.swift in Sources */,
+				ADE6FB6996997825DB027E46 /* LogTimeTests.swift in Sources */,
+				E043EB88B22F2D7FEA104FDA /* PeerTests.swift in Sources */,
+				1513E23543DA2CE99C71E81E /* PhoneStatusTests.swift in Sources */,
+				C4B5DFE8438CBFBE90516AA5 /* StatsHistoryTests.swift in Sources */,
+				C2210F3652A8569A15E6FD4D /* TestGuardTests.swift in Sources */,
+				7D706DF1DCA340626A02263B /* guard.c in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		4578E69EE6E49D8B23D54925 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 5FF87122DF9560EEB85D25AA /* WiseSipDemoKit */;
+			targetProxy = 18F4710AC643953A660A7346 /* PBXContainerItemProxy */;
+		};
+		B881184704F10FEE419A9DD9 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 5FF87122DF9560EEB85D25AA /* WiseSipDemoKit */;
+			targetProxy = D1D93DB4460906E4B21CD539 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		6F41971065AD929ED0E74506 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				72B956FA8558203A9DB4BDA4 /* en */,
+				7F7914ED234C462E9BD5891B /* pl */,
+				73137627F7522BC7486D74C3 /* uk */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
+/* Begin XCBuildConfiguration section */
+		1AAC4417D7B86594C46784A5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		460EEECD497769ACACB451F3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/WiseSipDemo/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.wisesip.demo;
+				PRODUCT_NAME = WiseSipDemo;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		7175D1DBEE9F88E0D335C2B1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.wisesip.demo.kit;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 6.0;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Release;
+		};
+		AA706B191354273DB09E157A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.wisesip.demo.kittests;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		C6D86718AFEF34D08F554F9C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.wisesip.demo.kit;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 6.0;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Debug;
+		};
+		D53D0D04F1922021977EDD37 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		E01525280C885E0E87889353 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.wisesip.demo.kittests;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		FF857859CCD470430DFC0CED /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/WiseSipDemo/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.wisesip.demo;
+				PRODUCT_NAME = WiseSipDemo;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		32BDCDDE1A412D738C9BC5AA /* Build configuration list for PBXNativeTarget "WiseSipDemoKitTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA706B191354273DB09E157A /* Debug */,
+				E01525280C885E0E87889353 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3B0710908F06C7E78E0F9BC7 /* Build configuration list for PBXNativeTarget "WiseSipDemo" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FF857859CCD470430DFC0CED /* Debug */,
+				460EEECD497769ACACB451F3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		624214C678F8A81EAF1EC712 /* Build configuration list for PBXProject "WiseSipDemo" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1AAC4417D7B86594C46784A5 /* Debug */,
+				D53D0D04F1922021977EDD37 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FD23F0C66B1EFAD97BE1789D /* Build configuration list for PBXNativeTarget "WiseSipDemoKit" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C6D86718AFEF34D08F554F9C /* Debug */,
+				7175D1DBEE9F88E0D335C2B1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		BCCE0E69F7A2889C53164F5A /* XCLocalSwiftPackageReference "../.." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		27B9524624001855A900CEC7 /* WiseSip */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = WiseSip;
+		};
+		4459B549E82E2ABE5A1A2A78 /* WiseSip */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = WiseSip;
+		};
+		BF7E5DF7C48551B8D1A6444E /* WiseSip */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = WiseSip;
+		};
+		CA59D208A8B87F7E557337D8 /* WiseSipUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = WiseSipUI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 5D0995A14F170228BDB82BDB /* Project object */;
+}

@@ -1,0 +1,41 @@
+<UserControl
+    x:Class="WiseSip.Windows.CallView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:WiseSip.Windows">
+  <Grid>
+    <Grid.Background>
+      <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#12122A" Offset="0"/>
+        <GradientStop Color="#050812" Offset="1"/>
+      </LinearGradientBrush>
+    </Grid.Background>
+    <local:VideoView x:Name="Remote"/>
+    <StackPanel VerticalAlignment="Top" HorizontalAlignment="Center" Spacing="8" Margin="0,24,0,0">
+      <Grid x:Name="Avatar" Width="112" Height="112">
+        <Ellipse Fill="#7B3FE4"/>
+        <TextBlock x:Name="Initial" FontSize="50" FontWeight="Bold" Foreground="White"
+                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Grid>
+      <TextBlock x:Name="Caller" FontSize="28" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center"
+                 TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="State" FontSize="16" Foreground="#D9FFFFFF" HorizontalAlignment="Center"
+                 AutomationProperties.Name="Call state"/>
+    </StackPanel>
+    <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Spacing="8" Margin="0,0,0,20">
+      <TextBlock x:Name="Error" FontSize="13" Foreground="Yellow" HorizontalAlignment="Center"
+                 AutomationProperties.Name="Error"/>
+      <ItemsControl x:Name="Controls">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="14"/></ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate>
+            <Button Content="{Binding Title}" Command="{Binding Command}"
+                    AutomationProperties.Name="{Binding Title}" MinWidth="72" Height="48"/>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </StackPanel>
+  </Grid>
+</UserControl>

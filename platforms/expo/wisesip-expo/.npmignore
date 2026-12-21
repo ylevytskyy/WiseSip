@@ -1,0 +1,4 @@
+node_modules/
+ios/Pods/
+__tests__/
+*.tgz

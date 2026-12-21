@@ -1,0 +1,23 @@
+name: wisesip
+services:
+  asterisk:
+    build:
+      context: ./docker/asterisk
+      dockerfile: Dockerfile
+    image: wisesip-asterisk:latest
+    container_name: wisesip-asterisk
+    restart: unless-stopped
+    environment:
+      - EXTERNAL_IP=${EXTERNAL_IP:-127.0.0.1}
+    ports:
+      - "5070:5070/udp"
+      - "5070:5070/tcp"
+      - "5071:5071/tcp"
+      - "10100-10199:10100-10199/udp"
+    volumes:
+      - ./docker/asterisk/tls:/etc/asterisk/tls
+    healthcheck:
+      test: ["CMD", "asterisk", "-rx", "core show version"]
+      interval: 5s
+      timeout: 3s
+      retries: 5

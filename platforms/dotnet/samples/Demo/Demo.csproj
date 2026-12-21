@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The .NET demo: the Expo sample in Avalonia (specs/dotnet-demo). -->
+  <PropertyGroup>
+    <!-- True on Windows, or with -p:DemoOnWindows=true to evaluate the Windows branch on another OS (nothing can build it there). -->
+    <DemoOnWindows Condition="'$(DemoOnWindows)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">true</DemoOnWindows>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework Condition="'$(DemoOnWindows)' == 'true'">net10.0-windows10.0.19041.0</TargetFramework>
+    <RootNamespace>Demo</RootNamespace>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+  <ItemGroup>
+    <AvaloniaResource Include="Assets/**" />
+    <InternalsVisibleTo Include="Demo.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <ProjectReference Include="../Demo.Core/Demo.Core.csproj" />
+    <ProjectReference Include="../../src/WiseSip/WiseSip.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(DemoOnWindows)' == 'true'">
+    <ProjectReference Include="../../src/WiseSip.Windows/WiseSip.Windows.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(DemoOnWindows)' != 'true' And $([MSBuild]::IsOSPlatform('OSX')) And Exists('../../artifacts/native/osx-arm64/libwisesip_native.dylib')">
+    <!-- Built by scripts/build-dotnet-native-macos.sh; without it the logic and look stages still build and the adapter fails at first use. -->
+    <None Include="../../artifacts/native/osx-arm64/libwisesip_native.dylib" Link="libwisesip_native.dylib" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(DemoOnWindows)' == 'true' And Exists('../../artifacts/native/win-x64/wisesip_native.dll')">
+    <None Include="../../artifacts/native/win-x64/wisesip_native.dll" Link="wisesip_native.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

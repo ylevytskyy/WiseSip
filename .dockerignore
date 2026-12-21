@@ -1,0 +1,9 @@
+# What never enters a Docker build context (docker/gateway/Dockerfile builds from the repository root with
+# COPY . .): the customer's keys and settings, and the history.
+.git
+docker/gateway/secrets
+docker/gateway/gateway.toml
+docker/gateway/push-sender.toml
+**/*.p8
+**/google-services.json
+**/firebase-service-account.json

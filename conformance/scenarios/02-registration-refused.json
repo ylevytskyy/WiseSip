@@ -1,0 +1,9 @@
+{
+  "name": "registration refused",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a", "account": "refused"},
+    {"expect": "registration", "phone": "a", "state": "failed"},
+    {"do": "dial", "phone": "a", "target": "1999", "error": "stopped"}
+  ]
+}

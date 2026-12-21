@@ -1,0 +1,305 @@
+# Frozen manifest of the H.264.1 Constrained Baseline conformance streams used by M3.
+#
+# Source: https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/ ; crc32 is the value in the
+# ITU index (00readme_H.264.1(2010).html), checked against the zip by scripts/h264/fetch-conformance.sh.
+# The corpus is a selection from stream names plus JM syntax traces, NOT the H.264.1 document's official
+# Baseline list. Excluded by trace: FM1_BT_B, FM1_FT_E, FM2_SVA_C (FMO, constraint_set1 = 0);
+# BA3_SVA_C, sp1_bt_a (Extended profile); NL3_SVA_E, SL1_SVA_B (Main profile); MV1_BRCM_D (corrupt zip).
+#
+# Line format is fixed (parsed by the scripts and by tests/common/mod.rs): one `key = "value"` per line in
+# each [[stream]] block. Keys: name, set (intra | inter | multislice | refs | synthetic), crc32 (of the zip),
+# bitstream and reference (file names inside the zip).
+#
+# Set synthetic (H11) has no zip: scripts/h264/make-synthetic.sh makes each stream from
+# scripts/h264/synthetic/<name>.cfg with the JM encoder into .cache/h264-conformance/<name>/. There crc32 is the
+# CRC32 of the generated bitstream, and the reference YUV is JM's decode (ffmpeg's is byte-identical).
+#
+# Extra candidates traced by JM in H1 (scripts/h264/trace-features.py; rejected = not admitted, not fetched):
+#   MR2_TANDBERG_E, MR3_TANDBERG_B, MR4_TANDBERG_C, MR5_TANDBERG_C  rejected: profile_idc 66 but constraint_set1_flag 0
+#   MR6_BT_B, MR7_BT_B, MR8_BT_B   rejected: profile_idc 88 (Extended), field pictures
+#   MR9_BT_B                       rejected: profile_idc 77 (Main), CABAC, field pictures
+#   CVPCMNL1_SVA_C, CVPCMNL2_SVA_C rejected: profile_idc 77 (Main)
+#   CVFC1_Sony_C                   admitted (set multislice: 4 slices per picture, frame_cropping_flag 1). Its zip holds
+#                                  two YUVs; JM's output equals the cropped CVFC1_Sony_C_nogray.yuv, so the manifest
+#                                  names it explicitly. The other YUV is the uncropped, grey-padded variant.
+
+
+[[stream]]
+name = "NL1_Sony_D"
+set = "intra"
+crc32 = "63925CCE"
+bitstream = "NL1_Sony_D.jsv"
+reference = "NL1_Sony_D.yuv"
+
+[[stream]]
+name = "SVA_BA1_B"
+set = "intra"
+crc32 = "63CE54FB"
+bitstream = "SVA_BA1_B.264"
+reference = "SVA_BA1_B_rec.yuv"
+
+[[stream]]
+name = "SVA_NL1_B"
+set = "intra"
+crc32 = "F6E59E11"
+bitstream = "SVA_NL1_B.264"
+reference = "SVA_NL1_B_rec.yuv"
+
+[[stream]]
+name = "BAMQ1_JVC_C"
+set = "intra"
+crc32 = "EBD2FB96"
+bitstream = "BAMQ1_JVC_C.264"
+reference = "BAMQ1_JVC_C.yuv"
+
+[[stream]]
+name = "NLMQ1_JVC_C"
+set = "intra"
+crc32 = "40D1A955"
+bitstream = "NLMQ1_JVC_C.264"
+reference = "NLMQ1_JVC_C.yuv"
+
+[[stream]]
+name = "BA1_Sony_D"
+set = "intra"
+crc32 = "EC976949"
+bitstream = "BA1_Sony_D.jsv"
+reference = "BA1_Sony_D.yuv"
+
+[[stream]]
+name = "BA_MW_D"
+set = "inter"
+crc32 = "96BE95D6"
+bitstream = "BA_MW_D.264"
+reference = "BA_MW_D_rec.qcif"
+
+[[stream]]
+name = "BANM_MW_D"
+set = "inter"
+crc32 = "5AEDF37D"
+bitstream = "BANM_MW_D.264"
+reference = "BANM_MW_D_rec.qcif"
+
+[[stream]]
+name = "BA2_Sony_F"
+set = "inter"
+crc32 = "EB4813DB"
+bitstream = "BA2_Sony_F.jsv"
+reference = "BA2_Sony_F.yuv"
+
+[[stream]]
+name = "NL2_Sony_H"
+set = "inter"
+crc32 = "26EB0796"
+bitstream = "NL2_Sony_H.jsv"
+reference = "NL2_Sony_H.yuv"
+
+[[stream]]
+name = "SVA_BA2_D"
+set = "inter"
+crc32 = "B49C92B4"
+bitstream = "SVA_BA2_D.264"
+reference = "SVA_BA2_D_rec.yuv"
+
+[[stream]]
+name = "SVA_NL2_E"
+set = "inter"
+crc32 = "2ED838BD"
+bitstream = "SVA_NL2_E.264"
+reference = "SVA_NL2_E_rec.yuv"
+
+[[stream]]
+name = "BAMQ2_JVC_C"
+set = "inter"
+crc32 = "654C7114"
+bitstream = "BAMQ2_JVC_C.264"
+reference = "BAMQ2_JVC_C.yuv"
+
+[[stream]]
+name = "NLMQ2_JVC_C"
+set = "inter"
+crc32 = "09A1A8B7"
+bitstream = "NLMQ2_JVC_C.264"
+reference = "NLMQ2_JVC_C.yuv"
+
+[[stream]]
+name = "LS_SVA_D"
+set = "inter"
+crc32 = "95B84A93"
+bitstream = "LS_SVA_D.264"
+reference = "LS_SVA_D_rec.yuv"
+
+[[stream]]
+name = "MIDR_MW_D"
+set = "inter"
+crc32 = "719B681B"
+bitstream = "MIDR_MW_D.264"
+reference = "MIDR_MW_D_rec.qcif"
+
+[[stream]]
+name = "NRF_MW_E"
+set = "inter"
+crc32 = "55392016"
+bitstream = "NRF_MW_E.264"
+reference = "NRF_MW_E_rec.qcif"
+
+[[stream]]
+name = "MPS_MW_A"
+set = "inter"
+crc32 = "AAD7E1C7"
+bitstream = "MPS_MW_A.264"
+reference = "MPS_MW_A_rec.qcif"
+
+[[stream]]
+name = "AUD_MW_E"
+set = "inter"
+crc32 = "23982221"
+bitstream = "AUD_MW_E.264"
+reference = "AUD_MW_E_rec.qcif"
+
+[[stream]]
+name = "BASQP1_Sony_C"
+set = "multislice"
+crc32 = "767F31D6"
+bitstream = "BASQP1_Sony_C.jsv"
+reference = "BASQP1_Sony_C.yuv"
+
+[[stream]]
+name = "BA1_FT_C"
+set = "multislice"
+crc32 = "6CD114D3"
+bitstream = "BA1_FT_C.264"
+reference = "BA1_FT_C.yuv"
+
+[[stream]]
+name = "SVA_Base_B"
+set = "multislice"
+crc32 = "E0F7F0F7"
+bitstream = "SVA_Base_B.264"
+reference = "SVA_Base_B_rec.yuv"
+
+[[stream]]
+name = "SVA_CL1_E"
+set = "multislice"
+crc32 = "E99B9EBB"
+bitstream = "SVA_CL1_E.264"
+reference = "SVA_CL1_E_rec.yuv"
+
+[[stream]]
+name = "SVA_FM1_E"
+set = "multislice"
+crc32 = "8326976C"
+bitstream = "SVA_FM1_E.264"
+reference = "SVA_FM1_E_rec.yuv"
+
+[[stream]]
+name = "CI1_FT_B"
+set = "multislice"
+crc32 = "B62435DE"
+bitstream = "CI1_FT_B.264"
+reference = "CI1_FT_B.yuv"
+
+[[stream]]
+name = "CI_MW_D"
+set = "multislice"
+crc32 = "2C957B88"
+bitstream = "CI_MW_D.264"
+reference = "CI_MW_D_rec.qcif"
+
+[[stream]]
+name = "MR1_MW_A"
+set = "refs"
+crc32 = "AA95BD53"
+bitstream = "MR1_MW_A.264"
+reference = "MR1_MW_A_rec.qcif"
+
+[[stream]]
+name = "MR2_MW_A"
+set = "refs"
+crc32 = "22255995"
+bitstream = "MR2_MW_A.264"
+reference = "MR2_MW_A_rec.qcif"
+
+[[stream]]
+name = "MR1_BT_A"
+set = "refs"
+crc32 = "5E2F26C5"
+bitstream = "MR1_BT_A.h264"
+reference = "MR1_BT_A.yuv"
+
+[[stream]]
+name = "CVFC1_Sony_C"
+set = "multislice"
+crc32 = "DDCCEDC6"
+bitstream = "CVFC1_Sony_C.jsv"
+reference = "CVFC1_Sony_C_nogray.yuv"
+
+[[stream]]
+name = "synth_640x480"
+set = "synthetic"
+crc32 = "4AEA2C24"
+bitstream = "synth_640x480.264"
+reference = "synth_640x480.yuv"
+
+[[stream]]
+name = "synth_crop"
+set = "synthetic"
+crc32 = "14527C8C"
+bitstream = "synth_crop.264"
+reference = "synth_crop.yuv"
+
+[[stream]]
+name = "synth_deblock_idc2"
+set = "synthetic"
+crc32 = "719F7B6C"
+bitstream = "synth_deblock_idc2.264"
+reference = "synth_deblock_idc2.yuv"
+
+[[stream]]
+name = "synth_frame_num_gap"
+set = "synthetic"
+crc32 = "0201EED7"
+bitstream = "synth_frame_num_gap.264"
+reference = "synth_frame_num_gap.yuv"
+
+[[stream]]
+name = "synth_longterm_idr"
+set = "synthetic"
+crc32 = "47181ACD"
+bitstream = "synth_longterm_idr.264"
+reference = "synth_longterm_idr.yuv"
+
+[[stream]]
+name = "synth_mmco5"
+set = "synthetic"
+crc32 = "C88899E5"
+bitstream = "synth_mmco5.264"
+reference = "synth_mmco5.yuv"
+
+[[stream]]
+name = "synth_mmco6_longterm"
+set = "synthetic"
+crc32 = "DCC76227"
+bitstream = "synth_mmco6_longterm.264"
+reference = "synth_mmco6_longterm.yuv"
+
+[[stream]]
+name = "synth_pcm"
+set = "synthetic"
+crc32 = "3F36740F"
+bitstream = "synth_pcm.264"
+reference = "synth_pcm.yuv"
+
+[[stream]]
+name = "synth_poc1_nonref"
+set = "synthetic"
+crc32 = "30E31428"
+bitstream = "synth_poc1_nonref.264"
+reference = "synth_poc1_nonref.yuv"
+
+[[stream]]
+name = "synth_poc2_nonref"
+set = "synthetic"
+crc32 = "82394CE6"
+bitstream = "synth_poc2_nonref.264"
+reference = "synth_poc2_nonref.yuv"

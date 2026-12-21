@@ -1,0 +1,35 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:c="clr-namespace:Demo.Design.Controls"
+             x:Class="Demo.Stage.LastCallCardView">
+  <!-- AudioCallView.tsx LastCall: the card (LastCallCard) and, while its Report button is on, the report (CallReport). The 14 above the
+       card is the card's marginTop; the 14 between card and report is the idle hero's gap. -->
+  <StackPanel Spacing="14">
+    <c:Glass x:Name="Card" AutomationProperties.AutomationId="last-call" Radius="16" MaxWidth="420" Margin="0,14,0,0" IsVisible="False">
+      <Grid ColumnDefinitions="Auto,*,Auto" Margin="12">
+        <d:Avatar x:Name="Face" Size="40" VerticalAlignment="Center" />
+        <StackPanel Grid.Column="1" Margin="12,0,0,0" Spacing="2" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <d:AppText x:Name="Title" Size="13" Weight="Semibold" />
+            <d:AppText Text="·" Size="13" Tone="Tertiary" />
+            <d:AppText x:Name="PeerName" Size="13" Weight="Medium" Lines="1" />
+          </StackPanel>
+          <d:AppText x:Name="Line" Size="10" Tone="Secondary" Lines="2" />
+        </StackPanel>
+        <ContentControl x:Name="ReportSlot" Grid.Column="2" Margin="12,0,0,0" VerticalAlignment="Center" />
+      </Grid>
+    </c:Glass>
+    <c:Glass x:Name="ReportCard" AutomationProperties.AutomationId="call-report" Radius="16" MaxWidth="520" MaxHeight="360" IsVisible="False">
+      <Grid RowDefinitions="Auto,*" Margin="16">
+        <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+          <d:AppText Text="{d:T stageReportTitle}" Size="13" Weight="Bold" VerticalAlignment="Center" />
+          <ContentControl x:Name="CopySlot" Grid.Column="1" />
+        </Grid>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+          <UniformGrid x:Name="Counters" Columns="2" RowSpacing="5" ColumnSpacing="18" />
+        </ScrollViewer>
+      </Grid>
+    </c:Glass>
+  </StackPanel>
+</UserControl>

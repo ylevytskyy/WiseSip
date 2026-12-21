@@ -1,0 +1,4 @@
+/* Tab and sidebar titles, and the titles of the three placeholder screens. */
+"tab.chats" = "Чати";
+"tab.calls" = "Дзвінки";
+"tab.settings" = "Налаштування";

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- WiseSip comes from the local package folder and nowhere else (no project reference, no other source).
+         The packages go to a folder of this project's obj, so that a restore never reads an older WiseSip.0.0.0
+         from a shared cache; scripts/sdk-stages/dotnet.sh deletes obj before it restores. -->
+    <RestoreSources>$(MSBuildThisFileDirectory)../../artifacts</RestoreSources>
+    <RestorePackagesPath>$(MSBuildThisFileDirectory)obj/packages</RestorePackagesPath>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WiseSip" Version="0.0.0" />
+  </ItemGroup>
+</Project>

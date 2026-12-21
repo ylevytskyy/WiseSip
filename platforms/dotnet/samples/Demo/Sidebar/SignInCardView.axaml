@@ -1,0 +1,71 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:dc="clr-namespace:Demo.Design.Controls"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Sidebar.SignInCardView"
+             x:DataType="m:PhoneModelObserver">
+  <!-- Swift SignInCard (SignInCard.tsx): the account form, shown in the sidebar until the phone is registered. -->
+  <UserControl.Styles>
+    <!-- The input of the form (SignInCard.tsx Input): bare text, the field box draws the frame. -->
+    <Style Selector="TextBox.field">
+      <Setter Property="Padding" Value="0,6" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{DynamicResource Brush.Primary}" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="Template">
+        <ControlTemplate TargetType="TextBox">
+          <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+            <Panel>
+              <TextBlock Text="{TemplateBinding PlaceholderText}" IsVisible="{TemplateBinding Text, Converter={x:Static StringConverters.IsNullOrEmpty}}"
+                         LetterSpacing="{TemplateBinding LetterSpacing}" LineHeight="{TemplateBinding LineHeight}" Foreground="{DynamicResource Brush.Tertiary}" />
+              <TextPresenter Name="PART_TextPresenter" Text="{TemplateBinding Text, Mode=TwoWay}" PasswordChar="{TemplateBinding PasswordChar}"
+                             CaretIndex="{TemplateBinding CaretIndex}" SelectionStart="{TemplateBinding SelectionStart}"
+                             SelectionEnd="{TemplateBinding SelectionEnd}" LetterSpacing="{TemplateBinding LetterSpacing}"
+                             LineHeight="{TemplateBinding LineHeight}" CaretBrush="{TemplateBinding CaretBrush}"
+                             SelectionBrush="{TemplateBinding SelectionBrush}" SelectionForegroundBrush="{TemplateBinding SelectionForegroundBrush}" />
+            </Panel>
+          </ScrollViewer>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+  </UserControl.Styles>
+  <d:Card Radius="14" Padding="14">
+    <StackPanel Spacing="10">
+      <d:AppText Text="{d:T signInTitle}" Size="13" Weight="Bold" />
+      <d:AppText Text="{d:T signInSubtitle}" Size="10" Tone="Secondary" />
+      <d:AppText x:Name="NoneOn" Text="{d:T accountsNoneOn}" Size="10" Tone="Secondary" IsVisible="False" />
+      <WrapPanel x:Name="Profiles" ItemSpacing="6" LineSpacing="6" IsVisible="False" />
+      <dc:FieldBox Symbol="person.fill">
+        <TextBox x:Name="User" Classes="field" PlaceholderText="{d:T signInUserPlaceholder}" AutomationProperties.Name="{d:T signInUserPlaceholder}" />
+      </dc:FieldBox>
+      <dc:FieldBox Symbol="key.fill">
+        <TextBox x:Name="Password" Classes="field" PasswordChar="•" PlaceholderText="{d:T signInPasswordPlaceholder}" AutomationProperties.Name="{d:T signInPasswordPlaceholder}" />
+      </dc:FieldBox>
+      <Grid ColumnDefinitions="*,8,72">
+        <dc:FieldBox Symbol="server.rack">
+          <TextBox x:Name="Server" Classes="field" PlaceholderText="{d:T signInServerPlaceholder}" AutomationProperties.Name="{d:T signInServerPlaceholder}" />
+        </dc:FieldBox>
+        <dc:FieldBox Grid.Column="2">
+          <TextBox x:Name="Port" Classes="field" PlaceholderText="{d:T signInPortPlaceholder}" AutomationProperties.Name="{d:T signInPortPlaceholder}" />
+        </dc:FieldBox>
+      </Grid>
+      <Grid x:Name="Transport" AutomationProperties.Name="{d:T signInTransport}">
+        <Border x:Name="TransportFill" CornerRadius="6" />
+        <Grid x:Name="TransportSegments" Margin="2" ColumnDefinitions="*,*" />
+        <!-- The border is its own layer over the fill, as CSS paints it (Avalonia's own border stops the fill half way in). -->
+        <Border x:Name="TransportOutline" CornerRadius="6" BorderThickness="1" IsHitTestVisible="False" />
+      </Grid>
+      <Grid x:Name="Failure" ColumnDefinitions="Auto,*" IsVisible="False">
+        <d:Icon Symbol="exclamationmark.triangle.fill" Size="11" Foreground="{DynamicResource Brush.Red}" VerticalAlignment="Top" Margin="0,1,6,0" />
+        <d:AppText x:Name="FailureText" Grid.Column="1" Size="10" Foreground="{DynamicResource Brush.Red}" />
+      </Grid>
+      <dc:PrimaryButton x:Name="Register" Title="{d:T signInRegister}" />
+      <dc:SecondaryButton x:Name="Cancel" Title="{d:T signInConnectingCancel}" IsVisible="False" />
+      <dc:SecondaryButton x:Name="Manage" Title="{d:T accountManageAction}" Symbol="person.2.fill" />
+    </StackPanel>
+  </d:Card>
+</UserControl>

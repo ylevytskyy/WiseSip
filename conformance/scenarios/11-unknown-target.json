@@ -1,0 +1,10 @@
+{
+  "name": "unknown target",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a"},
+    {"expect": "registration", "phone": "a", "state": "registered"},
+    {"do": "dial", "phone": "a", "target": "1999", "video": true},
+    {"expect": "call", "phone": "a", "state": "ended", "end": ["not_found"]}
+  ]
+}

@@ -1,0 +1,37 @@
+# The Push Gateway's settings (wisesip-gateway --config). Copy this file to gateway.toml and edit it.
+# Nothing secret belongs here: the push keys are in push-sender.toml. The gateway does store each user's digest key
+# (HA1, which works like the password at your PBX) in state_dir, never the password itself.
+
+# The address and the port the gateway listens on for SIP, over UDP, inside its container. Keep 5090: it is
+# the port compose.yml publishes, and the gateway tells the PBX and the phones to use this very port.
+listen = "0.0.0.0:5090"
+
+# What the phones and the PBX reach this host as, without a port: a DNS name or an address of this host. Both of
+# them must be able to send UDP to it on the port above.
+public_host = "gateway.example.com"
+
+# Your PBX as host:port (SIP over UDP). The gateway registers at it for every user who signs in.
+pbx = "pbx.example.com:5060"
+
+# Where the gateway keeps the enrolled devices (one file, mode 0600: users, push tokens and digest keys, never a password). compose.yml mounts a
+# volume here: leave the path.
+state_dir = "/var/lib/wisesip-gateway"
+
+# The address and the port of the enrolment API, plain HTTP, inside the compose network. Caddy forwards HTTPS to it;
+# do not publish this port.
+http_listen = "0.0.0.0:8080"
+
+# Where each push goes, as a JSON POST over plain HTTP: the push sender of compose.yml, or a push service of your own.
+# Without it a call to a sleeping app is refused at once.
+push_url = "http://push-sender:8787/v1/push"
+
+# Which TCP peers of the enrolment API may say who the client is in X-Forwarded-For, as addresses or CIDRs. The
+# per-source limits on sign-ins use that address (an IPv6 client counts as its /64). Left out, a peer on a loopback or
+# private address is believed, which is right for this compose file (the peer is Caddy, and port 8080 is not
+# published). Set it when anything else can reach http_listen from a private address: then only the listed peers are
+# believed and everyone else counts as the address they connect from. A proxy listed here must overwrite the header.
+# trusted_proxies = ["172.18.0.0/16"]
+
+# How long a call to a sleeping app waits for the app to wake and register, in seconds. After that the caller gets
+# 480 Temporarily Unavailable.
+wake_timeout = 25

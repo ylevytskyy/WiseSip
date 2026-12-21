@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/WiseSip/WiseSip.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The media of WindowsAccounts (it names no Windows type), for the tests of it over the real library. -->
+    <Compile Include="../../src/WiseSip.Windows/Media/BridgeMedia.cs;../../src/WiseSip.Windows/Media/MediaController.cs;../../src/WiseSip.Windows/Media/IDrivers.cs;../../src/WiseSip.Windows/Media/DeviceInput.cs" LinkBase="Media" />
+  </ItemGroup>
+  <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <!-- The native library scripts/dotnet.sh built; a missing file fails the build, loudly. -->
+    <None Include="../../artifacts/native/linux-arm64/libwisesip_native.so" Link="libwisesip_native.so" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <!-- The library the Windows workflow built (cargo build of wisesip-abi, release profile); a missing file fails the build, loudly. -->
+    <None Include="../../artifacts/native/win-x64/wisesip_native.dll" Link="wisesip_native.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

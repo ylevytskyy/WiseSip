@@ -1,0 +1,15 @@
+/* Історія дзвінків і початок дзвінка. */
+"calls.title" = "Дзвінки";
+"calls.empty" = "Дзвінків ще немає";
+"calls.empty.hint" = "Зателефонуйте з чату.";
+"calls.incoming" = "Вхідний";
+"calls.outgoing" = "Вихідний";
+"calls.missed" = "Пропущений";
+"calls.voice" = "Голосовий";
+"calls.video" = "Відео";
+"calls.callback" = "Передзвонити";
+"calls.callback.failed" = "Не вдалося почати дзвінок.";
+"calls.failed.title" = "Дзвінок не вдався";
+"calls.ok" = "Гаразд";
+"calls.close" = "Закрити";
+"calls.window" = "Дзвінок";

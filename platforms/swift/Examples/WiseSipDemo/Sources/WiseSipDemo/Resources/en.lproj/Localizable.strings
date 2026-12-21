@@ -1,0 +1,239 @@
+/* Window & Menus */
+"app.window_title" = "WiseSip Demo";
+"menu.call" = "Call";
+"menu.video_call" = "Video Call";
+"menu.audio_call" = "Audio Call";
+"menu.mute" = "Mute";
+"menu.unmute" = "Unmute";
+"menu.start_video" = "Start Video";
+"menu.stop_video" = "Stop Video";
+"menu.hold" = "Hold";
+"menu.resume" = "Resume";
+"menu.cancel_call" = "Cancel Call";
+"menu.hang_up" = "Hang Up";
+"menu.show_dialer" = "Show Dialer";
+"menu.hide_dialer" = "Hide Dialer";
+"menu.show_inspector" = "Show Statistics and Events";
+"menu.hide_inspector" = "Hide Statistics and Events";
+"menu.manage_accounts" = "Manage Accounts…";
+"menu.appearance" = "Appearance";
+"menu.language" = "Language";
+
+/* Appearance & Language */
+"appearance.system" = "System";
+"appearance.light" = "Light";
+"appearance.dark" = "Dark";
+"language.system" = "System";
+
+/* Sidebar & Registration */
+"registration.online" = "Online";
+"registration.connecting" = "Connecting";
+"registration.failed" = "Failed";
+"registration.offline" = "Offline";
+"registration.accessibility" = "Registration: %@";
+"sidebar.footer_note" = "Calls run on the Core's own SIP stack, H.264 and G.711. No third-party media code is linked.";
+
+/* Sign In & Account Chip */
+"sign_in.title" = "Sign in";
+"sign_in.subtitle" = "Register this Mac as a SIP phone.";
+"sign_in.user_placeholder" = "User";
+"sign_in.user_help" = "User, for example 1001";
+"sign_in.password_placeholder" = "Password";
+"sign_in.server_placeholder" = "Server";
+"sign_in.port_placeholder" = "Port";
+"sign_in.transport" = "Transport";
+"sign_in.connecting_cancel" = "Connecting… Cancel";
+"sign_in.register" = "Register";
+
+"account.menu_label" = "Account";
+"account.registered_status" = "Registered at %@ for %d min";
+"account.manage_action" = "Manage Accounts…";
+"account.edit_action" = "Edit Account…";
+"account.unregister_action" = "Unregister";
+"account.save_failed" = "Could not save the account.";
+
+/* Media Source Picker */
+"source.picker_label" = "Media source";
+"source.camera_and_mic" = "Camera & mic";
+"source.test_pattern" = "Test pattern";
+"source.picker_help" = "What the calls of the next registration send: this Mac's camera and microphone, or a test pattern and a tone that need no permission";
+
+/* Dialer */
+"dialer.keys_send_tones" = "Keys send tones";
+"dialer.target_placeholder" = "Number or SIP address";
+"dialer.delete_help" = "Delete the last character";
+"dialer.delete_accessibility" = "Delete";
+"dialer.video" = "Video";
+"dialer.audio" = "Audio";
+"dialer.video_call_accessibility" = "Video call";
+"dialer.audio_call_accessibility" = "Audio call";
+"dialer.key_star" = "Star";
+"dialer.key_hash" = "Hash";
+
+/* Recents */
+"recents.title" = "Recents";
+"recents.missed_count" = "%d missed";
+"recents.empty" = "Calls of this session appear here.";
+"recents.outcome_missed" = "Missed";
+"recents.outcome_declined" = "Declined";
+"recents.outcome_cancelled" = "Cancelled";
+"recents.call_again_help" = "Call %@ again";
+"recents.row_accessibility" = "%@, %@. Call again";
+
+/* Account Editor */
+"account_editor.title" = "SIP Accounts";
+"account_editor.empty_list" = "No saved accounts yet.";
+"account_editor.add_button" = "Add Account";
+"account_editor.delete_button" = "Delete Account";
+"account_editor.new_account_title" = "New Account";
+"account_editor.edit_account_title" = "Edit Account";
+"account_editor.active_badge" = "Active";
+"account_editor.registered_badge" = "Registered";
+"account_editor.section_identity" = "Identity";
+"account_editor.section_server" = "Server";
+"account_editor.section_options" = "Options";
+"account_editor.field_label" = "Label";
+"account_editor.field_label_placeholder" = "Optional display name";
+"account_editor.field_user" = "User";
+"account_editor.field_user_placeholder" = "e.g. 1001";
+"account_editor.field_password" = "Password";
+"account_editor.field_password_placeholder" = "SIP password";
+"account_editor.field_domain" = "Domain / Server";
+"account_editor.field_domain_placeholder" = "e.g. pbx.example.com";
+"account_editor.field_port" = "Port";
+"account_editor.field_port_placeholder" = "5060";
+"account_editor.field_transport" = "Transport";
+"account_editor.field_outbound_proxy" = "Outbound Proxy";
+"account_editor.field_outbound_proxy_placeholder" = "Optional host or host:port";
+"account_editor.field_auto_register" = "Auto-register on launch";
+"account_editor.error_empty_user" = "User is required.";
+"account_editor.error_empty_domain" = "Server domain is required.";
+"account_editor.error_invalid_port" = "Port must be a number between 1 and 65535.";
+"account_editor.active_call_notice" = "Cannot switch accounts or save changes to the active account during a call.";
+"account_editor.ephemeral_notice" = "Launched with CLI account overrides. Saved accounts will not be modified by this session.";
+"account_editor.use_account" = "Use Account";
+"account_editor.save" = "Save";
+"account_editor.save_and_register" = "Save & Register";
+"account_editor.cancel" = "Cancel";
+"account_editor.done" = "Done";
+"account_editor.delete_confirm_title" = "Delete Account?";
+"account_editor.delete_confirm_message" = "Remove \"%@\" and its saved password from Keychain?";
+"account_editor.delete_confirm_action" = "Delete";
+
+/* Stage */
+"stage.remote_video_accessibility" = "Video of the far end";
+"stage.ringing" = "Ringing…";
+"stage.calling" = "Calling…";
+"stage.audio_call" = "Audio call";
+"stage.waiting_for_video" = "Waiting for video…";
+"stage.toggle_dialer_name" = "Dialer";
+"stage.toggle_inspector_name" = "Statistics and events";
+"stage.toggle_show_help" = "Show %@";
+"stage.toggle_hide_help" = "Hide %@";
+"stage.toggle_shown" = "Shown";
+"stage.toggle_hidden" = "Hidden";
+"stage.idle_ready_title" = "Ready to call";
+"stage.idle_unregistered_title" = "A video phone on the WiseSip Core";
+"stage.idle_ready_subtitle" = "Dial a number, or wait for a call to arrive.";
+"stage.idle_unregistered_subtitle" = "Register with a SIP server to make and answer calls.";
+"stage.idle_sign_in_button" = "Sign in";
+"stage.chip_h264_video" = "H.264 video";
+"stage.chip_g711_audio" = "G.711 audio";
+"stage.chip_hold" = "Hold";
+"stage.chip_dtmf" = "DTMF";
+"stage.chip_transport" = "UDP · TCP";
+"stage.last_call_ended" = "Call ended";
+"stage.last_call_lasted" = "Lasted %@";
+"stage.last_call_missed" = "Missed call";
+"stage.last_call_missed_subtitle" = "The caller hung up before you answered";
+"stage.last_call_declined" = "Call declined";
+"stage.last_call_declined_subtitle" = "You declined this call";
+"stage.last_call_cancelled" = "Call cancelled";
+"stage.last_call_cancelled_subtitle" = "You hung up before an answer";
+"stage.last_call_failed" = "Call failed";
+"stage.report_button" = "Report";
+"stage.report_help" = "Every counter the Core kept of this call";
+"stage.report_title" = "Call report";
+"stage.report_copy" = "Copy";
+"stage.hold_local_title" = "On hold";
+"stage.hold_remote_title" = "The far end put the call on hold";
+"stage.hold_local_subtitle" = "Nothing is sent or played until you resume.";
+"stage.hold_remote_subtitle" = "The call continues when they resume.";
+"stage.muted_accessibility" = "Muted";
+"stage.self_test_pattern" = "Test pattern";
+"stage.self_camera_off" = "Camera off";
+"stage.self_you" = "You";
+"stage.self_accessibility" = "Your picture";
+"stage.control_mute" = "Mute";
+"stage.control_unmute" = "Unmute";
+"stage.control_start_video" = "Start video";
+"stage.control_stop_video" = "Stop video";
+"stage.control_hold" = "Hold";
+"stage.control_resume" = "Resume";
+"stage.control_keypad" = "Keypad";
+"stage.control_send_tones" = "Send tones";
+"stage.control_end" = "End";
+"stage.control_cancel" = "Cancel";
+"stage.incoming_video_call" = "Incoming video call";
+"stage.incoming_audio_call" = "Incoming audio call";
+"stage.incoming_decline" = "Decline";
+"stage.incoming_audio_only" = "Audio only";
+"stage.incoming_answer" = "Answer";
+
+/* Toasts */
+"toast.hold_refused" = "The hold or resume was refused (%@)";
+"toast.remote_hold_refused" = "The far end refused the hold or resume (%@)";
+"toast.no_mic_access" = "No microphone access: sending silence";
+"toast.no_camera_access" = "No camera access: sending no picture";
+"toast.missed_call" = "Missed call";
+"toast.could_not_start_phone" = "Could not start the phone";
+
+/* Inspector */
+"inspector.call_quality" = "Call quality";
+"inspector.media_video" = "Video";
+"inspector.media_audio" = "Audio";
+"inspector.media_source" = "Source";
+"inspector.media_source_synthetic" = "Test pattern and tone";
+"inspector.media_source_devices" = "Camera and microphone";
+"inspector.media_idle_note" = "Live counters and charts appear here during a call.";
+"inspector.stat_video_out" = "Video out";
+"inspector.stat_frames_in_out" = "Frames in · out";
+"inspector.stat_audio_in" = "Audio in";
+"inspector.stat_audio_loss" = "Audio loss";
+"inspector.unit_kbit_per_sec" = "kbit/s";
+"inspector.unit_fps" = "fps";
+"inspector.unit_pkt_per_sec" = "pkt/s";
+"inspector.unit_percent" = "%";
+"inspector.counter_audio_packets" = "Audio packets";
+"inspector.counter_video_packets" = "Video packets";
+"inspector.counter_pictures" = "Pictures";
+"inspector.counter_keyframes_pli" = "Keyframes · PLI";
+"inspector.counter_video_sent" = "Video sent";
+"inspector.counter_lost" = "lost %lld";
+"inspector.counter_enc" = "enc %lld";
+"inspector.counter_dec" = "dec %lld";
+"inspector.counter_key" = "key %lld";
+"inspector.events_title" = "Events";
+"inspector.copy_events" = "Copy the events";
+"inspector.clear_events" = "Clear the events";
+
+/* Calls & Accounts */
+"calls.title" = "Calls";
+"calls.mode_private" = "Private";
+"calls.mode_held" = "On hold";
+"calls.mode_merged" = "In conference";
+"calls.status_dialing" = "Calling…";
+"calls.status_ringing" = "Ringing…";
+"calls.status_incoming" = "Incoming";
+"calls.status_remote_held" = "Held by the far end";
+"calls.action_merge" = "Merge calls";
+"calls.action_split" = "Split";
+"calls.merge_failed" = "Could not merge: %@";
+"calls.split_failed" = "Could not split: %@";
+"stage.incoming_to_account" = "to %@";
+"dialer.from_account" = "Call from";
+"accounts.title" = "Accounts";
+"accounts.none_on" = "Switch an account on to make calls";
+"account_editor.register_switch" = "Register";
+"account_editor.register_busy" = "Cannot switch this account off during a call";
+"account.duplicate_refused" = "This account is already saved; it cannot be added or switched on twice";

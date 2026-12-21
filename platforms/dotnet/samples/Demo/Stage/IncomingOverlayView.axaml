@@ -1,0 +1,6 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Demo.Stage.IncomingOverlayView">
+  <!-- IncomingOverlay.tsx: built in code (IncomingOverlayView.axaml.cs) so it can follow the ringing row and the flat capture. -->
+  <Border x:Name="Layer" AutomationProperties.AutomationId="incomingoverlay" IsVisible="False" />
+</UserControl>

@@ -1,0 +1,10 @@
+{
+  "name": "register",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a"},
+    {"expect": "registration", "phone": "a", "state": "registered"},
+    {"do": "stop", "phone": "a"},
+    {"expect": "registration", "phone": "a", "state": "stopped"}
+  ]
+}

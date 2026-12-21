@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- core-telecom: an app that adds its own calls to Telecom. -->
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <!-- core-telecom: a call keeps the app alive through a foreground service of type phoneCall (CallService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <!-- The call notification (a runtime permission from Android 13: the app asks for it), its full-screen intent, the ringing. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application>
+        <service
+            android:name="org.wisesip.telecom.CallService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall" />
+
+        <activity
+            android:name="org.wisesip.telecom.IncomingCallActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <receiver
+            android:name="org.wisesip.telecom.CallActionReceiver"
+            android:exported="false" />
+    </application>
+</manifest>

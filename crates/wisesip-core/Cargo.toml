@@ -1,0 +1,21 @@
+[package]
+name = "wisesip-core"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "macros", "time", "sync", "io-util"] }
+tracing = "0.1"
+wisesip-audio = { path = "../wisesip-audio" }
+wisesip-crypto = { path = "../wisesip-crypto" }
+wisesip-rtp = { path = "../wisesip-rtp" }
+wisesip-sdp = { path = "../wisesip-sdp" }
+wisesip-sip = { path = "../wisesip-sip" }
+wisesip-video = { path = "../wisesip-video" }
+
+[dev-dependencies]
+bytes = "1"
+wisesip-testproxy = { path = "../wisesip-testproxy" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

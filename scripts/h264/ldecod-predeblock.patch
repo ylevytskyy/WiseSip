@@ -1,0 +1,55 @@
+diff --color -ru jm-a/source/app/ldecod/image.c jm-b/source/app/ldecod/image.c
+--- jm-a/source/app/ldecod/image.c	2023-04-20 01:05:17
++++ jm-b/source/app/ldecod/image.c	2026-11-16 12:18:12
+@@ -1866,6 +1866,42 @@
+ 
+ 
+ /*!
++ * WiseSip: when WISESIP_PREDEBLOCK_DUMP names a file, append the reconstructed frame to it as 8-bit I420
++ * (uncropped, planes Y, Cb, Cr) before the deblocking filter touches it. Pictures come in decoding order.
++ */
++static void wisesip_dump_predeblock(StorablePicture *p)
++{
++  const char *path = getenv("WISESIP_PREDEBLOCK_DUMP");
++  FILE *f;
++  unsigned char *row;
++  int plane, x, y, w, h;
++
++  if (path == NULL || path[0] == '\0' || p->structure != FRAME || p->chroma_format_idc != YUV420)
++    return;
++  f = fopen(path, "ab");
++  if (f == NULL)
++    error("WiseSip: cannot open the pre-deblocking dump file", 500);
++  row = (unsigned char *) malloc((size_t) p->size_x + 1);
++  if (row == NULL)
++    error("WiseSip: out of memory", 500);
++  for (plane = 0; plane < 3; ++plane)
++  {
++    imgpel **img = (plane == 0) ? p->imgY : p->imgUV[plane - 1];
++    w = (plane == 0) ? p->size_x : p->size_x_cr;
++    h = (plane == 0) ? p->size_y : p->size_y_cr;
++    for (y = 0; y < h; ++y)
++    {
++      for (x = 0; x < w; ++x)
++        row[x] = (unsigned char) img[y][x];
++      if (fwrite(row, 1, (size_t) w, f) != (size_t) w)
++        error("WiseSip: short write to the pre-deblocking dump file", 500);
++    }
++  }
++  free(row);
++  fclose(f);
++}
++
++/*!
+  ************************************************************************
+  * \brief
+  *    finish decoding of a picture, conceal errors and store it
+@@ -1947,6 +1983,8 @@
+       ercConcealInterFrame(&recfr, p_Vid->erc_object_list, (*dec_picture)->size_x, (*dec_picture)->size_y, p_Vid->erc_errorVar, (*dec_picture)->chroma_format_idc);
+   }
+ #endif
++
++  wisesip_dump_predeblock(*dec_picture);
+ 
+   if(!p_Vid->iDeblockMode && (p_Vid->bDeblockEnable & (1<<(*dec_picture)->used_for_reference)))
+   {

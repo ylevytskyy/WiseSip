@@ -1,0 +1,15 @@
+/* Call history and starting a call. */
+"calls.title" = "Calls";
+"calls.empty" = "No calls yet";
+"calls.empty.hint" = "Start a call from a chat.";
+"calls.incoming" = "Incoming";
+"calls.outgoing" = "Outgoing";
+"calls.missed" = "Missed";
+"calls.voice" = "Voice";
+"calls.video" = "Video";
+"calls.callback" = "Call back";
+"calls.callback.failed" = "The call could not be started.";
+"calls.failed.title" = "Call failed";
+"calls.ok" = "OK";
+"calls.close" = "Close";
+"calls.window" = "Call";

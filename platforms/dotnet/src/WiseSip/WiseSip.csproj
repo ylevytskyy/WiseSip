@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>WiseSip</RootNamespace>
+    <AssemblyName>WiseSip</AssemblyName>
+  </PropertyGroup>
+  <PropertyGroup>
+    <!-- The package (M8.4): artifacts/WiseSip.0.0.0.nupkg. -->
+    <PackageId>WiseSip</PackageId>
+    <PackageVersion>0.0.0</PackageVersion>
+    <Description>A SIP phone with audio and video calls: a thin C# skin over the WiseSip core.</Description>
+    <Authors>WiseSip</Authors>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts/</PackageOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="WiseSip.Tests" />
+    <InternalsVisibleTo Include="WiseSip.Windows.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <!-- Every native library found in artifacts/native/<rid>/ goes to runtimes/<rid>/native/ of the package
+         (a build on another machine adds its own rid folder). -->
+    <None Include="../../artifacts/native/*/*" Pack="true" PackagePath="runtimes/%(RecursiveDir)native/%(Filename)%(Extension)" Visible="false" />
+  </ItemGroup>
+</Project>

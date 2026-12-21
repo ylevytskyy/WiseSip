@@ -1,0 +1,6 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Demo.Menu.AccountMenuHost">
+  <!-- Listens for the sidebar's "..." request and shows the menu over everything while it is open; empty (and not hit) otherwise. -->
+  <Grid x:Name="Layer" />
+</UserControl>

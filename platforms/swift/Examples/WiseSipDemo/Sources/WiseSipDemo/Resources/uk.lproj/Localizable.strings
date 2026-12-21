@@ -1,0 +1,239 @@
+/* Window & Menus */
+"app.window_title" = "WiseSip Demo";
+"menu.call" = "Виклик";
+"menu.video_call" = "Відеовиклик";
+"menu.audio_call" = "Аудіовиклик";
+"menu.mute" = "Вимкнути мікрофон";
+"menu.unmute" = "Увімкнути мікрофон";
+"menu.start_video" = "Увімкнути відео";
+"menu.stop_video" = "Вимкнути відео";
+"menu.hold" = "Утримати";
+"menu.resume" = "Продовжити";
+"menu.cancel_call" = "Скасувати виклик";
+"menu.hang_up" = "Завершити";
+"menu.show_dialer" = "Показати номеронабирач";
+"menu.hide_dialer" = "Сховати номеронабирач";
+"menu.show_inspector" = "Показати статистику та події";
+"menu.hide_inspector" = "Сховати статистику та події";
+"menu.manage_accounts" = "Керування акаунтами…";
+"menu.appearance" = "Оформлення";
+"menu.language" = "Мова";
+
+/* Appearance & Language */
+"appearance.system" = "Системне";
+"appearance.light" = "Світле";
+"appearance.dark" = "Темне";
+"language.system" = "Системна";
+
+/* Sidebar & Registration */
+"registration.online" = "У мережі";
+"registration.connecting" = "Підключення";
+"registration.failed" = "Помилка";
+"registration.offline" = "Не в мережі";
+"registration.accessibility" = "Реєстрація: %@";
+"sidebar.footer_note" = "Виклики працюють на власному SIP-стеку Core, H.264 та G.711. Сторонній медіакод не підключено.";
+
+/* Sign In & Account Chip */
+"sign_in.title" = "Вхід";
+"sign_in.subtitle" = "Зареєструйте цей Mac як SIP-телефон.";
+"sign_in.user_placeholder" = "Користувач";
+"sign_in.user_help" = "Користувач, наприклад 1001";
+"sign_in.password_placeholder" = "Пароль";
+"sign_in.server_placeholder" = "Сервер";
+"sign_in.port_placeholder" = "Порт";
+"sign_in.transport" = "Транспорт";
+"sign_in.connecting_cancel" = "Підключення… Скасувати";
+"sign_in.register" = "Зареєструвати";
+
+"account.menu_label" = "Акаунт";
+"account.registered_status" = "Зареєстровано о %@ на %d хв";
+"account.manage_action" = "Керування акаунтами…";
+"account.edit_action" = "Редагувати акаунт…";
+"account.unregister_action" = "Скасувати реєстрацію";
+"account.save_failed" = "Не вдалося зберегти акаунт.";
+
+/* Media Source Picker */
+"source.picker_label" = "Джерело медіа";
+"source.camera_and_mic" = "Камера і мікр.";
+"source.test_pattern" = "Тест-таблиця";
+"source.picker_help" = "Що надсилатимуть виклики наступної реєстрації: камеру та мікрофон цього Mac або тест-таблицю й тон без запиту дозволів";
+
+/* Dialer */
+"dialer.keys_send_tones" = "Клавіші надсилають тони";
+"dialer.target_placeholder" = "Номер або SIP-адреса";
+"dialer.delete_help" = "Видалити останній символ";
+"dialer.delete_accessibility" = "Видалити";
+"dialer.video" = "Відео";
+"dialer.audio" = "Аудіо";
+"dialer.video_call_accessibility" = "Відеовиклик";
+"dialer.audio_call_accessibility" = "Аудіовиклик";
+"dialer.key_star" = "Зірочка";
+"dialer.key_hash" = "Решітка";
+
+/* Recents */
+"recents.title" = "Нещодавні";
+"recents.missed_count" = "%d пропущених";
+"recents.empty" = "Тут з'являтимуться виклики цієї сесії.";
+"recents.outcome_missed" = "Пропущений";
+"recents.outcome_declined" = "Відхилений";
+"recents.outcome_cancelled" = "Скасований";
+"recents.call_again_help" = "Подзвонити %@ ще раз";
+"recents.row_accessibility" = "%@, %@. Подзвонити ще раз";
+
+/* Account Editor */
+"account_editor.title" = "SIP-акаунти";
+"account_editor.empty_list" = "Збережених акаунтів ще немає.";
+"account_editor.add_button" = "Додати акаунт";
+"account_editor.delete_button" = "Видалити акаунт";
+"account_editor.new_account_title" = "Новий акаунт";
+"account_editor.edit_account_title" = "Редагування акаунта";
+"account_editor.active_badge" = "Активний";
+"account_editor.registered_badge" = "Зареєстрований";
+"account_editor.section_identity" = "Облікові дані";
+"account_editor.section_server" = "Сервер";
+"account_editor.section_options" = "Параметри";
+"account_editor.field_label" = "Назва";
+"account_editor.field_label_placeholder" = "Необов'язкова назва";
+"account_editor.field_user" = "Користувач";
+"account_editor.field_user_placeholder" = "напр. 1001";
+"account_editor.field_password" = "Пароль";
+"account_editor.field_password_placeholder" = "Пароль SIP";
+"account_editor.field_domain" = "Домен / Сервер";
+"account_editor.field_domain_placeholder" = "напр. pbx.example.com";
+"account_editor.field_port" = "Порт";
+"account_editor.field_port_placeholder" = "5060";
+"account_editor.field_transport" = "Транспорт";
+"account_editor.field_outbound_proxy" = "Вихідний проксі";
+"account_editor.field_outbound_proxy_placeholder" = "Необов'язково: host або host:port";
+"account_editor.field_auto_register" = "Автореєстрація під час запуску";
+"account_editor.error_empty_user" = "Вкажіть ім'я користувача.";
+"account_editor.error_empty_domain" = "Вкажіть домен сервера.";
+"account_editor.error_invalid_port" = "Порт має бути числом від 1 до 65535.";
+"account_editor.active_call_notice" = "Неможливо перемкнути акаунт або зберегти зміни активного акаунта під час виклику.";
+"account_editor.ephemeral_notice" = "Запущено з параметрами CLI. Збережені акаунти не змінюватимуться в цій сесії.";
+"account_editor.use_account" = "Використовувати";
+"account_editor.save" = "Зберегти";
+"account_editor.save_and_register" = "Зберегти й зареєструвати";
+"account_editor.cancel" = "Скасувати";
+"account_editor.done" = "Готово";
+"account_editor.delete_confirm_title" = "Видалити акаунт?";
+"account_editor.delete_confirm_message" = "Видалити «%@» та його збережений пароль із В'язки ключів?";
+"account_editor.delete_confirm_action" = "Видалити";
+
+/* Stage */
+"stage.remote_video_accessibility" = "Відео співрозмовника";
+"stage.ringing" = "Виклик…";
+"stage.calling" = "З'єднання…";
+"stage.audio_call" = "Аудіовиклик";
+"stage.waiting_for_video" = "Очікування відео…";
+"stage.toggle_dialer_name" = "Номеронабирач";
+"stage.toggle_inspector_name" = "Статистика та події";
+"stage.toggle_show_help" = "Показати: %@";
+"stage.toggle_hide_help" = "Сховати: %@";
+"stage.toggle_shown" = "Показано";
+"stage.toggle_hidden" = "Сховано";
+"stage.idle_ready_title" = "Готово до виклику";
+"stage.idle_unregistered_title" = "Відеотелефон на базі WiseSip Core";
+"stage.idle_ready_subtitle" = "Наберіть номер або зачекайте на вхідний виклик.";
+"stage.idle_unregistered_subtitle" = "Зареєструйтеся на SIP-сервері, щоб телефонувати та приймати виклики.";
+"stage.idle_sign_in_button" = "Увійти";
+"stage.chip_h264_video" = "Відео H.264";
+"stage.chip_g711_audio" = "Аудіо G.711";
+"stage.chip_hold" = "Утримання";
+"stage.chip_dtmf" = "DTMF";
+"stage.chip_transport" = "UDP · TCP";
+"stage.last_call_ended" = "Виклик завершено";
+"stage.last_call_lasted" = "Тривав %@";
+"stage.last_call_missed" = "Пропущений виклик";
+"stage.last_call_missed_subtitle" = "Абонент поклав слухавку, перш ніж ви відповіли";
+"stage.last_call_declined" = "Виклик відхилено";
+"stage.last_call_declined_subtitle" = "Ви відхилили цей виклик";
+"stage.last_call_cancelled" = "Виклик скасовано";
+"stage.last_call_cancelled_subtitle" = "Ви завершили виклик до відповіді";
+"stage.last_call_failed" = "Помилка виклику";
+"stage.report_button" = "Звіт";
+"stage.report_help" = "Усі лічильники Core для цього виклику";
+"stage.report_title" = "Звіт про виклик";
+"stage.report_copy" = "Копіювати";
+"stage.hold_local_title" = "На утриманні";
+"stage.hold_remote_title" = "Співрозмовник поставив виклик на утримання";
+"stage.hold_local_subtitle" = "Медіа не надсилається й не відтворюється, доки ви не продовжите.";
+"stage.hold_remote_subtitle" = "Виклик продовжиться, коли співрозмовник зніме утримання.";
+"stage.muted_accessibility" = "Мікрофон вимкнено";
+"stage.self_test_pattern" = "Тест-таблиця";
+"stage.self_camera_off" = "Камеру вимкнено";
+"stage.self_you" = "Ви";
+"stage.self_accessibility" = "Ваше зображення";
+"stage.control_mute" = "Мікрофон";
+"stage.control_unmute" = "Увімкнути";
+"stage.control_start_video" = "Увімк. відео";
+"stage.control_stop_video" = "Вимк. відео";
+"stage.control_hold" = "Утримати";
+"stage.control_resume" = "Продовжити";
+"stage.control_keypad" = "Клавіатура";
+"stage.control_send_tones" = "Надіслати тони";
+"stage.control_end" = "Завершити";
+"stage.control_cancel" = "Скасувати";
+"stage.incoming_video_call" = "Вхідний відеовиклик";
+"stage.incoming_audio_call" = "Вхідний аудіовиклик";
+"stage.incoming_decline" = "Відхилити";
+"stage.incoming_audio_only" = "Лише аудіо";
+"stage.incoming_answer" = "Відповісти";
+
+/* Toasts */
+"toast.hold_refused" = "Утримання або продовження відхилено (%@)";
+"toast.remote_hold_refused" = "Співрозмовник відхилив утримання або продовження (%@)";
+"toast.no_mic_access" = "Немає доступу до мікрофона: надсилається тиша";
+"toast.no_camera_access" = "Немає доступу до камери: відео не надсилається";
+"toast.missed_call" = "Пропущений виклик";
+"toast.could_not_start_phone" = "Не вдалося запустити телефон";
+
+/* Inspector */
+"inspector.call_quality" = "Якість виклику";
+"inspector.media_video" = "Відео";
+"inspector.media_audio" = "Аудіо";
+"inspector.media_source" = "Джерело";
+"inspector.media_source_synthetic" = "Тест-таблиця і тон";
+"inspector.media_source_devices" = "Камера і мікрофон";
+"inspector.media_idle_note" = "Лічильники та графіки в реальному часі з'являться тут під час виклику.";
+"inspector.stat_video_out" = "Відео вих.";
+"inspector.stat_frames_in_out" = "Кадри вх. · вих.";
+"inspector.stat_audio_in" = "Аудіо вх.";
+"inspector.stat_audio_loss" = "Втрати аудіо";
+"inspector.unit_kbit_per_sec" = "кбіт/с";
+"inspector.unit_fps" = "кадр/с";
+"inspector.unit_pkt_per_sec" = "пак/с";
+"inspector.unit_percent" = "%";
+"inspector.counter_audio_packets" = "Аудіопакети";
+"inspector.counter_video_packets" = "Відеопакети";
+"inspector.counter_pictures" = "Кадри";
+"inspector.counter_keyframes_pli" = "Ключові · PLI";
+"inspector.counter_video_sent" = "Надіслано відео";
+"inspector.counter_lost" = "втрач. %lld";
+"inspector.counter_enc" = "код. %lld";
+"inspector.counter_dec" = "дек. %lld";
+"inspector.counter_key" = "ключ. %lld";
+"inspector.events_title" = "Події";
+"inspector.copy_events" = "Копіювати події";
+"inspector.clear_events" = "Очистити події";
+
+/* Calls & Accounts */
+"calls.title" = "Виклики";
+"calls.mode_private" = "Приватно";
+"calls.mode_held" = "На утриманні";
+"calls.mode_merged" = "У конференції";
+"calls.status_dialing" = "З'єднання…";
+"calls.status_ringing" = "Виклик…";
+"calls.status_incoming" = "Вхідний";
+"calls.status_remote_held" = "Утримує співрозмовник";
+"calls.action_merge" = "Об'єднати виклики";
+"calls.action_split" = "Розділити";
+"calls.merge_failed" = "Не вдалося об'єднати: %@";
+"calls.split_failed" = "Не вдалося розділити: %@";
+"stage.incoming_to_account" = "на %@";
+"dialer.from_account" = "Дзвонити з";
+"accounts.title" = "Акаунти";
+"accounts.none_on" = "Увімкніть акаунт, щоб телефонувати";
+"account_editor.register_switch" = "Реєстрація";
+"account_editor.register_busy" = "Не можна вимкнути цей акаунт під час виклику";
+"account.duplicate_refused" = "Цей акаунт уже збережено; його не можна додати чи ввімкнути вдруге";

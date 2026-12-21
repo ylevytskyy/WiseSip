@@ -1,0 +1,16 @@
+[package]
+name = "wisesip-e2e-vodozemac"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The only crate that holds end-to-end crypto (spec M2): vodozemac, the Olm implementation, pinned to one exact version.
+# `low-level-api` is for `hazmat::Cipher`, which seals the exported state (AES-256-CBC with a full-length HMAC-SHA-256).
+[dependencies]
+vodozemac = { version = "=0.12.0", features = ["low-level-api"] }
+wisesip-core = { path = "../wisesip-core" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+wisesip-testproxy = { path = "../wisesip-testproxy" }

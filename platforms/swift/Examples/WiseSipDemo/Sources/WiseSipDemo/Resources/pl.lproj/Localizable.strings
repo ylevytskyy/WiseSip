@@ -1,0 +1,239 @@
+/* Window & Menus */
+"app.window_title" = "WiseSip Demo";
+"menu.call" = "Połączenie";
+"menu.video_call" = "Połączenie wideo";
+"menu.audio_call" = "Połączenie głosowe";
+"menu.mute" = "Wycisz";
+"menu.unmute" = "Wyłącz wyciszenie";
+"menu.start_video" = "Włącz wideo";
+"menu.stop_video" = "Wyłącz wideo";
+"menu.hold" = "Wstrzymaj";
+"menu.resume" = "Wznów";
+"menu.cancel_call" = "Anuluj połączenie";
+"menu.hang_up" = "Rozłącz";
+"menu.show_dialer" = "Pokaż klawiaturę";
+"menu.hide_dialer" = "Ukryj klawiaturę";
+"menu.show_inspector" = "Pokaż statystyki i zdarzenia";
+"menu.hide_inspector" = "Ukryj statystyki i zdarzenia";
+"menu.manage_accounts" = "Zarządzaj kontami…";
+"menu.appearance" = "Wygląd";
+"menu.language" = "Język";
+
+/* Appearance & Language */
+"appearance.system" = "Systemowy";
+"appearance.light" = "Jasny";
+"appearance.dark" = "Ciemny";
+"language.system" = "Systemowy";
+
+/* Sidebar & Registration */
+"registration.online" = "Online";
+"registration.connecting" = "Łączenie";
+"registration.failed" = "Błąd";
+"registration.offline" = "Offline";
+"registration.accessibility" = "Rejestracja: %@";
+"sidebar.footer_note" = "Połączenia działają na własnym stosie SIP Core, H.264 i G.711. Nie dołączono zewnętrznego kodu multimediów.";
+
+/* Sign In & Account Chip */
+"sign_in.title" = "Zaloguj się";
+"sign_in.subtitle" = "Zarejestruj tego Maca jako telefon SIP.";
+"sign_in.user_placeholder" = "Użytkownik";
+"sign_in.user_help" = "Użytkownik, na przykład 1001";
+"sign_in.password_placeholder" = "Hasło";
+"sign_in.server_placeholder" = "Serwer";
+"sign_in.port_placeholder" = "Port";
+"sign_in.transport" = "Transport";
+"sign_in.connecting_cancel" = "Łączenie… Anuluj";
+"sign_in.register" = "Zarejestruj";
+
+"account.menu_label" = "Konto";
+"account.registered_status" = "Zarejestrowano o %@ na %d min";
+"account.manage_action" = "Zarządzaj kontami…";
+"account.edit_action" = "Edytuj konto…";
+"account.unregister_action" = "Wyrejestruj";
+"account.save_failed" = "Nie udało się zapisać konta.";
+
+/* Media Source Picker */
+"source.picker_label" = "Źródło multimediów";
+"source.camera_and_mic" = "Kamera i mikr.";
+"source.test_pattern" = "Obraz testowy";
+"source.picker_help" = "Co wysyłają połączenia następnej rejestracji: kamerę i mikrofon tego Maca lub obraz testowy i sygnał bez uprawnień";
+
+/* Dialer */
+"dialer.keys_send_tones" = "Klawisze wysyłają tony";
+"dialer.target_placeholder" = "Numer lub adres SIP";
+"dialer.delete_help" = "Usuń ostatni znak";
+"dialer.delete_accessibility" = "Usuń";
+"dialer.video" = "Wideo";
+"dialer.audio" = "Audio";
+"dialer.video_call_accessibility" = "Połączenie wideo";
+"dialer.audio_call_accessibility" = "Połączenie głosowe";
+"dialer.key_star" = "Gwiazdka";
+"dialer.key_hash" = "Krzyżyk";
+
+/* Recents */
+"recents.title" = "Ostatnie";
+"recents.missed_count" = "%d nieodebranych";
+"recents.empty" = "Tutaj pojawią się połączenia z tej sesji.";
+"recents.outcome_missed" = "Nieodebrane";
+"recents.outcome_declined" = "Odrzucone";
+"recents.outcome_cancelled" = "Anulowane";
+"recents.call_again_help" = "Zadzwoń ponownie do %@";
+"recents.row_accessibility" = "%@, %@. Zadzwoń ponownie";
+
+/* Account Editor */
+"account_editor.title" = "Konta SIP";
+"account_editor.empty_list" = "Brak zapisanych kont.";
+"account_editor.add_button" = "Dodaj konto";
+"account_editor.delete_button" = "Usuń konto";
+"account_editor.new_account_title" = "Nowe konto";
+"account_editor.edit_account_title" = "Edytuj konto";
+"account_editor.active_badge" = "Aktywne";
+"account_editor.registered_badge" = "Zarejestrowane";
+"account_editor.section_identity" = "Tożsamość";
+"account_editor.section_server" = "Serwer";
+"account_editor.section_options" = "Opcje";
+"account_editor.field_label" = "Etykieta";
+"account_editor.field_label_placeholder" = "Opcjonalna nazwa wyświetlana";
+"account_editor.field_user" = "Użytkownik";
+"account_editor.field_user_placeholder" = "np. 1001";
+"account_editor.field_password" = "Hasło";
+"account_editor.field_password_placeholder" = "Hasło SIP";
+"account_editor.field_domain" = "Domena / Serwer";
+"account_editor.field_domain_placeholder" = "np. pbx.example.com";
+"account_editor.field_port" = "Port";
+"account_editor.field_port_placeholder" = "5060";
+"account_editor.field_transport" = "Transport";
+"account_editor.field_outbound_proxy" = "Proxy wychodzące";
+"account_editor.field_outbound_proxy_placeholder" = "Opcjonalnie: host lub host:port";
+"account_editor.field_auto_register" = "Automatycznie rejestruj przy starcie";
+"account_editor.error_empty_user" = "Nazwa użytkownika jest wymagana.";
+"account_editor.error_empty_domain" = "Domena serwera jest wymagana.";
+"account_editor.error_invalid_port" = "Port musi być liczbą od 1 do 65535.";
+"account_editor.active_call_notice" = "Nie można przełączyć konta ani zapisać zmian aktywnego konta w trakcie połączenia.";
+"account_editor.ephemeral_notice" = "Uruchomiono z parametrami CLI. Zapisane konta nie zostaną zmienione w tej sesji.";
+"account_editor.use_account" = "Użyj konta";
+"account_editor.save" = "Zapisz";
+"account_editor.save_and_register" = "Zapisz i zarejestruj";
+"account_editor.cancel" = "Anuluj";
+"account_editor.done" = "Gotowe";
+"account_editor.delete_confirm_title" = "Usunąć konto?";
+"account_editor.delete_confirm_message" = "Usunąć „%@” i zapisane hasło z pęku kluczy?";
+"account_editor.delete_confirm_action" = "Usuń";
+
+/* Stage */
+"stage.remote_video_accessibility" = "Obraz rozmówcy";
+"stage.ringing" = "Dzwonienie…";
+"stage.calling" = "Łączenie…";
+"stage.audio_call" = "Połączenie głosowe";
+"stage.waiting_for_video" = "Oczekiwanie na wideo…";
+"stage.toggle_dialer_name" = "Klawiatura";
+"stage.toggle_inspector_name" = "Statystyki i zdarzenia";
+"stage.toggle_show_help" = "Pokaż: %@";
+"stage.toggle_hide_help" = "Ukryj: %@";
+"stage.toggle_shown" = "Widoczne";
+"stage.toggle_hidden" = "Ukryte";
+"stage.idle_ready_title" = "Gotowy do połączenia";
+"stage.idle_unregistered_title" = "Wideotelefon na bazie WiseSip Core";
+"stage.idle_ready_subtitle" = "Wybierz numer lub poczekaj na połączenie przychodzące.";
+"stage.idle_unregistered_subtitle" = "Zarejestruj się na serwerze SIP, aby wykonywać i odbierać połączenia.";
+"stage.idle_sign_in_button" = "Zaloguj się";
+"stage.chip_h264_video" = "Wideo H.264";
+"stage.chip_g711_audio" = "Audio G.711";
+"stage.chip_hold" = "Wstrzymanie";
+"stage.chip_dtmf" = "DTMF";
+"stage.chip_transport" = "UDP · TCP";
+"stage.last_call_ended" = "Połączenie zakończone";
+"stage.last_call_lasted" = "Czas trwania: %@";
+"stage.last_call_missed" = "Nieodebrane połączenie";
+"stage.last_call_missed_subtitle" = "Rozmówca rozłączył się przed odebraniem";
+"stage.last_call_declined" = "Połączenie odrzucone";
+"stage.last_call_declined_subtitle" = "Odrzucono to połączenie";
+"stage.last_call_cancelled" = "Połączenie anulowane";
+"stage.last_call_cancelled_subtitle" = "Rozłączono przed odebraniem";
+"stage.last_call_failed" = "Połączenie nieudane";
+"stage.report_button" = "Raport";
+"stage.report_help" = "Wszystkie liczniki Core dla tego połączenia";
+"stage.report_title" = "Raport połączenia";
+"stage.report_copy" = "Kopiuj";
+"stage.hold_local_title" = "Wstrzymane";
+"stage.hold_remote_title" = "Rozmówca wstrzymał połączenie";
+"stage.hold_local_subtitle" = "Nic nie jest wysyłane ani odtwarzane do momentu wznowienia.";
+"stage.hold_remote_subtitle" = "Połączenie zostanie wznowione przez rozmówcę.";
+"stage.muted_accessibility" = "Wyciszono";
+"stage.self_test_pattern" = "Obraz testowy";
+"stage.self_camera_off" = "Kamera wyłączona";
+"stage.self_you" = "Ty";
+"stage.self_accessibility" = "Twój obraz";
+"stage.control_mute" = "Wycisz";
+"stage.control_unmute" = "Odcisz";
+"stage.control_start_video" = "Włącz wideo";
+"stage.control_stop_video" = "Wyłącz wideo";
+"stage.control_hold" = "Wstrzymaj";
+"stage.control_resume" = "Wznów";
+"stage.control_keypad" = "Klawiatura";
+"stage.control_send_tones" = "Wyślij tony";
+"stage.control_end" = "Zakończ";
+"stage.control_cancel" = "Anuluj";
+"stage.incoming_video_call" = "Przychodzące połączenie wideo";
+"stage.incoming_audio_call" = "Przychodzące połączenie głosowe";
+"stage.incoming_decline" = "Odrzuć";
+"stage.incoming_audio_only" = "Tylko audio";
+"stage.incoming_answer" = "Odbierz";
+
+/* Toasts */
+"toast.hold_refused" = "Wstrzymanie lub wznowienie zostało odrzucone (%@)";
+"toast.remote_hold_refused" = "Rozmówca odrzucił wstrzymanie lub wznowienie (%@)";
+"toast.no_mic_access" = "Brak dostępu do mikrofonu: wysyłanie ciszy";
+"toast.no_camera_access" = "Brak dostępu do kamery: brak obrazu";
+"toast.missed_call" = "Nieodebrane połączenie";
+"toast.could_not_start_phone" = "Nie udało się uruchomić telefonu";
+
+/* Inspector */
+"inspector.call_quality" = "Jakość połączenia";
+"inspector.media_video" = "Wideo";
+"inspector.media_audio" = "Audio";
+"inspector.media_source" = "Źródło";
+"inspector.media_source_synthetic" = "Obraz testowy i sygnał";
+"inspector.media_source_devices" = "Kamera i mikrofon";
+"inspector.media_idle_note" = "Liczniki i wykresy na żywo pojawią się tutaj podczas połączenia.";
+"inspector.stat_video_out" = "Wideo wych.";
+"inspector.stat_frames_in_out" = "Klatki przych. · wych.";
+"inspector.stat_audio_in" = "Audio przych.";
+"inspector.stat_audio_loss" = "Utrata audio";
+"inspector.unit_kbit_per_sec" = "kb/s";
+"inspector.unit_fps" = "kl./s";
+"inspector.unit_pkt_per_sec" = "pak./s";
+"inspector.unit_percent" = "%";
+"inspector.counter_audio_packets" = "Pakiety audio";
+"inspector.counter_video_packets" = "Pakiety wideo";
+"inspector.counter_pictures" = "Klatki";
+"inspector.counter_keyframes_pli" = "Kluczowe · PLI";
+"inspector.counter_video_sent" = "Wysłane wideo";
+"inspector.counter_lost" = "utrac. %lld";
+"inspector.counter_enc" = "kod. %lld";
+"inspector.counter_dec" = "dek. %lld";
+"inspector.counter_key" = "klucz. %lld";
+"inspector.events_title" = "Zdarzenia";
+"inspector.copy_events" = "Kopiuj zdarzenia";
+"inspector.clear_events" = "Wyczyść zdarzenia";
+
+/* Calls & Accounts */
+"calls.title" = "Połączenia";
+"calls.mode_private" = "Prywatnie";
+"calls.mode_held" = "Wstrzymane";
+"calls.mode_merged" = "W konferencji";
+"calls.status_dialing" = "Łączenie…";
+"calls.status_ringing" = "Dzwonienie…";
+"calls.status_incoming" = "Przychodzące";
+"calls.status_remote_held" = "Wstrzymane przez rozmówcę";
+"calls.action_merge" = "Połącz rozmowy";
+"calls.action_split" = "Rozdziel";
+"calls.merge_failed" = "Nie udało się połączyć: %@";
+"calls.split_failed" = "Nie udało się rozdzielić: %@";
+"stage.incoming_to_account" = "na %@";
+"dialer.from_account" = "Zadzwoń z";
+"accounts.title" = "Konta";
+"accounts.none_on" = "Włącz konto, aby dzwonić";
+"account_editor.register_switch" = "Rejestracja";
+"account_editor.register_busy" = "Nie można wyłączyć tego konta w trakcie połączenia";
+"account.duplicate_refused" = "To konto jest już zapisane; nie można go dodać ani włączyć drugi raz";

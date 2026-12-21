@@ -1,0 +1,91 @@
+name: Messenger
+options:
+  bundleIdPrefix: com.wisesip
+  developmentLanguage: en
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+  defaultConfig: Debug
+packages:
+  WiseSip:
+    path: ../..
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    ENABLE_HARDENED_RUNTIME: NO
+targets:
+  MessengerKit:
+    type: framework
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: Sources/MessengerKit
+    dependencies:
+      - package: WiseSip
+        product: WiseSip
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wisesip.messenger.kit
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+  WiseSipMessenger:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: Sources/WiseSipMessenger
+        excludes:
+          - Info.plist
+    dependencies:
+      # WiseSip comes through MessengerKit only: a second link would load every SDK class twice.
+      - target: MessengerKit
+      - package: WiseSip
+        product: WiseSipUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wisesip.messenger
+        # Ad-hoc signing for macOS and simulator builds, like the demo (XcodeGen sets "iPhone Developer" per SDK otherwise).
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "-"
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        PRODUCT_NAME: WiseSipMessenger
+        INFOPLIST_FILE: Sources/WiseSipMessenger/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: WiseSip Messenger
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.social-networking
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_APP_SANDBOX: NO
+        # A macOS app bundle keeps its frameworks in Contents/Frameworks (the generated rpath is the iOS one, so the
+        # launched app could not load MessengerKit).
+        "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "$(inherited) @executable_path/../Frameworks"
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    scheme:
+      testTargets:
+        - MessengerKitTests
+  MessengerKitTests:
+    type: bundle.unit-test
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: Tests/MessengerKitTests
+      # The SDK's test guard (its constructor turns the device guard on when this bundle loads); test-only, never in the app.
+      - path: ../../Sources/WiseSipTestGuard/guard.c
+    dependencies:
+      - target: MessengerKit
+      - target: WiseSipMessenger
+        platformFilter: iOS
+        embed: false
+      - package: WiseSip
+        product: WiseSip
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wisesip.messenger.kittests
+        GENERATE_INFOPLIST_FILE: YES
+        # On the simulator the tests run inside the app: a bare xctest process holds no keychain entitlement (-34018).
+        # (XcodeGen sets TEST_HOST from the app dependency; the macOS tests stay unhosted.)
+        "TEST_HOST[sdk=macosx*]": ""
+        "BUNDLE_LOADER[sdk=macosx*]": ""
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The tests of the Windows package. They name no Windows type, so they run on the project's reduced build on
+       Linux (scripts/dotnet.sh test tests/WiseSip.Windows.Tests) and on the full build on Windows. -->
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+  </PropertyGroup>
+  <PropertyGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The Core as the tests want it (M8.7): the view model and the toasts are tested over it, as the SDK is. -->
+    <Compile Include="../WiseSip.Tests/FakeCore.cs" Link="FakeCore.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/WiseSip.Windows/WiseSip.Windows.csproj" />
+  </ItemGroup>
+</Project>

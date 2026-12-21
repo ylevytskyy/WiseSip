@@ -1,0 +1,16 @@
+{
+  "platforms": [
+    "apple",
+    "android"
+  ],
+  "apple": {
+    "modules": [
+      "WiseSipExpoModule"
+    ]
+  },
+  "android": {
+    "modules": [
+      "org.wisesip.expo.WiseSipExpoModule"
+    ]
+  }
+}

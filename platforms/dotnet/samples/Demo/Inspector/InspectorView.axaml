@@ -1,0 +1,18 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:i="clr-namespace:Demo.Inspector"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Inspector.InspectorView"
+             x:DataType="m:PhoneModelObserver"
+             AutomationProperties.AutomationId="inspector">
+  <!-- Swift InspectorView (Inspector.tsx): the title, the media card or the call statistics, the events log; gap 12. -->
+  <Border Background="{DynamicResource Brush.Panel}" Padding="14,14,14,11">
+    <Grid RowDefinitions="Auto,Auto,*" RowSpacing="12">
+      <!-- titleBarInset - 26 above the title, none on a phone. -->
+      <d:AppText x:Name="Title" Text="{d:T inspectorCallQuality}" Size="13" Weight="Semibold" Margin="0,14,0,0" />
+      <ContentControl x:Name="Cards" Grid.Row="1" />
+      <i:EventsLogView x:Name="Log" Grid.Row="2" />
+    </Grid>
+  </Border>
+</UserControl>

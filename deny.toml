@@ -1,0 +1,62 @@
+# Dependency policy: ADR 0006 (licence allowlist), ADR 0002 and 0004 (no crypto or codec crate).
+
+[graph]
+all-features = true
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]
+confidence-threshold = 0.9
+
+# Our own crates are AGPL-3.0 and `publish = false`; they are not judged against the allowlist.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+# Known crypto and codec crates. cargo-deny checks dev-dependencies too (no `exclude-dev`), which is stricter than the plan requires.
+deny = [
+  # TLS crypto is allowed only through wisesip-tls-rustls (spec tls-transport Decision 1a); wrappers name the direct parents.
+  { crate = "ring", wrappers = ["rustls", "rustls-webpki", "rcgen"] },
+  { crate = "aws-lc-rs" },
+  { crate = "aws-lc-sys" },
+  { crate = "rustls", wrappers = ["wisesip-tls-rustls", "tokio-rustls"] },
+  # The rest of the TLS stack a workspace crate could depend on directly to reach ring: only wisesip-tls-rustls may.
+  # rustls-pki-types is left out: it holds types (certificate and key containers), no crypto.
+  { crate = "tokio-rustls", wrappers = ["wisesip-tls-rustls"] },
+  { crate = "rustls-webpki", wrappers = ["rustls"] },
+  { crate = "rustls-native-certs", wrappers = ["wisesip-tls-rustls"] },
+  { crate = "rcgen", wrappers = ["wisesip-tls-rustls"] },
+  { crate = "openssl" },
+  { crate = "openssl-sys" },
+  { crate = "native-tls" },
+  # End-to-end crypto is allowed only through wisesip-e2e-vodozemac (spec swift-messenger-sample, M2): vodozemac and the primitives it pulls in; wrappers name the direct parents.
+  # Trait-only and shared helper crates (aead, cipher, digest, signature, subtle) are left out: they hold interfaces or the rand generator, no cipher of their own.
+  { crate = "vodozemac", wrappers = ["wisesip-e2e-vodozemac"] },
+  { crate = "aes", wrappers = ["vodozemac"] },
+  { crate = "cbc", wrappers = ["vodozemac"] },
+  # chacha20 is the ChaCha20 stream cipher: only its AEAD wrapper, and the rand generator (rand, proptest) may reach it (S-06).
+  { crate = "chacha20", wrappers = ["chacha20poly1305", "rand", "proptest"] },
+  { crate = "chacha20poly1305", wrappers = ["vodozemac", "hpke"] },
+  { crate = "poly1305", wrappers = ["chacha20poly1305"] },
+  { crate = "curve25519-dalek", wrappers = ["vodozemac", "ed25519-dalek", "x25519-dalek", "hpke"] },
+  { crate = "ed25519-dalek", wrappers = ["vodozemac"] },
+  { crate = "x25519-dalek", wrappers = ["vodozemac", "hpke"] },
+  { crate = "hkdf", wrappers = ["vodozemac", "hpke"] },
+  { crate = "hmac", wrappers = ["vodozemac", "hkdf"] },
+  { crate = "hpke", wrappers = ["vodozemac"] },
+  { crate = "sha2", wrappers = ["vodozemac", "ed25519-dalek", "hpke"] },
+  { crate = "sha1" },
+  { crate = "md-5" },
+  { crate = "md5" },
+  { crate = "openh264" },
+  { crate = "openh264-sys2" },
+  { crate = "opus" },
+  { crate = "audiopus" },
+  { crate = "x264" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

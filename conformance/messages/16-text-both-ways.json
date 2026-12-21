@@ -1,0 +1,14 @@
+{
+  "name": "text both ways",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a"},
+    {"do": "start", "phone": "b"},
+    {"expect": "registration", "phone": "a", "state": "registered"},
+    {"expect": "registration", "phone": "b", "state": "registered"},
+    {"do": "send_text", "phone": "a", "to": "b", "text": "Привіт 👋 (plain, a to b)"},
+    {"expect": "text", "phone": "b", "from": "a", "text": "Привіт 👋 (plain, a to b)"},
+    {"do": "send_text", "phone": "b", "to": "a", "text": "Hello back (plain, b to a)"},
+    {"expect": "text", "phone": "a", "from": "b", "text": "Hello back (plain, b to a)"}
+  ]
+}

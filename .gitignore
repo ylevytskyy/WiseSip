@@ -1,0 +1,42 @@
+target/
+.logs/
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+.cache/
+.claude/
+# Keys and settings of a customer's gateway (docker/gateway/README.md); the *.example.toml files stay tracked.
+docker/asterisk/tls/
+docker/gateway/secrets/
+docker/gateway/gateway.toml
+docker/gateway/push-sender.toml
+*.p8
+google-services.json
+firebase-service-account.json
+platforms/swift/WiseSipCore.xcframework/
+platforms/swift/.build/
+platforms/swift/.swiftpm/
+platforms/swift/Examples/**/*.xcodeproj/xcuserdata/
+platforms/swift/Examples/**/*.xcodeproj/project.xcworkspace/xcuserdata/
+platforms/python/src/wisesip/_native/
+platforms/python/dist/
+/dist/
+platforms/python/.venv/
+platforms/python/examples/**/.venv/
+# The lock names the wheel directory by absolute path (uv resolves the flat index to file://), so it is per machine.
+platforms/python/examples/**/uv.lock
+__pycache__/
+platforms/android/wisesip/src/main/jniLibs/
+platforms/android/**/.gradle/
+platforms/android/**/.kotlin/
+platforms/android/**/build/
+platforms/android/**/local.properties
+platforms/dotnet/artifacts/
+platforms/dotnet/**/bin/
+platforms/dotnet/**/obj/
+push-sender/target/
+platforms/expo/verify/node_modules/
+platforms/expo/verify/test-results/
+
+# Task-file proof logs (may hold device output); the delivery step commits the cited ones
+specs/*/evidence/

@@ -1,0 +1,21 @@
+[package]
+name = "wisesip-tls-rustls"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The only crate that holds TLS crypto (spec Decisions 1a and 2a): rustls with the ring backend.
+[dependencies]
+wisesip-core = { path = "../wisesip-core" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio = { version = "1", features = ["net"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+wisesip-sip = { path = "../wisesip-sip" }

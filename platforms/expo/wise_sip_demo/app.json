@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "WiseSip Sample",
+    "slug": "wise_sip_demo",
+    "version": "1.0.0",
+    "orientation": "default",
+    "scheme": "wisesip",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "org.wisesip.sample.expo",
+      "deploymentTarget": "17.0",
+      "infoPlist": {
+        "NSCameraUsageDescription": "WiseSip Sample sends your camera picture in video calls.",
+        "NSLocalNetworkUsageDescription": "WiseSip Sample connects to the server of your account, which may be on your local network.",
+        "NSMicrophoneUsageDescription": "WiseSip Sample sends your voice in calls."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "package": "org.wisesip.sample.expo",
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-asset",
+      "expo-secure-store",
+      "wisesip-expo",
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "deploymentTarget": "17.0"
+          },
+          "android": {
+            "minSdkVersion": 26
+          }
+        }
+      ]
+    ]
+  }
+}

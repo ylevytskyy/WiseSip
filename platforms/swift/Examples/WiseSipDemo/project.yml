@@ -1,0 +1,71 @@
+name: WiseSipDemo
+options:
+  bundleIdPrefix: org.wisesip
+  deploymentTarget:
+    macOS: "14.0"
+  defaultConfig: Debug
+packages:
+  WiseSip:
+    path: ../..
+targets:
+  WiseSipDemoKit:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/WiseSipDemoKit
+    dependencies:
+      - package: WiseSip
+        product: WiseSip
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.wisesip.demo.kit
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        ENABLE_HARDENED_RUNTIME: NO
+  WiseSipDemo:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/WiseSipDemo
+        excludes:
+          - Info.plist
+    dependencies:
+      - target: WiseSipDemoKit
+      - package: WiseSip
+        product: WiseSip
+      - package: WiseSip
+        product: WiseSipUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.wisesip.demo
+        PRODUCT_NAME: WiseSipDemo
+        INFOPLIST_FILE: Sources/WiseSipDemo/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+    scheme:
+      testTargets:
+        - WiseSipDemoKitTests
+  WiseSipDemoKitTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/WiseSipDemoKitTests
+      # The SDK's test guard (its constructor turns the device guard on when this bundle loads); test-only, never in the app.
+      - path: ../../Sources/WiseSipTestGuard/guard.c
+    dependencies:
+      - target: WiseSipDemoKit
+      - package: WiseSip
+        product: WiseSip
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.wisesip.demo.kittests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual

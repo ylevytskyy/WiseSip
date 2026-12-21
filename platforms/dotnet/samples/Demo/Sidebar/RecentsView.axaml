@@ -1,0 +1,24 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:s="clr-namespace:Demo.Sidebar"
+             xmlns:v="clr-namespace:Demo.Core.View;assembly=Demo.Core"
+             xmlns:m="clr-namespace:Demo.Core.Model;assembly=Demo.Core"
+             x:Class="Demo.Sidebar.RecentsView"
+             x:DataType="m:PhoneModelObserver">
+  <!-- Swift RecentsView (Recents.tsx): the header and, while there are no calls, the empty line; else the calls, newest first. -->
+  <Grid RowDefinitions="Auto,*">
+    <d:SectionHeader x:Name="Header" Title="{d:T recentsTitle}" TrailingTint="Red" />
+    <d:AppText x:Name="Empty" Grid.Row="1" Text="{d:T recentsEmpty}" Size="10" Tone="Tertiary" HorizontalAlignment="Center" VerticalAlignment="Top"
+               TextAlignment="Center" Margin="0,5,0,0" />
+    <ScrollViewer x:Name="Scroll" Grid.Row="1" Margin="0,6,0,0" VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" IsVisible="False">
+      <ItemsControl x:Name="Rows">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Spacing="2" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+      </ItemsControl>
+    </ScrollViewer>
+  </Grid>
+</UserControl>

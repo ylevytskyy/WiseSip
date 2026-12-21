@@ -1,0 +1,25 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:c="clr-namespace:Demo.Design.Controls"
+             xmlns:s="clr-namespace:Demo.Stage"
+             x:Class="Demo.Stage.CallRowView"
+             AutomationProperties.AutomationId="call-row">
+  <!-- CallRow.tsx: one call as a card (Glass radius 12, padding 12): the avatar, the name over "account clock", then the status chip and
+       the buttons the board allows, 12 apart. The right group wraps to a line of its own, at the right, when the card is narrow (CallRowLayout). -->
+  <c:StageGlass Radius="12">
+    <s:CallRowLayout Margin="12" VerticalAlignment="Center">
+      <d:Avatar x:Name="Face" Size="36" VerticalAlignment="Center" />
+      <StackPanel Spacing="2" VerticalAlignment="Center">
+        <d:AppText x:Name="PeerName" Size="13.5" Weight="Semibold" Tone="Stage" Lines="1" />
+        <StackPanel Orientation="Horizontal" Spacing="6">
+          <d:AppText x:Name="Account" Size="10" Tone="StageSecondary" Lines="1" />
+          <d:AppText x:Name="Clock" Size="10" Digits="True" Tone="StageSecondary" AutomationProperties.AutomationId="call-clock" />
+        </StackPanel>
+      </StackPanel>
+      <StackPanel x:Name="Right" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+        <d:Chip x:Name="Status" VerticalAlignment="Center" />
+      </StackPanel>
+    </s:CallRowLayout>
+  </c:StageGlass>
+</UserControl>

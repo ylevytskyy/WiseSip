@@ -1,0 +1,133 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="clr-namespace:Demo.Design"
+             xmlns:c="clr-namespace:Demo.Design.Controls"
+             xmlns:e="clr-namespace:Demo.Editor"
+             x:Class="Demo.Editor.AccountEditorView"
+             AutomationProperties.AutomationId="account-editor">
+  <UserControl.Styles>
+    <!-- The input of a field: no chrome, the field draws the well (AccountEditor.tsx Input); the face is set in code. -->
+    <Style Selector="TextBox.field">
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{DynamicResource Brush.StageText}" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="Template">
+        <ControlTemplate TargetType="TextBox">
+          <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+            <Panel>
+              <TextBlock Text="{TemplateBinding PlaceholderText}" IsVisible="{TemplateBinding Text, Converter={x:Static StringConverters.IsNullOrEmpty}}"
+                         LetterSpacing="{TemplateBinding LetterSpacing}" LineHeight="{TemplateBinding LineHeight}" Foreground="{DynamicResource Brush.Tertiary}" />
+              <TextPresenter Name="PART_TextPresenter" Text="{TemplateBinding Text, Mode=TwoWay}" PasswordChar="{TemplateBinding PasswordChar}"
+                             CaretIndex="{TemplateBinding CaretIndex}" SelectionStart="{TemplateBinding SelectionStart}"
+                             SelectionEnd="{TemplateBinding SelectionEnd}" LetterSpacing="{TemplateBinding LetterSpacing}"
+                             LineHeight="{TemplateBinding LineHeight}" CaretBrush="{TemplateBinding CaretBrush}"
+                             SelectionBrush="{TemplateBinding SelectionBrush}" SelectionForegroundBrush="{TemplateBinding SelectionForegroundBrush}" />
+            </Panel>
+          </ScrollViewer>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+  </UserControl.Styles>
+  <!-- AccountEditor.tsx (wide): a 660 by 534 sheet centred over a dimmed window; the narrow pages are the narrow slice's. -->
+  <Grid x:Name="Root" Background="#52000000">
+    <Grid x:Name="Sheet" Width="660" Height="534" ClipToBounds="True" HorizontalAlignment="Center" VerticalAlignment="Center"
+          RowDefinitions="Auto,Auto,*,Auto,Auto" Background="{DynamicResource Brush.Stage}"
+          AutomationProperties.AutomationId="account-editor-sheet">
+      <Border x:Name="HeaderBar" Background="{DynamicResource Brush.Panel}" Padding="16,12">
+        <Grid ColumnDefinitions="*,Auto">
+          <d:AppText Text="{d:T accountEditorTitle}" Size="17" Weight="Bold" Rounded="True" VerticalAlignment="Center" />
+          <d:PressableScale x:Name="Close" Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="{d:T accountEditorDone}">
+            <d:Icon Symbol="xmark.circle.fill" Size="16" Foreground="{DynamicResource Brush.Secondary}" />
+          </d:PressableScale>
+        </Grid>
+      </Border>
+      <!-- On a phone the form page replaces the header with a back bar (AccountEditor.tsx narrow): the chevron and the sheet's title. -->
+      <Border x:Name="BackBar" IsVisible="False" Background="{DynamicResource Brush.Panel}" Padding="8,0">
+        <d:PressableScale x:Name="BackButton" MinHeight="44" HorizontalAlignment="Left" Padding="8,0" AutomationProperties.Name="{d:T accountEditorTitle}">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <d:Icon Symbol="chevron.left" Size="14" Foreground="{DynamicResource Brush.Primary}" VerticalAlignment="Center" />
+            <d:AppText Text="{d:T accountEditorTitle}" Size="13" Weight="Bold" VerticalAlignment="Center" Foreground="{DynamicResource Brush.Primary}" />
+          </StackPanel>
+        </d:PressableScale>
+      </Border>
+      <e:EditorRule Grid.Row="1" />
+      <Grid x:Name="Body" Grid.Row="2" ColumnDefinitions="240,Auto,*">
+        <Grid x:Name="ListColumn" Background="{DynamicResource Brush.Panel}" RowDefinitions="*,Auto,Auto">
+          <ScrollViewer VerticalScrollBarVisibility="Hidden">
+            <ItemsControl x:Name="RowsList" Margin="8">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <StackPanel Spacing="4" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+            </ItemsControl>
+          </ScrollViewer>
+          <StackPanel x:Name="EmptyList" Margin="16" Spacing="8" VerticalAlignment="Center" IsVisible="False">
+            <d:Icon Symbol="person.crop.circle.badge.plus" Size="28" Foreground="{DynamicResource Brush.Tertiary}" HorizontalAlignment="Center" />
+            <d:AppText Text="{d:T accountEditorEmptyList}" Size="10" Tone="Secondary" TextAlignment="Center" />
+          </StackPanel>
+          <e:EditorRule Grid.Row="1" IsList="True" />
+          <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6" Margin="8,6">
+            <d:PressableScale x:Name="AddButton" Width="24" Height="22" AutomationProperties.Name="{d:T accountEditorAddButton}">
+              <d:Icon Symbol="plus" Size="12" Foreground="{DynamicResource Brush.Secondary}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </d:PressableScale>
+            <d:PressableScale x:Name="DeleteButton" Width="24" Height="22" AutomationProperties.Name="{d:T accountEditorDeleteButton}">
+              <d:Icon Symbol="minus" Size="12" Foreground="{DynamicResource Brush.Secondary}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </d:PressableScale>
+          </StackPanel>
+        </Grid>
+        <e:EditorRule x:Name="VRule" Grid.Column="1" IsVertical="True" />
+        <Border x:Name="FormPane" Grid.Column="2" Background="{DynamicResource Brush.Stage}">
+          <ScrollViewer x:Name="Form" VerticalScrollBarVisibility="Hidden">
+            <StackPanel Margin="16" Spacing="16">
+              <d:AppText x:Name="FormTitle" Size="13" Weight="Bold" />
+              <StackPanel x:Name="Banners" Spacing="16" />
+              <StackPanel Spacing="8">
+                <d:SectionHeader Title="{d:T accountEditorSectionIdentity}" Margin="0,0,0,1" />
+                <e:EditorField x:Name="LabelField" Label="{d:T accountEditorFieldLabel}" Symbol="tag.fill">
+                  <TextBox x:Name="LabelBox" Classes="field" PlaceholderText="{d:T accountEditorFieldLabelPlaceholder}" AutomationProperties.Name="{d:T accountEditorFieldLabel}" />
+                </e:EditorField>
+                <e:EditorField x:Name="UserField" Label="{d:T accountEditorFieldUser}" Symbol="person.fill">
+                  <TextBox x:Name="UserBox" Classes="field" PlaceholderText="{d:T accountEditorFieldUserPlaceholder}" AutomationProperties.Name="{d:T accountEditorFieldUser}" />
+                </e:EditorField>
+                <e:EditorField Label="{d:T accountEditorFieldPassword}" Symbol="key.fill">
+                  <TextBox x:Name="PasswordBox" Classes="field" PasswordChar="&#8226;" PlaceholderText="{d:T accountEditorFieldPasswordPlaceholder}"
+                           AutomationProperties.Name="{d:T accountEditorFieldPassword}" AutomationProperties.AutomationId="editor-password" />
+                </e:EditorField>
+              </StackPanel>
+              <StackPanel Spacing="8">
+                <d:SectionHeader Title="{d:T accountEditorSectionServer}" Margin="0,0,0,1" />
+                <Grid ColumnDefinitions="*,110">
+                  <e:EditorField x:Name="DomainField" Label="{d:T accountEditorFieldDomain}" Symbol="server.rack" VerticalAlignment="Top">
+                    <TextBox x:Name="DomainBox" Classes="field" PlaceholderText="{d:T accountEditorFieldDomainPlaceholder}" AutomationProperties.Name="{d:T accountEditorFieldDomain}" />
+                  </e:EditorField>
+                  <e:EditorField x:Name="PortField" Grid.Column="1" Margin="8,0,0,0" Label="{d:T accountEditorFieldPort}" VerticalAlignment="Top">
+                    <TextBox x:Name="PortBox" Classes="field" PlaceholderText="{d:T accountEditorFieldPortPlaceholder}" AutomationProperties.Name="{d:T accountEditorFieldPort}" />
+                  </e:EditorField>
+                </Grid>
+                <StackPanel Spacing="4">
+                  <d:AppText Text="{d:T accountEditorFieldTransport}" Size="10" Tone="Secondary" />
+                  <e:TransportSegment x:Name="Transport" HorizontalAlignment="Left" Width="200" />
+                </StackPanel>
+                <e:EditorField Label="{d:T accountEditorFieldOutboundProxy}" Symbol="arrow.triangle.branch">
+                  <TextBox x:Name="ProxyBox" Classes="field" PlaceholderText="{d:T accountEditorFieldOutboundProxyPlaceholder}" AutomationProperties.Name="{d:T accountEditorFieldOutboundProxy}" />
+                </e:EditorField>
+              </StackPanel>
+            </StackPanel>
+          </ScrollViewer>
+        </Border>
+      </Grid>
+      <e:EditorRule Grid.Row="3" />
+      <Border x:Name="Footer" Grid.Row="4" Background="{DynamicResource Brush.Panel}" Padding="16,12">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <c:SecondaryButton x:Name="DoneButton" Title="{d:T accountEditorDone}" HorizontalAlignment="Left" />
+          <c:PrimaryButton x:Name="SaveButton" Grid.Column="2" HorizontalAlignment="Right" />
+        </Grid>
+      </Border>
+    </Grid>
+  </Grid>
+</UserControl>

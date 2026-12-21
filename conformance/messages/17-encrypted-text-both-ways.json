@@ -1,0 +1,16 @@
+{
+  "name": "encrypted text both ways",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a", "e2e": true},
+    {"do": "start", "phone": "b", "e2e": true},
+    {"expect": "registration", "phone": "a", "state": "registered"},
+    {"expect": "registration", "phone": "b", "state": "registered"},
+    {"do": "send_text", "phone": "a", "to": "b", "text": "Привіт 👋 (encrypted, a to b)", "encrypted": true},
+    {"expect": "text", "phone": "b", "from": "a", "text": "Привіт 👋 (encrypted, a to b)", "encrypted": true},
+    {"expect": "delivered", "phone": "a"},
+    {"do": "send_text", "phone": "b", "to": "a", "text": "Hello back (encrypted, b to a)", "encrypted": true},
+    {"expect": "text", "phone": "a", "from": "b", "text": "Hello back (encrypted, b to a)", "encrypted": true},
+    {"expect": "delivered", "phone": "b"}
+  ]
+}

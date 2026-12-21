@@ -1,0 +1,19 @@
+{
+  "name": "wisesip-expo-verify",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Visual regression (Playwright) and CI helper scripts for the WiseSip Expo sample",
+  "scripts": {
+    "e2e": "playwright test",
+    "strings": "node scripts/strings-to-ts.mjs",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.11",
+    "@types/pngjs": "^6.0.5",
+    "pixelmatch": "^8.0.0",
+    "pngjs": "^7.0.0",
+    "typescript": "~6.0.3"
+  }
+}

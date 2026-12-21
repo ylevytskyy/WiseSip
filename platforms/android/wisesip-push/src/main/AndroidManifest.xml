@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The enrolment at the gateway (HTTPS) and FCM. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application>
+        <!-- FCM: a message and a new token reach the SDK here. A customer's own FirebaseMessagingService is not needed:
+             a message that is not the SDK's goes to PushCalls.onOtherMessage. -->
+        <service
+            android:name="org.wisesip.push.WiseSipMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Keeps the process alive from the push until the call arrives (WakeCoordinator). -->
+        <service
+            android:name="org.wisesip.push.WakeService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall" />
+
+        <!-- Gives the module the application context before any code of the app runs, so that PushCalls.signIn
+             needs no install call when the manifest carries the gateway's address. -->
+        <provider
+            android:name="org.wisesip.push.PushInitProvider"
+            android:authorities="${applicationId}.wisesip-push-init"
+            android:exported="false"
+            android:initOrder="100" />
+    </application>
+</manifest>

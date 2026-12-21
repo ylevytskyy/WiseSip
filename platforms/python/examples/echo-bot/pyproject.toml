@@ -1,0 +1,18 @@
+[project]
+name = "wisesip-echo-bot"
+version = "0.0.0"
+description = "Standalone WiseSip Python echo bot example"
+requires-python = ">=3.11"
+dependencies = ["wisesip"]
+
+# wisesip comes only from the built wheel (scripts/build-python-sdk.sh, then
+# uv build --wheel --project platforms/python -o platforms/python/dist), never from a public index.
+# Copied out of the repository: point url at the directory that holds the wisesip-*.whl.
+[[tool.uv.index]]
+name = "wisesip-wheels"
+url = "../../dist"
+format = "flat"
+explicit = true
+
+[tool.uv.sources]
+wisesip = { index = "wisesip-wheels" }

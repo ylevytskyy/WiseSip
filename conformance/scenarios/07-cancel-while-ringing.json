@@ -1,0 +1,15 @@
+{
+  "name": "cancel while ringing",
+  "servers": ["testproxy", "pbx"],
+  "steps": [
+    {"do": "start", "phone": "a"},
+    {"do": "start", "phone": "b"},
+    {"expect": "registration", "phone": "a", "state": "registered"},
+    {"expect": "registration", "phone": "b", "state": "registered"},
+    {"do": "dial", "phone": "a", "to": "b", "video": true},
+    {"expect": "call", "phone": "b", "state": "incoming"},
+    {"do": "hang_up", "phone": "a"},
+    {"expect": "call", "phone": "a", "state": "ended", "end": ["cancelled"]},
+    {"expect": "call", "phone": "b", "state": "ended", "end": ["missed"]}
+  ]
+}

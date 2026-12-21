@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Windows devices of the SDK (M8.6). On Windows the project targets the Windows SDK projection and holds the
+       devices; on any other OS it targets net10.0 and holds only the part that names no Windows type (the drivers'
+       interfaces and the MediaController policy), so the Linux container still builds the solution and runs the
+       policy's tests. -->
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <!-- M8.7: WinUI 3 controls in a class library (Windows App SDK; the XAML is compiled on Windows only). -->
+    <UseWinUI>true</UseWinUI>  </PropertyGroup>
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
+  </ItemGroup>
+  <PropertyGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <PropertyGroup>
+    <RootNamespace>WiseSip.Windows</RootNamespace>
+    <AssemblyName>WiseSip.Windows</AssemblyName>
+    <PackageId>WiseSip.Windows</PackageId>
+    <PackageVersion>0.0.0</PackageVersion>
+    <Description>The microphone, speaker and camera of Windows for the WiseSip C# SDK.</Description>
+    <Authors>WiseSip</Authors>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts/</PackageOutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <Compile Remove="Media/AudioIo.cs;Media/CameraCapture.cs;Controls/VideoView.cs;Controls/CallView.xaml.cs;Controls/IncomingCallView.xaml.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../WiseSip/WiseSip.csproj" />
+  </ItemGroup>
+</Project>

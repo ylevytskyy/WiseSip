@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSCameraUsageDescription</key>
+    <string>WiseSip Messenger sends your camera picture to the other side of a video call.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>WiseSip Messenger sends your voice to the other side of a call.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>WiseSip Messenger connects to the server of your account, which may be on your local network.</string>
+</dict>
+</plist>
