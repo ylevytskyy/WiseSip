@@ -22,8 +22,8 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 
 - **The call stack is ours.** SIP parser, transactions, dialogs, digest auth, SDP offer/answer, RTP/RTCP, the jitter
   buffer and an H.264 encoder and decoder are written in Rust in this repository. No legacy C SIP stack to patch,
-  audit or license around. Only two third-party libraries sit under it, each behind a plugin trait: rustls for
-  TLS and vodozemac for end-to-end encrypted chat.
+  audit or license around. The only third-party crypto sits behind plugin traits: rustls for TLS and vodozemac for
+  end-to-end encrypted chat. The rest are general-purpose runtime crates such as tokio.
 - **One Core, every platform.** The same Core runs behind one C ABI ([`wisesip.h`](crates/wisesip-abi/include/wisesip.h)),
   so iOS, macOS, Android, .NET and Python apps get the same calls, the same events and the same fixes.
 - **Native, idiomatic SDKs.** `async`/`await` and SwiftUI views on Apple platforms, coroutines and Compose on Android,
@@ -180,7 +180,7 @@ scripts/verify-mvp.sh    # the full gate: real video calls through the test PBX 
 ```
 
 Each SDK and sample has its own gate in `scripts/verify-*.sh`; the call scenarios that the Swift, Kotlin, C# and Python SDKs all play
-are in [conformance/](conformance/README.md).
+are in [conformance/](conformance/README.md) (its chat scenarios run on Swift and Kotlin only).
 
 ## Documentation
 
