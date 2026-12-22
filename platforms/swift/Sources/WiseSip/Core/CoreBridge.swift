@@ -18,6 +18,8 @@ struct CoreConfig: @unchecked Sendable, Equatable {
     var outboundProxy: String?
     /// `.tls` only: a PEM file of a CA to trust besides the system's roots.
     var caFile: String?
+    var mediaEncryption: Phone.MediaEncryption = .off
+    var keyExchange: Phone.KeyExchange = .sdes
     /// Non-zero: the phone sends this tone instead of a microphone (a plain phone only).
     var toneHz: UInt32 = 0
     /// The Content-Types of the messages the phone accepts; empty: the Core's default, `text/plain`.
@@ -30,6 +32,22 @@ struct CoreConfig: @unchecked Sendable, Equatable {
 }
 
 extension CoreConfig {
+    /// The `media_encryption` and `key_exchange` of `WsPhoneConfig`.
+    var encryption: (media_encryption: Int32, key_exchange: Int32) {
+        let encryption =
+            switch mediaEncryption {
+            case .off: WS_MEDIA_ENCRYPTION_OFF
+            case .optional: WS_MEDIA_ENCRYPTION_OPTIONAL
+            case .required: WS_MEDIA_ENCRYPTION_REQUIRED
+            }
+        let keys =
+            switch keyExchange {
+            case .sdes: WS_KEY_EXCHANGE_SDES
+            case .dtls: WS_KEY_EXCHANGE_DTLS
+            }
+        return (Int32(encryption), Int32(keys))
+    }
+
     /// The one place an account becomes a Core config: port 0 stays 0 (the Core's default applies).
     init(
         account: Phone.Account, toneHz: UInt32 = 0, messageTypes: [String] = ["text/plain"],
@@ -43,7 +61,8 @@ extension CoreConfig {
         }
         self.init(
             user: account.user, password: account.password, domain: account.domain, port: account.port,
-            transport: transport, outboundProxy: account.outboundProxy, caFile: account.caFile, toneHz: toneHz,
+            transport: transport, outboundProxy: account.outboundProxy, caFile: account.caFile,
+            mediaEncryption: account.mediaEncryption, keyExchange: account.keyExchange, toneHz: toneHz,
             messageTypes: messageTypes, e2eKey: endToEnd?.key, e2eState: endToEnd?.state, bridge: bridge)
     }
 }
@@ -417,6 +436,7 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
                                 raw.e2e_key = keyBytes
                                 raw.e2e_state = stateBytes
                                 raw.e2e_state_len = stateLength
+                                (raw.media_encryption, raw.key_exchange) = config.encryption
                                 return ws_phone_start(&raw, &callbacks, &phone)
                             }
                             }

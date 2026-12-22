@@ -3,7 +3,7 @@
 // state its new key cannot open (`newIdentity`), refuses an unreadable one (`stateUnreadable`, the file kept), and on a
 // failed save stops the account, deletes the file (or marks it stale) and reports `stateSaveFailed`. This service keeps
 // the app's half: profiles, passwords, statuses, notices, and the order of a removal.
-import type { Account, Transport } from 'wisesip-expo/src/types';
+import type { Account, KeyExchange, MediaEncryption, Transport } from 'wisesip-expo/src/types';
 
 import { formErrorText } from './accountForm';
 import type { AppEvent, RegistrationState } from './appEvent';
@@ -72,7 +72,8 @@ export interface AccountServiceOptions {
 
 const sameAccount = (a: Account, b: Account): boolean =>
   a.user === b.user && a.password === b.password && a.domain === b.domain && a.port === b.port &&
-  a.transport === b.transport && a.outboundProxy === b.outboundProxy && a.caFile === b.caFile;
+  a.transport === b.transport && a.outboundProxy === b.outboundProxy && a.caFile === b.caFile &&
+  a.mediaEncryption === b.mediaEncryption && a.keyExchange === b.keyExchange;
 
 /** The SDK's reason for a refused start: a `PhoneException`'s code, else the error's message. */
 function reasonOf(error: unknown): string {
@@ -90,6 +91,10 @@ export class AccountService {
   static readonly stateUnreadable: AccountFailureReason = 'stateUnreadable';
   static readonly stateSaveFailed: AccountFailureReason = 'stateSaveFailed';
   static readonly noPassword: AccountFailureReason = 'noPassword';
+
+  /** The media encryption of every account this service starts from now on (absent: the SDK's own, off). Not in the profiles: the app has no screen for it. */
+  mediaEncryption?: MediaEncryption;
+  keyExchange?: KeyExchange;
 
   /** The account each user was last added with: what a later edit is compared with. */
   private running = new Map<string, Account>();
@@ -241,6 +246,8 @@ export class AccountService {
       transport,
       outboundProxy: null,
     };
+    if (this.mediaEncryption !== undefined) account.mediaEncryption = this.mediaEncryption;
+    if (this.keyExchange !== undefined) account.keyExchange = this.keyExchange;
     const caFiles = this.options.caFiles;
     if (profile.caFileName !== null && caFiles) account.caFile = caFiles.path(profile.caFileName);
     return account;

@@ -3,6 +3,7 @@ package org.wisesip.sample
 import android.Manifest
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
@@ -25,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -43,10 +45,13 @@ import org.wisesip.AccountEvent
 import org.wisesip.Accounts
 import org.wisesip.Call
 import org.wisesip.CallState
+import org.wisesip.KeyExchange
+import org.wisesip.MediaEncryption
 import org.wisesip.MediaOptions
 import org.wisesip.Phone
 import org.wisesip.PhoneException
 import org.wisesip.Registration
+import org.wisesip.Transport
 import org.wisesip.push.PushCalls
 import org.wisesip.telecom.IncomingCallUiConfig
 import org.wisesip.telecom.TelecomConfig
@@ -56,12 +61,13 @@ import org.wisesip.ui.CallScreen
 import org.wisesip.ui.IncomingCallScreen
 
 /**
- * Extras: user, password, server, port, synthetic, auto_call, auto_answer, no_telecom, gateway. Log tag WiseSipQuickstart.
+ * Extras: user, password, server, port, transport (tls, else UDP), ca_pem, media_encryption (off, optional, required),
+ * key_exchange (sdes, dtls), synthetic, auto_call, auto_answer, no_telecom, gateway. Log tag WiseSipQuickstart.
  * With gateway=<url> the phone is the one of PushCalls (it rings when the app is closed); that needs the google-services.json
  * of a Firebase project in platforms/android/sample, and without it a log line says push is off and the sample runs as before.
  *
  * Multi mode: accounts=1161:test1161,1162:test1162 (two or more; each entry split at its first ":") holds all of them on one
- * [Accounts] (the server and port extras apply to each; no Telecom, no gateway; every incoming call is answered). Further
+ * [Accounts] (server, port, transport, ca_pem and the encryption extras apply to each; no Telecom, no gateway; every incoming call is answered). Further
  * extras: tone_hz (the Bridge's microphone tone, default 1000), merge_after_ms, split (a user), split_after_ms,
  * hangup_after_ms (all counted from the moment every account has an active call), exit_when_done=true. It prints, through
  * Log.i with the tag WiseSipQuickstart, the lines of "wisesip conference": CONFERENCE <unix_ms> registered|call|leg|merged|split|hanging-up|ended-early.
@@ -97,13 +103,25 @@ class MainActivity : ComponentActivity() {
 
     /** The accounts of the accounts extra: "user:password,user:password"; empty when it is absent or malformed. */
     private fun multiAccounts(): List<Account> {
-        val server = extra("server") ?: "10.0.2.2"
-        val port = extra("port")?.toIntOrNull() ?: 5060
         return (extra("accounts") ?: return emptyList()).split(',').filter { it.isNotBlank() }.map {
             val at = it.indexOf(':')
             if (at <= 0) return emptyList()
-            Account(it.substring(0, at), it.substring(at + 1), server, port)
+            account(it.substring(0, at), it.substring(at + 1))
         }
+    }
+
+    /**
+     * An account with the server and the encryption of the extras. An encryption the SDK does not know stops the app: it must not become a plain call.
+     * ca_pem is base64 (the app cannot read the Mac's files; a CA certificate is public).
+     */
+    private fun account(user: String = extra("user") ?: "", password: String = extra("password") ?: ""): Account {
+        val ca = extra("ca_pem")?.let { pem -> File(cacheDir, "ca.pem").apply { writeBytes(Base64.decode(pem, Base64.DEFAULT)) }.path }
+        return Account(
+            user, password, extra("server") ?: "10.0.2.2", extra("port")?.toIntOrNull() ?: 5060,
+            if (extra("transport") == "tls") Transport.Tls else Transport.Udp, caFile = ca,
+            mediaEncryption = extra("media_encryption")?.let { name -> MediaEncryption.entries.first { it.name.lowercase() == name } } ?: MediaEncryption.Off,
+            keyExchange = extra("key_exchange")?.let { name -> KeyExchange.entries.first { it.name.lowercase() == name } } ?: KeyExchange.Sdes,
+        )
     }
 
     private fun say(what: String, at: Long = System.currentTimeMillis()) = Log.i(TAG, "CONFERENCE $at $what")
@@ -230,7 +248,7 @@ class MainActivity : ComponentActivity() {
     private suspend fun run() {
         val specs = multiAccounts()
         if (specs.size >= 2) return runMulti(specs)
-        val account = Account(extra("user") ?: "", extra("password") ?: "", extra("server") ?: "10.0.2.2", extra("port")?.toIntOrNull() ?: 5060)
+        val account = account()
         extra("gateway")?.let { gateway ->
             if (pushIsOn()) return runWithGateway(gateway, account)
             Log.w(TAG, "QUICKSTART_PUSH off: this build has no google-services.json, so the gateway $gateway is not used")

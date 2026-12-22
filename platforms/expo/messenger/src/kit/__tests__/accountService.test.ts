@@ -63,6 +63,16 @@ const failed = (reason: string) => ({ kind: 'failed' as const, reason });
 afterEach(() => setLanguage('en'));
 
 describe('AccountService', () => {
+  it('starts an account with the encryption of the run, and again when it changed', async () => {
+    const r = rig();
+    const profile = newProfile('1211', '127.0.0.1');
+    await r.service.save(profile, 'pw');
+    r.service.mediaEncryption = 'required';
+    r.service.keyExchange = 'dtls';
+    await r.service.save(profile, 'pw', { editing: true });
+    expect(r.fake.added.map((a) => [a.account.mediaEncryption, a.account.keyExchange])).toEqual([[undefined, undefined], ['required', 'dtls']]);
+  });
+
   // 1
   it('aNewProfileDefaultsToTLSOn5061WithRegistersOnAndItsPasswordGoesToTheSecretStoreOnly', async () => {
     const r = rig();

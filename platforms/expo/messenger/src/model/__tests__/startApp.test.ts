@@ -59,6 +59,16 @@ describe('hasAutomation', () => {
 });
 
 describe('startApp', () => {
+  it.each(['', '&script=wait=1'])('the encryption of the launch is that of the saved accounts too (%s)', async (more) => {
+    const r = rig(query(`?media-encryption=required&key-exchange=dtls${more}`));
+    r.store.saveProfile(AccountService.newProfile('1221', 'sim.test'));
+    await r.secrets.setPassword('test1221', '1221');
+    const add = jest.spyOn(r.phone, 'addWithEndToEnd');
+    await r.start();
+    await pass(r.time, 1_000);
+    expect(add.mock.calls.map(([a]) => [a.user, a.mediaEncryption, a.keyExchange])).toEqual([['1221', 'required', 'dtls']]);
+  });
+
   it('a plain launch starts the saved accounts and makes no runner', async () => {
     const r = rig();
     r.store.saveProfile(AccountService.newProfile('1221', 'sim.test'));

@@ -60,6 +60,9 @@ export async function startApp(options: StartOptions): Promise<Started> {
     appearanceStore: options.appearanceStore,
     appearance: launch.appearance,
   });
+  // Before any account starts, and with no automation too: a launch that asks for encryption must not start a plain account.
+  model.accounts.mediaEncryption = launch.mediaEncryption;
+  model.accounts.keyExchange = launch.keyExchange;
   if (!hasAutomation(launch)) {
     await model.accounts.restoreAtLaunch();
     return { model, runner: null, done: Promise.resolve() };

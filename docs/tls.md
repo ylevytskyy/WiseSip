@@ -17,8 +17,10 @@ Both need the `tls` Cargo feature of `wisesip-cli` and `wisesip-abi`, which is o
 without it fails to connect with "no TLS provider in this build".
 
 The SDKs: Swift `Phone.Transport.tls` with `Phone.Account.caFile`; Kotlin `Transport.Tls` with `Account.caFile`
-([Android](../platforms/android/README.md#tls-and-messages)); the Expo module `transport: 'tls'` with `caFile`. The test
+([Android](../platforms/android/README.md#tls-and-messages)); the Expo module `transport: 'tls'` with `caFile`.
+Each account also has `mediaEncryption` and `keyExchange`, for encrypted media over TLS. The test
 PBX's certificate names `localhost`, `127.0.0.1` and `10.0.2.2`, so an Android emulator reaches it over TLS too.
 
-Only the signalling is encrypted. Media is still plain RTP: there is no SRTP yet. `scripts/verify-tls.sh`
+TLS encrypts the signalling only. Media is plain RTP unless the account asks for encrypted media (SRTP);
+with `optional` it can still be plain, when the other side does not encrypt. `scripts/verify-tls.sh`
 registers over TLS, checks that an untrusted CA is refused and makes a video call between 1001 and 1003.

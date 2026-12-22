@@ -96,6 +96,14 @@ describe('messaging commands', () => {
     expect(f.calls).toEqual([['addWithEndToEnd', [account, 'org.wisesip.messenger']]]);
   });
 
+  it('addWithEndToEnd passes the encryption settings as they are', async () => {
+    const f = fakeNative();
+    const encrypted = { ...account, mediaEncryption: 'required' as const, keyExchange: 'dtls' as const };
+    f.results.set('addWithEndToEnd', { phone: '1221@h', newIdentity: false });
+    await createPhone(f.native).addWithEndToEnd(encrypted, 'ns');
+    expect(f.calls).toEqual([['addWithEndToEnd', [encrypted, 'ns']]]);
+  });
+
   it('addWithEndToEnd turns a native stateUnreadable rejection into PhoneException', async () => {
     const f = fakeNative();
     f.rejections.set('addWithEndToEnd', { code: 'stateUnreadable' });

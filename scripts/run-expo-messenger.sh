@@ -126,6 +126,20 @@ ensure_android_core() {
 build_ios_app() {
   local log="$LOGS/build-ios.log" pid waited=0
   echo "==> ios (log: $log)" >&2
+  # expo run:ios installs the pods again when their versions change, not when the module has a new source file.
+  local source note pods
+  for source in platforms/expo/wisesip-expo/ios/*.swift; do
+    [[ ! -d "$APP/ios/Pods" ]] || grep -q "$(basename "$source")" "$APP/ios/Pods/Pods.xcodeproj/project.pbxproj" \
+      || { build_logged pods bash -c "cd '$APP/ios' && LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pod install"
+        # The build unpacks the Debug or the Release archives of React Native, Hermes and Expo's modules by a note beside each. The
+        # install drops the notes or writes "debug" over what a Release build left there: a Debug build then does not link, or the
+        # app ends at its start. A note that is neither makes that build unpack the right ones.
+        pods="$APP/ios/Pods"
+        for note in "$pods"/{React-Core-prebuilt,ReactNativeDependencies,hermes-engine} "$pods"/Expo*/artifacts; do
+          [[ ! -d "$note" ]] || printf unknown >"$note/.last_build_configuration"
+        done
+        break; }
+  done
   ( cd "$APP" && exec env CI=1 ./node_modules/.bin/expo run:ios --device "$UDID" --port "$METRO_PORT" ) >"$log" 2>&1 &
   pid=$!
   until grep -q 'Logs for your project will appear below' "$log"; do

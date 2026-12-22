@@ -31,6 +31,16 @@ import WiseSip
 
     private func profiles(_ context: ModelContext) throws -> [AccountProfile] { try context.fetch(FetchDescriptor<AccountProfile>()) }
 
+    @Test func anAccountStartsWithTheEncryptionOfTheRun() async throws {
+        let r = try rig()
+        try await r.service.save(AccountService.newProfile(user: "1211", domain: "127.0.0.1"), password: "pw")
+        r.service.mediaEncryption = .required
+        r.service.keyExchange = .dtls
+        try await r.service.save(AccountService.newProfile(user: "1212", domain: "127.0.0.1"), password: "pw")
+        #expect(r.fake.added.map(\.account.mediaEncryption) == [.off, .required])
+        #expect(r.fake.added.map(\.account.keyExchange) == [.sdes, .dtls])
+    }
+
     // 1
     @Test func aNewProfileDefaultsToTLSOn5061WithRegistersOnAndItsPasswordGoesToTheSecretStoreOnly() async throws {
         let r = try rig()

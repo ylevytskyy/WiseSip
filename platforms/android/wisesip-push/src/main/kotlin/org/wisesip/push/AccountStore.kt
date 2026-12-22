@@ -11,6 +11,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
 import org.wisesip.Account
+import org.wisesip.KeyExchange
+import org.wisesip.MediaEncryption
 import org.wisesip.Transport
 
 /**
@@ -27,11 +29,14 @@ internal data class StoredSignIn(val account: Account, val deviceId: String, val
         .put("port", account.port)
         .put("transport", account.transport.name)
         .put("outbound_proxy", account.outboundProxy ?: JSONObject.NULL)
+        .put("media_encryption", account.mediaEncryption.name)
+        .put("key_exchange", account.keyExchange.name)
         .put("device_id", deviceId)
         .put("secret", secret)
         .toString()
 
     companion object {
+        /** A sign-in saved before the encryption settings existed has none of them: it is Off. An unknown one throws. */
         fun fromJson(text: String): StoredSignIn {
             val json = JSONObject(text)
             return StoredSignIn(
@@ -42,6 +47,9 @@ internal data class StoredSignIn(val account: Account, val deviceId: String, val
                     port = json.getInt("port"),
                     transport = Transport.valueOf(json.getString("transport")),
                     outboundProxy = if (json.isNull("outbound_proxy")) null else json.getString("outbound_proxy"),
+                    mediaEncryption =
+                        if (json.has("media_encryption")) MediaEncryption.valueOf(json.getString("media_encryption")) else MediaEncryption.Off,
+                    keyExchange = if (json.has("key_exchange")) KeyExchange.valueOf(json.getString("key_exchange")) else KeyExchange.Sdes,
                 ),
                 json.getString("device_id"),
                 json.getString("secret"),

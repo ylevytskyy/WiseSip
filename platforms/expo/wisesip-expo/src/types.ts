@@ -23,6 +23,18 @@
 /** Swift `Phone.Transport`, Kotlin `Transport`. (The sample's copy of this file still has `'udp' | 'tcp'`: a narrower type, still assignable.) */
 export type Transport = 'udp' | 'tcp' | 'tls';
 
+/**
+ * Whether calls carry encrypted media (SRTP): `off` plain, `optional` encrypted when the far end can (the server, or a proxy on
+ * the way, can make a call plain), `required` encrypted or no call. Anything but `off` needs `tls`: without it the registration fails.
+ */
+export type MediaEncryption = 'off' | 'optional' | 'required';
+
+/**
+ * How the keys of encrypted media are agreed: `sdes` in the call's signalling (the servers it passes can read them), `dtls` by a
+ * handshake between the two ends of the media. There is no ICE, so Asterisk does not reach a `dtls` phone behind NAT.
+ */
+export type KeyExchange = 'sdes' | 'dtls';
+
 /** Swift `Phone.Account`, Kotlin `Account`. */
 export interface Account {
   user: string;
@@ -33,6 +45,10 @@ export interface Account {
   outboundProxy: string | null;
   /** Path of a PEM file of the CA that signed the server's certificate (`tls` only); absent: the system roots. */
   caFile?: string;
+  /** Absent: `off`. A value that is not known is refused with `invalidArgument`. */
+  mediaEncryption?: MediaEncryption;
+  /** Absent: `sdes`. It counts only when `mediaEncryption` is not `off`. */
+  keyExchange?: KeyExchange;
 }
 
 /** `user@domain`: the identity of an account. */

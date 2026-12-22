@@ -31,7 +31,7 @@ describe('LaunchOptions', () => {
     const options = parse(
       q({
         'data-dir': '/tmp/run-1', account: '1211:test1211@127.0.0.1:5071', transport: 'tls', 'ca-file': '/tmp/ca.pem',
-        synthetic: '1', appearance: 'dark', lang: 'uk',
+        'media-encryption': 'required', 'key-exchange': 'dtls', synthetic: '1', appearance: 'dark', lang: 'uk',
       }),
     );
     expect(options.dataDir).toBe('/tmp/run-1');
@@ -40,6 +40,7 @@ describe('LaunchOptions', () => {
     expect(options.account?.host).toBe('127.0.0.1');
     expect(options.account?.port).toBe(5071);
     expect(options.transport).toBe('tls');
+    expect([options.mediaEncryption, options.keyExchange]).toEqual(['required', 'dtls']);
     expect(options.caFile).toBe('/tmp/ca.pem');
     expect(options.synthetic).toBe(true);
     expect(options.appearance).toBe('dark');
@@ -60,6 +61,7 @@ describe('LaunchOptions', () => {
   });
 
   it.each([
+    ['media-encryption', 'on'], ['key-exchange', 'zrtp'],
     ['transport', 'ws'], ['appearance', 'sepia'], ['lang', 'fr'], ['account', 'nopassword@host:1'], ['account', 'u:p@host:0'],
     ['account', 'u:p@host:70000'], ['account', 'u:p@host'], ['account', 'u:@host:5071'], ['synthetic', 'maybe'],
     ['ca-pem', 'not base64!'],

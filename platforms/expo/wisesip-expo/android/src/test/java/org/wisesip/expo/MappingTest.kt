@@ -3,6 +3,7 @@ package org.wisesip.expo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.wisesip.Account
@@ -11,6 +12,8 @@ import org.wisesip.CallEnd
 import org.wisesip.CallEndKind
 import org.wisesip.CallStats
 import org.wisesip.IncomingMessage
+import org.wisesip.KeyExchange
+import org.wisesip.MediaEncryption
 import org.wisesip.MessageEvent
 import org.wisesip.MessageFailure
 import org.wisesip.MessageId
@@ -105,7 +108,7 @@ class MappingTest {
         assertEquals(
             mapOf(
                 "user" to "u", "password" to "pw", "domain" to "d", "port" to 5070, "transport" to "tcp", "outboundProxy" to null,
-                "caFile" to null,
+                "caFile" to null, "mediaEncryption" to "off", "keyExchange" to "sdes",
             ),
             accountPayload(Account("u", "pw", "d", 5070, Transport.Tcp, null)),
         )
@@ -134,6 +137,38 @@ class MappingTest {
     @Test fun a_ca_file_is_dropped_for_an_account_that_is_not_tls() {
         assertNull(accountOf("u", "pw", "d", 5060, "tcp", null, "/data/ca.pem").caFile)
         assertNull(accountOf("u", "pw", "d", 5060, "udp", null, "/data/ca.pem").caFile)
+    }
+
+    @Test fun the_encryption_settings_go_both_ways() {
+        val encryptions = mapOf("off" to MediaEncryption.Off, "optional" to MediaEncryption.Optional, "required" to MediaEncryption.Required)
+        val exchanges = mapOf("sdes" to KeyExchange.Sdes, "dtls" to KeyExchange.Dtls)
+        for ((name, encryption) in encryptions) {
+            for ((keys, exchange) in exchanges) {
+                val account = Account("u", "pw", "d", 5071, Transport.Tls, mediaEncryption = encryption, keyExchange = exchange)
+                assertEquals(account, accountOf("u", "pw", "d", 5071, "tls", null, null, name, keys))
+                val listed = accountPayload(account)
+                assertEquals(name to keys, listed["mediaEncryption"] to listed["keyExchange"])
+            }
+        }
+    }
+
+    @Test fun an_account_that_names_no_encryption_is_off_with_sdes() {
+        val account = AccountRecord().account()
+        assertEquals(MediaEncryption.Off to KeyExchange.Sdes, account.mediaEncryption to account.keyExchange)
+    }
+
+    /** The Core then fails the registration with the reason; dropped here, the calls would be plain in silence. */
+    @Test fun encryption_stays_on_an_account_that_is_not_tls() {
+        for (transport in listOf("udp", "tcp")) {
+            assertEquals(MediaEncryption.Required, accountOf("u", "pw", "d", 5060, transport, null, null, "required", "dtls").mediaEncryption)
+        }
+    }
+
+    @Test fun an_unknown_encryption_setting_is_refused_and_never_off() {
+        for ((encryption, keys) in listOf("Required" to "sdes", "" to "sdes", "required" to "zrtp", "off" to "")) {
+            val refused = assertThrows(PhoneRefused::class.java) { accountOf("u", "pw", "d", 5071, "tls", null, null, encryption, keys) }
+            assertEquals("invalidArgument", refused.code)
+        }
     }
 
     @Test fun message_id_is_phone_id_slash_core_id() {
