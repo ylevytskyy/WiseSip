@@ -11,7 +11,13 @@ publish.workspace = true
 wisesip-core = { path = "../wisesip-core" }
 aes = "0.9"
 ctr = "0.10"
+# Master keys come from the operating system's random source.
+getrandom = "0.4"
 hmac = "0.13"
 sha1 = { version = "0.11", default-features = false }
 subtle = "2.6"
 zeroize = "1.8"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+wisesip-sdp = { path = "../wisesip-sdp" }

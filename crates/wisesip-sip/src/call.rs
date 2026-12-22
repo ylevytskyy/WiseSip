@@ -11,7 +11,7 @@ use crate::session_timer::{
 };
 use crate::timers::Timers;
 use crate::{
-    Headers, Method, Request, Response, Uri,
+    Body, Headers, Method, Request, Response, Uri,
     dialog::Dialog,
     digest::{Credentials, DigestChallenge, DigestError, authorize, has_control_char},
 };
@@ -65,7 +65,7 @@ pub enum CallEvent {
     /// description from the 2xx.
     Answered {
         ack: Request,
-        answer: Bytes,
+        answer: Body,
     },
     /// The 2xx came again, so the peer has not seen our ACK: send it once more. Also for the 2xx
     /// that comes after the BYE of its call (see [`Call::handle_request`]): the call is over,
@@ -99,7 +99,7 @@ pub enum ReinviteEvent {
     /// Nothing to do: a provisional response, or one that belongs to no re-INVITE of ours.
     Ignored,
     /// The 2xx: send `ack` straight to the transport; `answer` is the session description.
-    Answered { ack: Request, answer: Bytes },
+    Answered { ack: Request, answer: Body },
     /// The 2xx came again: send the same ACK once more.
     ResendAck(Request),
     /// 491: both sides sent a re-INVITE at once. Send a new one after `wait`
@@ -117,7 +117,7 @@ pub enum ReinviteEvent {
 pub enum InDialogEvent {
     /// An INVITE that changes the session. `response` of the reply is a `100 Trying`; answer
     /// with [`Call::answer_reinvite`] or [`Call::refuse_reinvite`].
-    Reinvite { offer: Bytes },
+    Reinvite { offer: Body },
 }
 
 /// The answer to a request from the far end, and whether it ended the call.
@@ -348,7 +348,7 @@ enum State {
 struct Caller {
     cfg: CallConfig,
     target: Uri,
-    offer: Bytes,
+    offer: Body,
     cseq: u32,
     /// The INVITE in flight, kept to build the dialog and the ACK from.
     invite: Request,
@@ -491,7 +491,7 @@ impl Call {
         let mut caller = Caller {
             cfg,
             target,
-            offer,
+            offer: offer.into(),
             cseq: 0,
             invite: Request {
                 method: Method::Invite,
@@ -861,7 +861,7 @@ impl Call {
                     };
                     CallEvent::Answered {
                         ack,
-                        answer: response.body.clone(),
+                        answer: response.body.clone().into(),
                     }
                 }
                 Err(e) => {
@@ -1062,7 +1062,7 @@ impl Call {
                 own.acked = Some((cseq.seq, Box::new(ack.clone())));
                 ReinviteEvent::Answered {
                     ack,
-                    answer: response.body.clone(),
+                    answer: response.body.clone().into(),
                 }
             }
             100..=199 => ReinviteEvent::Ignored,
@@ -1217,7 +1217,7 @@ impl Call {
                     response: reply(request, 100, "Trying"),
                     ended: false,
                     event: Some(InDialogEvent::Reinvite {
-                        offer: request.body.clone(),
+                        offer: request.body.clone().into(),
                     }),
                     unfinished: None,
                 }
@@ -1510,7 +1510,7 @@ impl Caller {
             method: Method::Invite,
             uri: self.target.clone(),
             headers: h,
-            body: self.offer.clone(),
+            body: self.offer.0.clone(),
         };
         self.invite.clone()
     }

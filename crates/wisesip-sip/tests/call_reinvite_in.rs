@@ -196,7 +196,7 @@ fn an_in_dialog_invite_with_a_body_hands_the_offer_up_with_a_100() {
         assert_eq!(
             reply.event,
             Some(InDialogEvent::Reinvite {
-                offer: Bytes::from_static(PEER_OFFER)
+                offer: Bytes::from_static(PEER_OFFER).into()
             }),
             "{ctx}"
         );

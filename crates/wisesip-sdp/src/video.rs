@@ -2,7 +2,7 @@
 
 use crate::negotiate::{
     LocalAudio, NegotiateError, Negotiated, OFFERED_EVENT_PAYLOAD_TYPE, accept_answer,
-    answer_audio_at, answer_direction, audio_line, describe, is_usable_audio, remote_of,
+    answer_audio_at, answer_direction, audio_line, audio_offer, describe, is_live_audio, remote_of,
     set_version,
 };
 use crate::session::{Attribute, Direction, Media, MediaKind, SessionDescription};
@@ -24,8 +24,12 @@ pub struct LocalVideo {
     pub port: u16,
 }
 
-/// Our offer: the audio stream of [`crate::audio_offer`], then one H.264 video stream.
+/// Our offer: the audio stream of [`crate::audio_offer`], then one H.264 video stream. Video has
+/// no encryption yet, so beside encrypted audio it is left out rather than offered in the clear.
 pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription {
+    if local.crypto.is_some() {
+        return audio_offer(local);
+    }
     let formats: Vec<_> = local
         .formats
         .iter()
@@ -37,6 +41,7 @@ pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription 
             &formats,
             Some(OFFERED_EVENT_PAYLOAD_TYPE),
             Direction::SendRecv,
+            None,
         ),
         video_line(video.port, OFFERED_PAYLOAD_TYPE, Direction::SendRecv),
     ];
@@ -120,6 +125,8 @@ fn answer_at(
     local_direction: Direction,
 ) -> Result<(SessionDescription, CallNegotiated), NegotiateError> {
     let (mut answer, audio) = answer_audio_at(offer, local, local_direction)?;
+    // No plain video beside encrypted audio (see `call_offer`).
+    let video = video.filter(|_| local.crypto.is_none());
     let accepted = video.and_then(|local_video| {
         offer.media.iter().enumerate().find_map(|(index, media)| {
             let (payload_type, remote) = usable_video(offer, media)?;
@@ -181,7 +188,7 @@ pub fn accept_call_answer(
 /// The video line keeps only the agreed type, or is declined with port 0 when the answer
 /// declined it. Every other line is declined. The origin is the offer's.
 pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> SessionDescription {
-    let audio = offer.media.iter().position(is_usable_audio);
+    let audio = offer.media.iter().position(is_live_audio);
     let video = offer
         .media
         .iter()

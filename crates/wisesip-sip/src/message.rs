@@ -52,7 +52,7 @@ pub enum Method {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Uri(String);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: Method,
     pub uri: Uri,
@@ -60,12 +60,68 @@ pub struct Request {
     pub body: Bytes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub reason: String,
     pub headers: Headers,
     pub body: Bytes,
+}
+
+/// The bytes of a message body that may be a session description. `Debug` shows one with an SRTP
+/// key (`a=crypto`, RFC 4568) only by its length.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Body(pub Bytes);
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const KEY_LINE: &[u8] = b"a=crypto:";
+        let has_key = self
+            .0
+            .windows(KEY_LINE.len())
+            .any(|w| w.eq_ignore_ascii_case(KEY_LINE));
+        if has_key {
+            write!(f, "<{} bytes with a media key>", self.0.len())
+        } else {
+            self.0.fmt(f)
+        }
+    }
+}
+
+impl std::ops::Deref for Body {
+    type Target = Bytes;
+
+    fn deref(&self) -> &Bytes {
+        &self.0
+    }
+}
+
+impl From<Bytes> for Body {
+    fn from(bytes: Bytes) -> Body {
+        Body(bytes)
+    }
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("headers", &self.headers)
+            .field("body", &Body(self.body.clone()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("reason", &self.reason)
+            .field("headers", &self.headers)
+            .field("body", &Body(self.body.clone()))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

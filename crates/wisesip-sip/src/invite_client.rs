@@ -19,7 +19,6 @@ enum State {
 }
 
 /// An INVITE client transaction.
-#[derive(Debug)]
 pub struct InviteClient {
     request: Request,
     wire: Vec<u8>,
@@ -31,6 +30,23 @@ pub struct InviteClient {
     timer_a: Option<(Instant, Duration)>,
     timer_b: Option<Instant>,
     timer_d: Option<Instant>,
+}
+
+/// Messages only by their size: a session description may have a media key in it.
+impl std::fmt::Debug for InviteClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteClient")
+            .field("request", &self.request)
+            .field("wire", &self.wire.len())
+            .field("reliable", &self.reliable)
+            .field("timers", &self.timers)
+            .field("state", &self.state)
+            .field("outbox", &self.outbox.len())
+            .field("timer_a", &self.timer_a)
+            .field("timer_b", &self.timer_b)
+            .field("timer_d", &self.timer_d)
+            .finish()
+    }
 }
 
 impl InviteClient {

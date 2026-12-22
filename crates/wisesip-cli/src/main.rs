@@ -1,6 +1,7 @@
 #[cfg(feature = "e2e")]
 mod chat;
 mod conference;
+mod encryption;
 mod message;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
@@ -186,6 +187,8 @@ struct AccountArgs {
     /// operating system's roots).
     #[arg(long)]
     ca_file: Option<PathBuf>,
+    #[command(flatten)]
+    encryption: encryption::EncryptionArgs,
 }
 
 #[derive(Args)]
@@ -405,6 +408,7 @@ async fn main() -> ExitCode {
                 port,
                 transport,
                 ca_file,
+                encryption: Default::default(),
             };
             register(account).await
         }
@@ -598,7 +602,11 @@ async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
             Driver::start_tls(connection)
         }
     };
-    Ok((Client::new(driver), account))
+    let client = args.encryption.apply(Client::new(driver)).map_err(|why| {
+        eprintln!("{why}");
+        ExitCode::from(2)
+    })?;
+    Ok((client, account))
 }
 
 /// A TLS connection to the registrar, trusting `ca_file` or else the system roots. The connect
@@ -651,6 +659,7 @@ async fn call(
     video: VideoOptions,
     (dtmf, hold): (&DtmfArgs, &HoldArgs),
 ) -> ExitCode {
+    account.encryption.note_audio_only(&video);
     let (client, account) = match connect(account).await {
         Ok(connected) => connected,
         Err(code) => return code,
@@ -830,6 +839,7 @@ async fn stop_signal() {
 }
 
 async fn listen(options: ListenOptions, account: AccountArgs, video: VideoOptions) -> ExitCode {
+    account.encryption.note_audio_only(&video);
     let (client, account) = match connect(account).await {
         Ok(connected) => connected,
         Err(code) => return code,

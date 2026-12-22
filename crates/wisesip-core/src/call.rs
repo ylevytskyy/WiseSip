@@ -11,7 +11,7 @@ use crate::hold::{Change, Own, Reoffers, Step};
 use crate::live::VideoIo;
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, MediaHandle,
-    MediaSession, SilenceGuard,
+    SilenceGuard,
 };
 use crate::state::CallId;
 use crate::video::{VideoHandle, VideoOptions, VideoReport, VideoSession};
@@ -506,11 +506,9 @@ impl Client {
         control.queue = queue;
         let proxy = proxy?;
         let contact = self.driver.contact_addr(proxy);
-        let media = MediaSession::bind(self.media_bind_address())
-            .await
-            .map_err(CallError::Transport)?;
+        let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
         // The video sockets are the video's own, never the audio's.
-        let video_session = if video.enabled() {
+        let video_session = if self.takes_video(&video) {
             Some(
                 VideoSession::bind(self.media_bind_address())
                     .await
@@ -526,6 +524,7 @@ impl Client {
             port: media.local_port(),
             session_id: session_id(&ids),
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+            crypto,
         };
         let offer = match &video_session {
             Some(session) => call_offer(

@@ -1,6 +1,9 @@
 //! Account-level operations on top of the [`Driver`]: REGISTER here, calls in `call.rs`.
 
 use crate::driver::{Driver, TxError};
+use crate::media::MediaSession;
+use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
+use crate::video::VideoOptions;
 use std::{
     collections::hash_map::RandomState,
     fmt,
@@ -14,6 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use wisesip_sdp::InlineKey;
 use wisesip_sip::digest::has_control_char;
 use wisesip_sip::registration::{Registration, RegistrationConfig, RegistrationEvent};
 use wisesip_sip::{Request, Response};
@@ -159,6 +163,8 @@ impl From<TxError> for RegisterError {
 pub struct Client {
     pub(crate) driver: Driver,
     keepalive_interval: Duration,
+    /// With it, calls are SRTP or refused (`MediaEncryption::Required`, SDES keys).
+    srtp: Option<Srtp>,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -219,6 +225,7 @@ impl Client {
         Client {
             driver,
             keepalive_interval: KEEPALIVE_INTERVAL,
+            srtp: None,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -241,6 +248,45 @@ impl Client {
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Client {
         self.keepalive_interval = interval;
         self
+    }
+
+    /// Encrypt the media of every call as `encryption` says, with SRTP from `provider` and keys
+    /// agreed by `key_exchange`. Refused unless the client's signalling goes over TLS. Encrypted
+    /// calls are audio only for now: video is neither offered nor taken.
+    pub fn with_media_encryption(
+        mut self,
+        encryption: MediaEncryption,
+        key_exchange: KeyExchange,
+        provider: Arc<dyn SrtpProvider>,
+    ) -> Result<Client, MediaEncryptionError> {
+        self.srtp = match (encryption, key_exchange) {
+            (MediaEncryption::Off, _) => None,
+            (MediaEncryption::Required, _) if self.driver.transport() != Transport::Tls => {
+                return Err(MediaEncryptionError::NeedsTls);
+            }
+            (MediaEncryption::Required, KeyExchange::Dtls) => {
+                return Err(MediaEncryptionError::DtlsNotSupported);
+            }
+            (MediaEncryption::Required, KeyExchange::Sdes) => Some(Srtp(provider)),
+        };
+        Ok(self)
+    }
+
+    /// The sockets of a call's audio, and our key for it when calls are encrypted.
+    pub(crate) async fn bind_audio(&self) -> io::Result<(MediaSession, Option<InlineKey>)> {
+        let media = MediaSession::bind(self.media_bind_address()).await?;
+        Ok(match &self.srtp {
+            Some(srtp) => (media.with_srtp(srtp.0.clone()), Some(srtp.inline_key()?)),
+            None => (media, None),
+        })
+    }
+
+    /// Whether a call may have video as `video` asks: not while calls are encrypted.
+    pub(crate) fn takes_video(&self, video: &VideoOptions) -> bool {
+        if video.enabled() && self.srtp.is_some() {
+            tracing::warn!("encrypted calls have no video yet: audio only");
+        }
+        video.enabled() && self.srtp.is_none()
     }
 
     /// REGISTER `account`, answering one digest challenge. Each request is sent once per

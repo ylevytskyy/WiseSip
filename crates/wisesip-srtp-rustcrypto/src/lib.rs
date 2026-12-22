@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 
 use aes::Aes128;
 use ctr::cipher::{KeyIvInit, StreamCipher};
@@ -86,6 +87,17 @@ pub struct RustCryptoSrtp;
 impl SrtpProvider for RustCryptoSrtp {
     fn session(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
         Box::new(SrtpContext::new(keys))
+    }
+
+    fn generate_keys(&self, suite: SrtpSuite) -> io::Result<SrtpKeys> {
+        let mut keys = SrtpKeys {
+            suite,
+            master_key: [0; 16],
+            master_salt: [0; 14],
+        };
+        getrandom::fill(&mut keys.master_key).map_err(io::Error::other)?;
+        getrandom::fill(&mut keys.master_salt).map_err(io::Error::other)?;
+        Ok(keys)
     }
 }
 

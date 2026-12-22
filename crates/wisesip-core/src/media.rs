@@ -4,6 +4,7 @@
 use crate::client::Ids;
 use crate::gate::{OwnedGate, SendGate};
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
+use crate::srtp::{Protection, Srtp, SrtpProvider};
 use crate::state::CallId;
 use std::{
     fmt, io,
@@ -358,6 +359,7 @@ impl SilenceGuard {
 pub struct MediaSession {
     rtp: UdpSocket,
     rtcp: UdpSocket,
+    srtp: Option<Srtp>,
 }
 
 impl MediaSession {
@@ -371,11 +373,23 @@ impl MediaSession {
                 continue;
             }
             match UdpSocket::bind(SocketAddr::new(local, port + 1)).await {
-                Ok(rtcp) => return Ok(MediaSession { rtp, rtcp }),
+                Ok(rtcp) => {
+                    return Ok(MediaSession {
+                        rtp,
+                        rtcp,
+                        srtp: None,
+                    });
+                }
                 Err(e) => last = e,
             }
         }
         Err(last)
+    }
+
+    /// Encrypt with `provider` when keys are agreed. Without it such a session sends nothing.
+    pub fn with_srtp(mut self, provider: Arc<dyn SrtpProvider>) -> MediaSession {
+        self.srtp = Some(Srtp(provider));
+        self
     }
 
     /// The RTP port, for the session description.
@@ -455,6 +469,7 @@ impl MediaSession {
             sent: sent.clone(),
             gate: gate.clone(),
             commands: command_rx,
+            protection: Protection::new(negotiated.crypto.as_ref(), self.srtp.as_ref()),
             session: self,
             stream,
             source,
@@ -594,6 +609,7 @@ struct Run {
     gate: SendGate,
     commands: mpsc::UnboundedReceiver<MediaCommand>,
     session: MediaSession,
+    protection: Protection,
     stream: AudioStream,
     source: AudioSource,
     sink: AudioSink,
@@ -607,12 +623,17 @@ impl Run {
     /// Send `frame`, or the digit that is due instead, unless the end of the call has begun:
     /// then it does not count as sent either.
     async fn send(&mut self, frame: &[i16; FRAME_SAMPLES]) {
+        // Made and encrypted once: a packet that has to wait for the socket goes out as it is.
         let mut packet = None;
         while self.session.rtp.writable().await.is_ok() {
             // Nothing may wait inside the gate.
             let sent = self.gate.pass(|| {
-                let packet = packet.get_or_insert_with(|| self.stream.send_frame(frame));
-                self.session.rtp.try_send_to(packet, self.remote)
+                let packet = packet
+                    .get_or_insert_with(|| self.protection.seal_rtp(self.stream.send_frame(frame)));
+                match packet {
+                    Some(packet) => self.session.rtp.try_send_to(packet, self.remote),
+                    None => Err(io::Error::other("the packet cannot be encrypted")),
+                }
             });
             match sent {
                 Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -675,7 +696,8 @@ impl Run {
                     let frame = self.stream.pull_frame(now);
                     let received = self.stream.frame_arrival();
                     tap_received(received, || self.sink.write(&frame));
-                    if let Some(report) = self.stream.poll_rtcp(now) {
+                    let report = self.stream.poll_rtcp(now);
+                    if let Some(report) = report.and_then(|r| self.protection.seal_rtcp(r)) {
                         // RTCP goes to the port above RTP.
                         let remote_rtcp =
                             SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
@@ -683,25 +705,26 @@ impl Run {
                     }
                 }
                 Ok((n, from)) = self.session.rtp.recv_from(&mut rtp) => {
-                    let datagram = &rtp[..n];
-                    if self
-                        .rtp_lock
-                        .admit(from, self.remote, || wisesip_rtp::RtpPacket::parse(datagram).is_ok())
+                    // What does not decrypt is nobody's: it is not heard and takes no lock.
+                    if let Some(packet) = self.protection.open_rtp(&rtp[..n])
+                        && self
+                            .rtp_lock
+                            .admit(from, self.remote, || wisesip_rtp::RtpPacket::parse(&packet).is_ok())
                     {
                         self.heard.mark();
-                        let _ = self.stream.handle_rtp(&rtp[..n], Instant::now());
+                        let _ = self.stream.handle_rtp(&packet, Instant::now());
                     }
                 }
                 Ok((n, from)) = self.session.rtcp.recv_from(&mut rtcp) => {
-                    let datagram = &rtcp[..n];
                     let remote_rtcp =
                         SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
-                    if self
-                        .rtcp_lock
-                        .admit(from, remote_rtcp, || wisesip_rtp::parse_rtcp(datagram).is_ok())
+                    if let Some(packet) = self.protection.open_rtcp(&rtcp[..n])
+                        && self
+                            .rtcp_lock
+                            .admit(from, remote_rtcp, || wisesip_rtp::parse_rtcp(&packet).is_ok())
                     {
                         self.heard.mark();
-                        let _ = self.stream.handle_rtcp(&rtcp[..n], Instant::now());
+                        let _ = self.stream.handle_rtcp(&packet, Instant::now());
                     }
                 }
             }
@@ -738,6 +761,7 @@ mod tests {
             remote: SocketAddr::new(local, port),
             direction: Direction::SendRecv,
             event_payload_type: None,
+            crypto: None,
         };
         type Told = Vec<(Option<CallId>, Duration)>;
         let told: Arc<Mutex<Told>> = Arc::default();

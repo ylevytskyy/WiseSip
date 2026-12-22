@@ -1080,8 +1080,8 @@ impl Client {
             });
         }
         // The sockets, and the source and sink (checked once already when listening began).
-        let media = MediaSession::bind(self.media_bind_address()).await;
-        let video_session = if video.enabled() {
+        let audio = self.bind_audio().await;
+        let video_session = if self.takes_video(video) {
             VideoSession::bind(self.media_bind_address())
                 .await
                 .map(Some)
@@ -1096,8 +1096,8 @@ impl Client {
             || AudioSink::create(&options.audio_sink),
             |live| Ok(live.sink()),
         );
-        let (Ok(media), Ok(video_session), Ok(source), Ok(sink)) =
-            (media, video_session, source, sink)
+        let (Ok((media, crypto)), Ok(video_session), Ok(source), Ok(sink)) =
+            (audio, video_session, source, sink)
         else {
             tx.respond(call.reject(500, "Server Internal Error"));
             return None;
@@ -1107,6 +1107,7 @@ impl Client {
             port: media.local_port(),
             session_id: u64::from_str_radix(&ids.next(), 16).unwrap_or(1) >> 1,
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+            crypto,
         };
         let local_video = video_session.as_ref().map(|session| LocalVideo {
             port: session.local_port(),
@@ -1496,6 +1497,7 @@ mod tests {
             port: 4000,
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
+            crypto: None,
         };
         let agreed = CallNegotiated {
             audio: Negotiated {
@@ -1504,6 +1506,7 @@ mod tests {
                 remote: "127.0.0.1:5000".parse().unwrap(),
                 direction: Direction::Inactive,
                 event_payload_type: None,
+                crypto: None,
             },
             video: None,
         };

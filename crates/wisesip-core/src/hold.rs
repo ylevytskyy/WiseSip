@@ -17,8 +17,8 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
-    CallNegotiated, Direction, LocalAudio, LocalVideo, SessionDescription, accept_call_answer,
-    answer_call_limited, reoffer,
+    CallNegotiated, Direction, LocalAudio, LocalVideo, NegotiatedCrypto, SessionDescription,
+    accept_call_answer, answer_call_limited, reoffer,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage,
@@ -246,6 +246,8 @@ pub(crate) struct Reoffers {
     /// Where the far end receives audio and video, after the last re-offer: a re-INVITE that
     /// leaves these and our directions as they were is a session refresh.
     remotes: (SocketAddr, Option<SocketAddr>),
+    /// The keys the audio runs on, for the whole call.
+    crypto: Option<NegotiatedCrypto>,
     /// Session refreshes of ours that were answered with a 2xx.
     refreshes_sent: u32,
     /// Re-INVITEs of the far end that changed nothing.
@@ -277,6 +279,7 @@ impl Reoffers {
             unsent: false,
             sending: sends(agreed.audio.direction),
             remotes: remotes_of(agreed),
+            crypto: agreed.audio.crypto.clone(),
             refreshes_sent: 0,
             refreshes_received: 0,
             refresh_after: None,
@@ -744,6 +747,9 @@ impl Reoffers {
             )
             .ok()
         });
+        // The streams keep the keys they started with: other keys are refused, and the call goes
+        // on as it was, rather than accepted into silence.
+        let agreed = agreed.filter(|(_, new)| new.audio.crypto == self.crypto);
         let Some((mut answer, negotiated)) = agreed else {
             let refusal = call.refuse_reinvite(488, "Not Acceptable Here").ok()?;
             return Some((refusal, None));
@@ -827,6 +833,7 @@ mod tests {
             port: 4000,
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
+            crypto: None,
         };
         let agreed = CallNegotiated {
             audio: Negotiated {
@@ -835,6 +842,7 @@ mod tests {
                 remote: "127.0.0.1:5000".parse().unwrap(),
                 direction: Direction::SendRecv,
                 event_payload_type: None,
+                crypto: None,
             },
             video: None,
         };
@@ -888,6 +896,7 @@ mod tests {
             remote: "127.0.0.1:5000".parse().unwrap(),
             direction: Direction::Inactive,
             event_payload_type: None,
+            crypto: None,
         };
         let gate = SendGate::default();
         let media = MediaSession::bind(loopback.ip()).await.unwrap();
@@ -898,6 +907,7 @@ mod tests {
             port: 4000,
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
+            crypto: None,
         }));
         let (held, is_held) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -932,6 +942,7 @@ mod tests {
             port: 4000,
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
+            crypto: None,
         });
         let mut reoffers = reoffers(original.clone());
         reoffers.seeded_from(&original);
@@ -946,6 +957,7 @@ mod tests {
             port: 4000,
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
+            crypto: None,
         });
         let mut seed = original.clone();
         seed.media[0].formats.retain(|f| f == "0");

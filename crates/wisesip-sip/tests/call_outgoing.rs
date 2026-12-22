@@ -163,7 +163,7 @@ fn ringing_then_a_200_gives_the_answer_and_an_ack_to_the_contact() {
     let CallEvent::Answered { ack, answer } = call.handle_response(&ok(&invite)) else {
         panic!("expected Answered");
     };
-    assert_eq!(answer, ANSWER.as_bytes());
+    assert_eq!(&answer[..], ANSWER.as_bytes());
     assert_eq!(ack.method, Method::Ack);
     assert_eq!(ack.uri.as_str(), "sip:1003@198.51.100.7:5070");
     assert_eq!(ack.headers.get("CSeq"), Some("1 ACK"));

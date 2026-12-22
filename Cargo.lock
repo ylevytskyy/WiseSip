@@ -1993,6 +1993,7 @@ dependencies = [
  "wisesip-crypto",
  "wisesip-e2e-vodozemac",
  "wisesip-sip",
+ "wisesip-srtp-rustcrypto",
  "wisesip-tls-rustls",
 ]
 
@@ -2094,10 +2095,13 @@ version = "0.0.0"
 dependencies = [
  "aes",
  "ctr",
+ "getrandom 0.4.3",
  "hmac",
  "sha1",
  "subtle",
+ "tokio",
  "wisesip-core",
+ "wisesip-sdp",
  "zeroize",
 ]
 

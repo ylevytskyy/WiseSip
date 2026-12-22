@@ -1,13 +1,15 @@
 //! Audio offer/answer (RFC 3264) for one G.711 stream.
 
+use crate::crypto::{CryptoLine, InlineKey, NegotiatedCrypto, first_usable};
 use crate::session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, SessionDescription, address_type,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
-/// The only RTP profile we speak: plain RTP, no SRTP, no feedback profile.
+/// The RTP profiles we speak, without a feedback profile: plain RTP, and SRTP (RFC 3711).
 const PROFILE: &str = "RTP/AVP";
+const SECURE_PROFILE: &str = "RTP/SAVP";
 const CLOCK_RATE: u32 = 8000;
 /// The payload type we offer RFC 4733 events on.
 pub(crate) const OFFERED_EVENT_PAYLOAD_TYPE: u8 = 101;
@@ -50,6 +52,9 @@ pub struct LocalAudio {
     pub port: u16,
     pub session_id: u64,
     pub formats: Vec<AudioFormat>,
+    /// The key we encrypt this stream with (SDES, RFC 4568). With one, the stream is SRTP or
+    /// nothing: only `RTP/SAVP` is offered and taken.
+    pub crypto: Option<InlineKey>,
 }
 
 /// The agreed stream, from our side.
@@ -65,6 +70,8 @@ pub struct Negotiated {
     /// The payload type that carries RFC 4733 `telephone-event` at 8 kHz, if both sides
     /// agreed on one.
     pub event_payload_type: Option<u8>,
+    /// The keys of an encrypted stream; `None` means plain RTP was agreed.
+    pub crypto: Option<NegotiatedCrypto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -75,6 +82,8 @@ pub enum NegotiateError {
     NoCommonFormat,
     #[error("the audio stream was rejected")]
     StreamRejected,
+    #[error("no usable SRTP key")]
+    NoUsableKey,
     #[error("the audio address is not a usable IP address")]
     UnusableAddress,
 }
@@ -93,6 +102,7 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
             &formats,
             Some(OFFERED_EVENT_PAYLOAD_TYPE),
             Direction::SendRecv,
+            local.crypto.clone().map(CryptoLine::offered).as_ref(),
         )],
     )
 }
@@ -158,7 +168,7 @@ pub(crate) fn answer_audio_at(
         .media
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_usable_audio(m))
+        .filter(|(_, m)| is_usable_audio(m, local.crypto.is_some()))
         .collect();
     if usable.is_empty() {
         return Err(NegotiateError::NoAudioStream);
@@ -170,11 +180,23 @@ pub(crate) fn answer_audio_at(
             Some((*i, *m, pt, format))
         })
         .ok_or(NegotiateError::NoCommonFormat)?;
+    // Their line, and ours: the same tag and suite with our own key (RFC 4568 section 5.1.2).
+    let lines = match &local.crypto {
+        None => None,
+        Some(key) => {
+            let theirs = first_usable(media).ok_or(NegotiateError::NoUsableKey)?;
+            let ours = CryptoLine {
+                key: key.clone(),
+                ..theirs
+            };
+            Some((ours, theirs.key))
+        }
+    };
     let remote = remote_of(offer, media)?;
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
 
-    let lines = offer
+    let answered = offer
         .media
         .iter()
         .enumerate()
@@ -185,6 +207,7 @@ pub(crate) fn answer_audio_at(
                     &[(payload_type, format)],
                     event_payload_type,
                     direction,
+                    lines.as_ref().map(|(ours, _)| ours),
                 )
             } else {
                 // RFC 3264 section 6: a declined stream keeps its place, with port 0.
@@ -200,13 +223,18 @@ pub(crate) fn answer_audio_at(
         })
         .collect();
     Ok((
-        describe(local, lines),
+        describe(local, answered),
         Negotiated {
             format,
             payload_type,
             remote,
             direction,
             event_payload_type,
+            crypto: lines.map(|(ours, remote)| NegotiatedCrypto {
+                suite: ours.suite,
+                local: ours.key,
+                remote,
+            }),
         },
     ))
 }
@@ -221,7 +249,7 @@ pub fn accept_answer(
         .media
         .iter()
         .enumerate()
-        .find(|(_, m)| is_usable_audio(m))
+        .find(|(_, m)| is_live_audio(m))
         .ok_or(NegotiateError::NoAudioStream)?;
     let media = answer
         .media
@@ -231,10 +259,25 @@ pub fn accept_answer(
     if media.port == 0 {
         return Err(NegotiateError::StreamRejected);
     }
-    // The answer keeps the offer's profile (RFC 3264 section 6); SRTP is not plain RTP.
-    if media.protocol != PROFILE {
+    // The answer keeps the offer's profile (RFC 3264 section 6): SRTP is not plain RTP, and
+    // an encrypted offer takes no plain answer.
+    if media.protocol != offered.protocol {
         return Err(NegotiateError::NoAudioStream);
     }
+    let crypto = if offered.protocol == SECURE_PROFILE {
+        let ours = first_usable(offered).ok_or(NegotiateError::NoUsableKey)?;
+        // The answer takes a line we offered: its tag and suite, with the peer's key.
+        let theirs = first_usable(media)
+            .filter(|theirs| (theirs.tag, theirs.suite) == (ours.tag, ours.suite))
+            .ok_or(NegotiateError::NoUsableKey)?;
+        Some(NegotiatedCrypto {
+            suite: ours.suite,
+            local: ours.key,
+            remote: theirs.key,
+        })
+    } else {
+        None
+    };
     // Events count only on a payload type the offer listed as events.
     let event_payload_type = event_payload_type_of(media)
         .filter(|pt| event_payload_types(offered).any(|offered_pt| offered_pt == *pt));
@@ -248,11 +291,19 @@ pub fn accept_answer(
         remote: remote_of(answer, media)?,
         direction: answer.direction(media).reversed(),
         event_payload_type,
+        crypto,
     })
 }
 
-pub(crate) fn is_usable_audio(media: &Media) -> bool {
-    media.kind == MediaKind::Audio && media.port != 0 && media.protocol == PROFILE
+/// An audio line of the profile we take: SRTP when `secure`, else plain RTP. Never the other.
+fn is_usable_audio(media: &Media, secure: bool) -> bool {
+    let profile = if secure { SECURE_PROFILE } else { PROFILE };
+    media.kind == MediaKind::Audio && media.port != 0 && media.protocol == profile
+}
+
+/// The audio line of an offer of ours, plain or encrypted.
+pub(crate) fn is_live_audio(media: &Media) -> bool {
+    is_usable_audio(media, false) || is_usable_audio(media, true)
 }
 
 /// The formats of `media` that are G.711 at 8 kHz, with their payload type, in listed order.
@@ -318,12 +369,14 @@ pub(crate) fn remote_of(
         .ok_or(NegotiateError::UnusableAddress)
 }
 
-/// An audio line listing `formats`, then the events format on `event_payload_type` if any.
+/// An audio line listing `formats`, then the events format on `event_payload_type` if any. With
+/// `crypto` it is an SRTP line that carries it.
 pub(crate) fn audio_line(
     port: u16,
     formats: &[(u8, AudioFormat)],
     event_payload_type: Option<u8>,
     direction: Direction,
+    crypto: Option<&CryptoLine>,
 ) -> Media {
     let attribute = |name: &str, value: Option<String>| Attribute {
         name: name.to_string(),
@@ -343,11 +396,17 @@ pub(crate) fn audio_line(
         attributes.push(attribute("fmtp", Some(format!("{pt} {EVENT_RANGE}"))));
     }
     attributes.push(attribute("ptime", Some("20".to_string())));
+    attributes.extend(crypto.map(CryptoLine::attribute));
     attributes.push(attribute(direction.as_str(), None));
+    let profile = if crypto.is_some() {
+        SECURE_PROFILE
+    } else {
+        PROFILE
+    };
     Media {
         kind: MediaKind::Audio,
         port,
-        protocol: PROFILE.to_string(),
+        protocol: profile.to_string(),
         formats: listed,
         connection: None,
         attributes,

@@ -3,10 +3,12 @@
 //! No I/O and no async runtime: bytes in, a typed session description out, and back.
 #![forbid(unsafe_code)]
 
+pub mod crypto;
 pub mod negotiate;
 pub mod session;
 pub mod video;
 
+pub use crypto::{CryptoSuite, InlineKey, NegotiatedCrypto};
 pub use negotiate::{
     AudioFormat, LocalAudio, NegotiateError, Negotiated, accept_answer, answer_audio,
     answer_audio_limited, audio_offer, reoffer,

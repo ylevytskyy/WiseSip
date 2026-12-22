@@ -30,7 +30,6 @@ enum State {
 }
 
 /// A non-INVITE client transaction.
-#[derive(Debug)]
 pub struct NonInviteClient {
     wire: Vec<u8>,
     reliable: bool,
@@ -41,6 +40,22 @@ pub struct NonInviteClient {
     timer_e: Option<(Instant, std::time::Duration)>,
     timer_f: Option<Instant>,
     timer_k: Option<Instant>,
+}
+
+/// Messages only by their size: a session description may have a media key in it.
+impl std::fmt::Debug for NonInviteClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NonInviteClient")
+            .field("wire", &self.wire.len())
+            .field("reliable", &self.reliable)
+            .field("timers", &self.timers)
+            .field("state", &self.state)
+            .field("outbox", &self.outbox)
+            .field("timer_e", &self.timer_e)
+            .field("timer_f", &self.timer_f)
+            .field("timer_k", &self.timer_k)
+            .finish()
+    }
 }
 
 impl NonInviteClient {

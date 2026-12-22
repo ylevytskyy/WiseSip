@@ -51,7 +51,10 @@ pub use peer::normalise_peer;
 pub use phone::{AudioInput, Phone, PhoneConfig, PhoneHandle, PhoneMedia, VideoInput};
 pub use safety::safety_number;
 pub use secure::{E2E_MESSAGE_TYPES, SecureEvent, SecurePhone};
-pub use srtp::{SrtpError, SrtpKeys, SrtpProvider, SrtpSession, SrtpSuite};
+pub use srtp::{
+    KeyExchange, MediaEncryption, MediaEncryptionError, SrtpError, SrtpKeys, SrtpProvider,
+    SrtpSession, SrtpSuite,
+};
 pub use state::{
     CallDirection, CallEnd, CallId, CallInfo, CallState, CommandError, MessageId, PhoneEvent,
     PhoneState, RegistrationState,

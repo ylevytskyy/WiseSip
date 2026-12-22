@@ -81,11 +81,23 @@ pub enum MediaKind {
     Other(String),
 }
 
-/// An `a=` line: `a=<name>` or `a=<name>:<value>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An `a=` line: `a=<name>` or `a=<name>:<value>`. `Debug` hides the value of `a=crypto`, which
+/// holds an SRTP key.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attribute {
     pub name: String,
     pub value: Option<String>,
+}
+
+impl std::fmt::Debug for Attribute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hidden = Some("<hidden>".to_string());
+        let secret = self.name.eq_ignore_ascii_case("crypto") && self.value.is_some();
+        f.debug_struct("Attribute")
+            .field("name", &self.name)
+            .field("value", if secret { &hidden } else { &self.value })
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

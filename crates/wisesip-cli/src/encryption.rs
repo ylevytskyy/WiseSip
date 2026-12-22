@@ -1,0 +1,172 @@
+//! The media encryption flags, and the client set up as they say.
+
+use clap::{Args, ValueEnum};
+use std::path::PathBuf;
+use wisesip_core::{Client, VideoOptions};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum MediaEncryptionArg {
+    #[default]
+    Off,
+    Required,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum KeyExchangeArg {
+    #[default]
+    Sdes,
+    Dtls,
+}
+
+#[derive(Args, Default)]
+pub(crate) struct EncryptionArgs {
+    /// `required`: calls are SRTP or refused, and audio only for now. Needs `--transport tls`.
+    #[arg(long, value_enum, default_value_t)]
+    media_encryption: MediaEncryptionArg,
+    /// How the SRTP keys are agreed: in the SDP (`sdes`), or by DTLS (not supported yet).
+    #[arg(long, value_enum, default_value_t)]
+    key_exchange: KeyExchangeArg,
+    /// For tests: write the SHA-256 of every audio payload, before encryption and after
+    /// decryption, to this file, one per line.
+    #[arg(long, hide = true)]
+    debug_plain_hashes: Option<PathBuf>,
+}
+
+impl EncryptionArgs {
+    /// Say so when the video that was asked for will not be there.
+    pub(crate) fn note_audio_only(&self, video: &VideoOptions) {
+        if self.media_encryption == MediaEncryptionArg::Required && video.enabled() {
+            eprintln!("encrypted calls have no video yet: audio only");
+        }
+    }
+
+    #[cfg(feature = "srtp")]
+    pub(crate) fn apply(self, client: Client) -> Result<Client, String> {
+        use std::sync::Arc;
+        use wisesip_core::{KeyExchange, MediaEncryption, SrtpProvider};
+        let encryption = match self.media_encryption {
+            MediaEncryptionArg::Off => MediaEncryption::Off,
+            MediaEncryptionArg::Required => MediaEncryption::Required,
+        };
+        let key_exchange = match self.key_exchange {
+            KeyExchangeArg::Sdes => KeyExchange::Sdes,
+            KeyExchangeArg::Dtls => KeyExchange::Dtls,
+        };
+        let provider: Arc<dyn SrtpProvider> = match &self.debug_plain_hashes {
+            Some(path) => Arc::new(
+                hashes::Hashing::create(path).map_err(|e| format!("{}: {e}", path.display()))?,
+            ),
+            None => Arc::new(wisesip_srtp_rustcrypto::RustCryptoSrtp),
+        };
+        client
+            .with_media_encryption(encryption, key_exchange, provider)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(feature = "srtp"))]
+    pub(crate) fn apply(self, client: Client) -> Result<Client, String> {
+        let asked = (self.key_exchange, self.debug_plain_hashes);
+        if self.media_encryption == MediaEncryptionArg::Off && asked == Default::default() {
+            Ok(client)
+        } else {
+            Err("no SRTP provider in this build".to_string())
+        }
+    }
+}
+
+#[cfg(all(test, feature = "srtp"))]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use wisesip_core::{Driver, UdpTransport};
+
+    #[derive(Parser)]
+    struct Flags {
+        #[command(flatten)]
+        encryption: EncryptionArgs,
+    }
+
+    async fn over_udp(flags: &[&str]) -> Result<(), String> {
+        let flags = Flags::try_parse_from([&["test"], flags].concat()).unwrap();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let client = Client::new(Driver::start(UdpTransport::bind(any).await.unwrap()));
+        flags.encryption.apply(client).map(drop)
+    }
+
+    #[tokio::test]
+    async fn required_reaches_the_client_and_off_is_the_default() {
+        assert_eq!(over_udp(&[]).await, Ok(()));
+        assert_eq!(over_udp(&["--media-encryption", "off"]).await, Ok(()));
+        assert_eq!(
+            over_udp(&["--media-encryption", "required"]).await,
+            Err("media encryption needs SIP over TLS".to_string())
+        );
+    }
+}
+
+/// The SRTP provider with a record of the plain payloads: `scripts/verify-srtp.sh` looks for
+/// them in a capture, where none may be.
+#[cfg(feature = "srtp")]
+mod hashes {
+    use std::{
+        fs::File,
+        io::{self, Write},
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+    use wisesip_core::{SrtpError, SrtpKeys, SrtpProvider, SrtpSession, SrtpSuite};
+    use wisesip_srtp_rustcrypto::RustCryptoSrtp;
+
+    /// Our packets have the fixed RTP header only.
+    const RTP_HEADER: usize = 12;
+
+    type Log = Arc<Mutex<File>>;
+
+    pub(super) struct Hashing(Log);
+
+    impl Hashing {
+        pub(super) fn create(path: &Path) -> io::Result<Hashing> {
+            Ok(Hashing(Arc::new(Mutex::new(File::create(path)?))))
+        }
+    }
+
+    struct HashingSession(Box<dyn SrtpSession>, Log);
+
+    impl HashingSession {
+        fn log(&self, packet: &[u8]) {
+            let hash = wisesip_crypto::sha256(packet.get(RTP_HEADER..).unwrap_or_default());
+            let mut line: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            line.push('\n');
+            if let Ok(mut file) = self.1.lock() {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    impl SrtpProvider for Hashing {
+        fn session(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
+            Box::new(HashingSession(RustCryptoSrtp.session(keys), self.0.clone()))
+        }
+        fn generate_keys(&self, suite: SrtpSuite) -> io::Result<SrtpKeys> {
+            RustCryptoSrtp.generate_keys(suite)
+        }
+    }
+
+    impl SrtpSession for HashingSession {
+        fn protect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+            self.log(packet);
+            self.0.protect_rtp(packet)
+        }
+        fn unprotect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+            self.0.unprotect_rtp(packet)?;
+            self.log(packet);
+            Ok(())
+        }
+        fn protect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+            self.0.protect_rtcp(packet)
+        }
+        fn unprotect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+            self.0.unprotect_rtcp(packet)
+        }
+    }
+}
