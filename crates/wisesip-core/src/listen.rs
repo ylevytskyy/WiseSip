@@ -7,8 +7,8 @@ use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_by
 use crate::gate::Ends;
 use crate::hold::{Change, Heard, Own, Reoffers, Step};
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, MediaHandle,
-    MediaSession, SilenceGuard,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
+    MediaHandle, MediaSession, SilenceGuard,
 };
 use crate::peer::after_angle;
 use crate::state::CallId;
@@ -696,6 +696,13 @@ impl Client {
                 .map(tokio::time::Instant::from_std);
             let dtmf_due = active.as_ref().and_then(|a| a.dtmf_due);
             let hold_due = active.as_ref().and_then(|a| a.reoffers.due());
+            let no_keys = KeysFailed::any(
+                active.as_ref().map(|a| a.media.keys_failed.clone()),
+                active
+                    .as_ref()
+                    .and_then(|a| a.video.as_ref())
+                    .map(|v| v.keys_failed.clone()),
+            );
             let ring_due = ringing.as_ref().and_then(|r| r.due);
             tokio::select! {
                 () = &mut shutdown => {
@@ -932,7 +939,7 @@ impl Client {
                 }
                 () = sleep_until(hold_due) => {
                     if let Some(call) = &mut active {
-                        call.reoffers.start(&mut call.call, &self.driver, call.peer);
+                        call.reoffers.start(&mut call.call, &self.driver, call.peer, &call.media, call.video.as_ref());
                     }
                 }
                 update = own_response(&mut active) => {
@@ -975,26 +982,22 @@ impl Client {
                         }
                     }
                 }
+                () = no_keys => {
+                    if let Some(call) = active.take() {
+                        self.hang_up_dead(call, &mut inbox, EndReason::NoMediaKeys, progress).await;
+                        ended += 1;
+                    }
+                }
                 () = sleep_until(silent_at) => {
                     // The deadline was set before the latest packets: look again.
                     let Some(call) = &mut active else { continue };
                     let heard = last_heard(&call.media, call.video.as_ref());
                     let held = call.reoffers.held();
-                    if call.silence.deadline(heard, held).is_some_and(|at| at <= Instant::now()) {
-                        call.media.end_sending();
-                        // The caller went quiet: hang up, as at shutdown, and wait only a
-                        // little for an answer from a peer that is probably gone.
-                        if !call.call.awaits_ack() {
-                            let _ = self.hang_up_silent(&mut call.call, call.peer).await;
-                        }
-                        if let Some(call) = active.take() {
-                            if call.call.awaits_ack() {
-                                self.leave_unacked(call, &mut inbox, EndReason::MediaTimeout, progress).await;
-                            } else {
-                                finish(call, EndReason::MediaTimeout, progress).await;
-                            }
-                            ended += 1;
-                        }
+                    if call.silence.deadline(heard, held).is_some_and(|at| at <= Instant::now())
+                        && let Some(call) = active.take()
+                    {
+                        self.hang_up_dead(call, &mut inbox, EndReason::MediaTimeout, progress).await;
+                        ended += 1;
                     }
                 }
                 () = sleep_until(wake) => {
@@ -1226,6 +1229,24 @@ impl Client {
             inbox.answering_crossed_bye(&ours, waiting).await;
         }
         finish(call, EndReason::LocalBye, progress).await;
+    }
+
+    /// Hang up a call that has no media, as at shutdown, and wait only a little for an answer from
+    /// a peer that is probably gone.
+    async fn hang_up_dead(
+        &self,
+        mut call: Active,
+        inbox: &mut Inbox<'_>,
+        reason: EndReason,
+        progress: &Events<'_>,
+    ) {
+        call.media.end_sending();
+        if call.call.awaits_ack() {
+            self.leave_unacked(call, inbox, reason, progress).await;
+        } else {
+            let _ = self.hang_up_silent(&mut call.call, call.peer).await;
+            finish(call, reason, progress).await;
+        }
     }
 
     /// Leave a call whose 200 has no ACK yet. A BYE may not go out before the ACK (RFC 3261

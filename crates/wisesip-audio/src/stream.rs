@@ -103,6 +103,8 @@ pub struct AudioStream {
     /// The source we are receiving: the first one heard on the agreed payload type, until another
     /// one is heard `SWITCH_AFTER` times in a row.
     remote_ssrc: Option<u32>,
+    /// The next packet is from the far end, whatever its source.
+    follow_next: bool,
     /// Another source on the agreed payload type, and how many packets in a row it has sent.
     candidate: Option<(u32, u32)>,
     receive: ReceiveStats,
@@ -154,6 +156,7 @@ impl AudioStream {
             paused_since: None,
             talk_spurt_start: false,
             remote_ssrc: None,
+            follow_next: false,
             candidate: None,
             receive: ReceiveStats::new(CLOCK_RATE),
             received_before: 0,
@@ -309,6 +312,12 @@ impl AudioStream {
         self.resume_burst = RESUME_BURST.iter().map(|d| now + *d).collect();
     }
 
+    /// The next audio packet is from the far end even if its source is another, as it is encrypted
+    /// under keys that have just been agreed: the stream goes on with that source at once.
+    pub fn follow_next_source(&mut self) {
+        self.follow_next = true;
+    }
+
     /// Take a datagram from the RTP socket. A well-formed packet that is not ours to play (the
     /// wrong payload type, or a second source) is counted as dropped, not an error.
     pub fn handle_rtp(&mut self, packet: &[u8], now: Instant) -> Result<(), RtpError> {
@@ -323,13 +332,14 @@ impl AudioStream {
             self.dropped += 1;
             return Ok(());
         }
+        let follow = std::mem::take(&mut self.follow_next);
         match self.remote_ssrc {
             Some(ssrc) if ssrc != packet.ssrc => {
                 let heard = match self.candidate {
                     Some((candidate, heard)) if candidate == packet.ssrc => heard + 1,
                     _ => 1,
                 };
-                if heard < SWITCH_AFTER {
+                if heard < SWITCH_AFTER && !follow {
                     self.candidate = Some((packet.ssrc, heard));
                     self.dropped += 1;
                     return Ok(());

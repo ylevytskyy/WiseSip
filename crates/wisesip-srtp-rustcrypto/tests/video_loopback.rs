@@ -6,7 +6,7 @@ use relay::{Packets, Recording, contains, first_sequence, forward, keys, pair, p
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::UdpSocket;
 use wisesip_core::{VideoHandle, VideoOptions, VideoSession, VideoSource};
-use wisesip_sdp::{CryptoSuite, Direction, NegotiatedCrypto, VideoNegotiated};
+use wisesip_sdp::{AgreedKeys, CryptoSuite, Direction, NegotiatedCrypto, VideoNegotiated};
 
 fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> VideoNegotiated {
     VideoNegotiated {
@@ -14,7 +14,7 @@ fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> VideoNegotiat
         remote,
         direction: Direction::SendRecv,
         packetization_mode: 1,
-        crypto,
+        crypto: crypto.map(AgreedKeys::Sdes),
     }
 }
 

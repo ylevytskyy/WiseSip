@@ -70,6 +70,7 @@ impl CallEnd {
             EndReason::NoAck => CallEnd::NoAck,
             EndReason::MediaTimeout => CallEnd::MediaTimeout,
             EndReason::SessionExpired => CallEnd::SessionExpired,
+            EndReason::NoMediaKeys => CallEnd::Media,
         }
     }
 
@@ -587,6 +588,7 @@ mod tests {
                 CallEnd::SessionExpired,
                 "session_expired",
             ),
+            (EndReason::NoMediaKeys, CallEnd::Media, "media"),
         ];
         for (reason, end, name) in rows {
             assert_eq!(CallEnd::from_reason(reason), end);

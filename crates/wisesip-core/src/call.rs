@@ -10,8 +10,8 @@ use crate::gate::Ends;
 use crate::hold::{Change, Own, Reoffers, Step};
 use crate::live::VideoIo;
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, MediaHandle,
-    SilenceGuard,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
+    MediaHandle, SilenceGuard,
 };
 use crate::state::CallId;
 use crate::video::{VideoHandle, VideoOptions, VideoReport};
@@ -149,6 +149,9 @@ pub enum EndReason {
     MediaTimeout,
     /// The far end was to refresh the session (RFC 4028) and did not in time; we hung up.
     SessionExpired,
+    /// The DTLS handshake of a stream gave no keys: the far end is not who it announced, or did
+    /// not answer; we hung up.
+    NoMediaKeys,
 }
 
 /// A call that was answered and has ended.
@@ -203,6 +206,7 @@ impl CallReport {
             EndReason::RemoteBye => "remote-bye",
             EndReason::NoAck => "no-ack",
             EndReason::MediaTimeout => "media-timeout",
+            EndReason::NoMediaKeys => "no-media-keys",
             EndReason::SessionExpired => "session-expired",
         };
         let s = &self.stats;
@@ -659,6 +663,10 @@ impl Client {
                 .wake(call.next_timeout(), &mut call, Instant::now())
                 .map(tokio::time::Instant::from_std);
             let hold_due = reoffers.due();
+            let no_keys = KeysFailed::any(
+                Some(media.keys_failed.clone()),
+                video_handle.as_ref().map(|v| v.keys_failed.clone()),
+            );
             tokio::select! {
                 () = sleep_until(wake) => {
                     let now = Instant::now();
@@ -691,12 +699,17 @@ impl Client {
                         break Ok(self.hang_up_silent(&mut call, proxy).await);
                     }
                 }
+                () = no_keys => {
+                    media.end_sending();
+                    let _ = self.hang_up_silent(&mut call, proxy).await;
+                    break Ok(EndReason::NoMediaKeys);
+                }
                 () = sleep_until(dtmf_due) => {
                     dtmf_due = None;
                     media.send_dtmf(&options.dtmf);
                 }
                 () = sleep_until(hold_due) => {
-                    reoffers.start(&mut call, &self.driver, proxy);
+                    reoffers.start(&mut call, &self.driver, proxy, &media, video_handle.as_ref());
                 }
                 update = reoffers.next_response() => {
                     let own = reoffers

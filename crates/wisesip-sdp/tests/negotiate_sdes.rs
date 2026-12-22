@@ -1,8 +1,8 @@
 //! SDES keys in offers and answers (RFC 4568) for audio, and what is refused under them.
 use std::net::IpAddr;
 use wisesip_sdp::{
-    AudioFormat, CallNegotiated, CryptoSuite, Direction, InlineKey, LocalAudio, LocalKey,
-    LocalVideo, NegotiateError, SessionDescription, accept_answer, accept_call_answer,
+    AgreedKeys, AudioFormat, CallNegotiated, CryptoSuite, Direction, InlineKey, LocalAudio,
+    LocalKey, LocalVideo, NegotiateError, SessionDescription, accept_answer, accept_call_answer,
     agreed_offer, answer_audio, answer_call, answer_call_limited, audio_offer, call_offer, parse,
     reoffer,
 };
@@ -27,6 +27,7 @@ fn local(crypto: Option<InlineKey>) -> LocalAudio {
         crypto: crypto.map(|key| LocalKey {
             key,
             optional: false,
+            dtls: None,
         }),
     }
 }
@@ -85,7 +86,9 @@ fn the_answer_repeats_tag_and_suite_with_our_own_key() {
         crypto_lines(&answer),
         [format!("7 AES_CM_128_HMAC_SHA1_32 inline:{KEY_TEXT}")]
     );
-    let crypto = agreed.crypto.unwrap();
+    let Some(AgreedKeys::Sdes(crypto)) = agreed.crypto else {
+        panic!("no SDES keys");
+    };
     assert_eq!(crypto.suite, CryptoSuite::AesCm128HmacSha1_32);
     assert_eq!((crypto.local, crypto.remote), (key(0), key(33)));
 }
@@ -144,7 +147,9 @@ fn the_answer_to_our_offer_gives_both_keys() {
     let offer = audio_offer(&local(Some(key(0))));
     let line = format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{PEER_TEXT}");
     let agreed = accept_answer(&offer, &sdp(&["m=audio 10104 RTP/SAVP 0", &line])).unwrap();
-    let crypto = agreed.crypto.unwrap();
+    let Some(AgreedKeys::Sdes(crypto)) = agreed.crypto else {
+        panic!("no SDES keys");
+    };
     assert_eq!(crypto.suite, CryptoSuite::AesCm128HmacSha1_80);
     assert_eq!((crypto.local, crypto.remote), (key(0), key(33)));
 }

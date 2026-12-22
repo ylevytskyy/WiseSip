@@ -5,8 +5,10 @@
 use crate::client::Ids;
 use crate::gate::SendGate;
 use crate::live::{VideoFeed, VideoIo};
-use crate::media::{Heard, Mark, MediaSession, SourceLock, first_sequence};
-use crate::srtp::{Protection, SrtpProvider};
+use crate::media::{
+    Heard, KeysFailed, Mark, MediaSession, SourceLock, first_sequence, rtcp_address,
+};
+use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -19,8 +21,8 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
-use wisesip_sdp::{Direction, NegotiatedCrypto, VideoNegotiated};
+use tokio::sync::{oneshot, watch};
+use wisesip_sdp::{Direction, VideoNegotiated};
 use wisesip_video::{Camera, VideoStats, VideoStream, VideoStreamConfig};
 
 /// The environment variable that names a file to which a call writes the video it receives, as
@@ -45,6 +47,9 @@ fn open_capture(path: &std::path::Path) -> Option<Box<dyn io::Write + Send>> {
 /// How long the video thread rests when it found nothing to do. Short against the 15 fps
 /// picture interval and the 20 ms RTCP poll.
 const IDLE: Duration = Duration::from_millis(1);
+
+/// How often the DTLS handshake is looked at: that is when what was lost is sent again.
+const HANDSHAKE_STEP: Duration = Duration::from_millis(20);
 
 /// The most datagrams read from one socket in one pass of the loop, so that a flood on a port
 /// cannot keep the thread from sending, from its reports, or from stopping.
@@ -190,6 +195,12 @@ impl VideoSession {
         }
     }
 
+    pub(crate) fn with_plugins(self, plugins: Srtp) -> VideoSession {
+        VideoSession {
+            media: self.media.with_plugins(plugins),
+        }
+    }
+
     /// The RTP port, for the session description.
     pub fn local_port(&self) -> u16 {
         self.media.local_port()
@@ -264,13 +275,21 @@ impl VideoSession {
         if let Some(tap) = io.tap {
             stream.on_picture(Box::new(move |frame| tap(frame)));
         }
-        let protection = self.media.protection(negotiated.crypto.as_ref());
+        let protection = self
+            .media
+            .protection(negotiated.crypto.as_ref(), negotiated.remote);
         let (rtp, rtcp) = self.media.into_std()?;
         let stop = Arc::new(AtomicBool::new(false));
         let heard = Heard::new();
         let sent = Arc::new(AtomicU64::new(0));
         let (commands, command_rx) = mpsc::channel();
+        let (failed, keys_failed) = watch::channel(false);
         let can_send = source == VideoSource::Camera || io.feed.is_some();
+        let sending = can_send
+            && matches!(
+                negotiated.direction,
+                Direction::SendRecv | Direction::SendOnly
+            );
         let run = Run {
             heard: heard.clone(),
             sent: sent.clone(),
@@ -286,11 +305,9 @@ impl VideoSession {
             can_send,
             feed: io.feed,
             feed_off: false,
-            sending: can_send
-                && matches!(
-                    negotiated.direction,
-                    Direction::SendRecv | Direction::SendOnly
-                ),
+            sending,
+            flowing: sending,
+            failed,
             stop: stop.clone(),
         };
         let thread = std::thread::Builder::new()
@@ -301,6 +318,7 @@ impl VideoSession {
             heard,
             sent,
             commands,
+            keys_failed: KeysFailed(keys_failed),
             thread: Some(thread),
         })
     }
@@ -314,6 +332,7 @@ pub struct VideoHandle {
     /// RTP packets handed to the socket, counted by the thread after each send.
     sent: Arc<AtomicU64>,
     commands: mpsc::Sender<VideoCommand>,
+    pub(crate) keys_failed: KeysFailed,
     thread: Option<JoinHandle<Box<VideoReport>>>,
 }
 
@@ -326,11 +345,13 @@ enum VideoCommand {
         sending: bool,
         remote: Option<SocketAddr>,
         /// The keys of an encrypted stream, changed or not.
-        keys: Option<NegotiatedCrypto>,
+        keys: Option<StreamKeys>,
         /// The call is encrypted, whether or not this stream has keys.
         encrypted: bool,
         applied: oneshot::Sender<Mark>,
     },
+    /// Our hold goes out, or was refused.
+    Holding(bool),
     /// Answer with the stream's counters as they are now.
     Snapshot(oneshot::Sender<VideoStats>),
 }
@@ -355,7 +376,7 @@ impl VideoHandle {
         &self,
         sending: bool,
         remote: Option<SocketAddr>,
-        keys: Option<NegotiatedCrypto>,
+        keys: Option<StreamKeys>,
         encrypted: bool,
     ) -> Option<Mark> {
         let (applied, done) = oneshot::channel();
@@ -369,6 +390,11 @@ impl VideoHandle {
             })
             .ok()?;
         done.await.ok()
+    }
+
+    /// Our hold goes out, or was refused: see [`Protection::holding`].
+    pub(crate) fn holding(&self, held: bool) {
+        let _ = self.commands.send(VideoCommand::Holding(held));
     }
 
     /// The stream's counters now. `None` when the thread is gone.
@@ -414,6 +440,9 @@ struct Run {
     /// The feed is disabled and the stream paused for it.
     feed_off: bool,
     sending: bool,
+    /// We send, and there are the keys for it: the stream is not paused.
+    flowing: bool,
+    failed: watch::Sender<bool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -434,16 +463,77 @@ fn send_until<P: AsRef<[u8]>>(
 }
 
 impl Run {
+    /// Pause or resume the stream after a change of direction or keys: the picture after it is a
+    /// keyframe.
+    fn flow(&mut self) {
+        let flowing = self.sending && self.protection.is_ready();
+        if self.flowing && !flowing {
+            self.stream.pause(Instant::now());
+        } else if !self.flowing && flowing {
+            self.stream.resume(Instant::now());
+            // No picture from the hold, or from before there were keys, is sent after it.
+            if let Some(feed) = &self.feed {
+                feed.begin();
+            }
+        }
+        self.flowing = flowing;
+    }
+
+    /// Go on with the DTLS handshake, if there is one.
+    fn handshake(&mut self, arrived: Option<(&[u8], SocketAddr)>) {
+        for (datagram, to) in self.protection.handshake(arrived, Instant::now()) {
+            let _ = self.rtp.send_to(&datagram, to);
+        }
+        self.failed.send_if_modified(|failed| {
+            let changed = self.protection.has_failed() && !*failed;
+            *failed |= changed;
+            changed
+        });
+        // Under keys that replace others the far end may have missed pictures: begin with a whole one.
+        if self.protection.take_new_keys() && self.flowing {
+            self.stream.pause(Instant::now());
+            self.flowing = false;
+        }
+        self.flow();
+    }
+
+    fn take_rtp(&mut self, datagram: &[u8], from: SocketAddr) {
+        // What does not decrypt is as if it had not come: not heard, and no lock.
+        if let Some(packet) = self.protection.open_rtp(datagram)
+            && self.rtp_lock.admit(from, self.remote, || {
+                wisesip_rtp::RtpPacket::parse(&packet).is_ok()
+            })
+        {
+            self.heard.mark();
+            let _ = self.stream.handle_rtp(&packet, Instant::now());
+        }
+    }
+
+    fn take_rtcp(&mut self, datagram: &[u8], from: SocketAddr) {
+        let expected = rtcp_address(self.remote, self.protection.is_muxed());
+        if let Some(packet) = self.protection.open_rtcp(datagram)
+            && self
+                .rtcp_lock
+                .admit(from, expected, || wisesip_rtp::parse_rtcp(&packet).is_ok())
+        {
+            self.heard.mark();
+            let _ = self.stream.handle_rtcp(&packet, Instant::now());
+        }
+    }
+
     fn run(mut self) -> Box<VideoReport> {
         let fps = self.stream.config().fps.max(1);
         let interval = Duration::from_secs(1) / fps;
         let mut next_picture = Instant::now();
         let mut counter = 0u32;
+        let mut next_step = Instant::now();
         let mut buf = [0u8; 2048];
+        self.flow();
         while !self.stop.load(Ordering::Acquire) {
             let mut busy = false;
             while let Ok(command) = self.commands.try_recv() {
                 match command {
+                    VideoCommand::Holding(held) => self.protection.holding(held),
                     VideoCommand::Snapshot(reply) => {
                         let _ = reply.send(self.stream.stats());
                     }
@@ -454,21 +544,12 @@ impl Run {
                         encrypted,
                         applied,
                     } => {
-                        let sending = sending && self.can_send;
-                        if self.sending && !sending {
-                            self.stream.pause(Instant::now());
-                        } else if !self.sending && sending {
-                            self.stream.resume(Instant::now());
-                            // No picture from the hold is sent after it.
-                            if let Some(feed) = &self.feed {
-                                feed.begin();
-                            }
-                        }
-                        self.sending = sending;
+                        self.sending = sending && self.can_send;
                         // A session refresh, or a hold, moves nothing: the lock stays.
                         let moved = remote.is_some_and(|new| new != self.remote);
+                        self.remote = remote.unwrap_or(self.remote);
                         if let Some(keys) = keys {
-                            self.protection.rekey(&keys, moved);
+                            self.protection.reinvited(&keys, moved, self.remote);
                         } else if encrypted {
                             self.protection.end_plain();
                         }
@@ -476,7 +557,7 @@ impl Run {
                             self.rtp_lock.release();
                             self.rtcp_lock.release();
                         }
-                        self.remote = remote.unwrap_or(self.remote);
+                        self.flow();
                         let stats = self.stream.stats();
                         let _ = applied.send(Mark {
                             sent: self.sent.load(Ordering::Acquire),
@@ -494,15 +575,10 @@ impl Run {
                     break;
                 };
                 busy = true;
-                // What does not decrypt is as if it had not come: not heard, and no lock.
-                let Some(packet) = self.protection.open_rtp(&buf[..n]) else {
-                    continue;
-                };
-                if self.rtp_lock.admit(from, self.remote, || {
-                    wisesip_rtp::RtpPacket::parse(&packet).is_ok()
-                }) {
-                    self.heard.mark();
-                    let _ = self.stream.handle_rtp(&packet, Instant::now());
+                match self.protection.kind_of(&buf[..n]) {
+                    Arrived::Rtp => self.take_rtp(&buf[..n], from),
+                    Arrived::Rtcp => self.take_rtcp(&buf[..n], from),
+                    Arrived::Dtls => self.handshake(Some((&buf[..n], from))),
                 }
             }
             for _ in 0..READS_PER_PASS {
@@ -513,21 +589,18 @@ impl Run {
                     break;
                 };
                 busy = true;
-                let Some(packet) = self.protection.open_rtcp(&buf[..n]) else {
-                    continue;
-                };
-                let remote_rtcp =
-                    SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
-                if self.rtcp_lock.admit(from, remote_rtcp, || {
-                    wisesip_rtp::parse_rtcp(&packet).is_ok()
-                }) {
-                    self.heard.mark();
-                    let _ = self.stream.handle_rtcp(&packet, Instant::now());
+                // With one port for both, nothing of the call comes here.
+                if !self.protection.is_muxed() {
+                    self.take_rtcp(&buf[..n], from);
                 }
+            }
+            if Instant::now() >= next_step {
+                self.handshake(None);
+                next_step = Instant::now() + HANDSHAKE_STEP;
             }
             let now = Instant::now();
             // After the end of the call has begun no picture is encoded, nor counted.
-            if self.sending && now >= next_picture && !self.gate.is_closed() {
+            if self.flowing && now >= next_picture && !self.gate.is_closed() {
                 let picture = match &self.feed {
                     None => Some(Camera::frame(counter)),
                     Some(feed) => {
@@ -565,10 +638,10 @@ impl Run {
             }
             // Whatever the stream has to send, at once: reports and any feedback.
             for report in self.stream.poll_rtcp(Instant::now()).into_iter() {
-                let remote_rtcp =
-                    SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
+                let muxed = self.protection.is_muxed();
                 if let Some(report) = self.protection.seal_rtcp(report) {
-                    let _ = self.rtcp.send_to(&report, remote_rtcp);
+                    let socket = if muxed { &self.rtp } else { &self.rtcp };
+                    let _ = socket.send_to(&report, rtcp_address(self.remote, muxed));
                 }
             }
             if !busy {

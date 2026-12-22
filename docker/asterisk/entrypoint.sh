@@ -14,12 +14,13 @@ if [ ! -f "$KEY_DIR/asterisk.pem" ]; then
     cat "$KEY_DIR/asterisk.crt" "$KEY_DIR/asterisk.key" > "$KEY_DIR/asterisk.pem"
 fi
 
-# 1b. Test CA and a server certificate for localhost, 127.0.0.1 and 10.0.2.2 (the host as an Android emulator sees it)
+# 1b. Test CA and a server certificate for localhost, 127.0.0.1, 10.0.2.2 (the host as an Android emulator sees it)
+# and wisesip-asterisk (the PBX as a container on its network sees it)
 # on the mounted, git-ignored tls dir. ca.pem is what clients trust; nothing here is ever committed.
 TLS_DIR="/etc/asterisk/tls"
 mkdir -p "$TLS_DIR"
 issue_server_cert() {
-    printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:10.0.2.2\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' > "$TLS_DIR/server.ext"
+    printf 'subjectAltName=DNS:localhost,DNS:wisesip-asterisk,IP:127.0.0.1,IP:10.0.2.2\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' > "$TLS_DIR/server.ext"
     openssl x509 -req -in "$TLS_DIR/server.csr" -CA "$TLS_DIR/ca.pem" -CAkey "$TLS_DIR/ca.key" \
         -CAcreateserial -days 825 -extfile "$TLS_DIR/server.ext" -out "$TLS_DIR/server.crt" 2>/dev/null
     cat "$TLS_DIR/server.crt" "$TLS_DIR/server.key" > "$TLS_DIR/server.pem"
@@ -37,10 +38,10 @@ if [ ! -f "$TLS_DIR/ca.pem" ] || [ ! -f "$TLS_DIR/server.pem" ] || [ ! -f "$TLS_
         -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.csr" 2>/dev/null
     issue_server_cert
 fi
-# A server certificate from before 10.0.2.2 was named is reissued from the same CA and key, so clients that
+# A server certificate from before one of these was named is reissued from the same CA and key, so clients that
 # already trust ca.pem keep working.
-if [ -f "$TLS_DIR/ca.key" ] && ! openssl x509 -in "$TLS_DIR/server.crt" -noout -ext subjectAltName 2>/dev/null | grep -q '10\.0\.2\.2'; then
-    echo "==> Reissuing the server certificate with IP:10.0.2.2..."
+if [ -f "$TLS_DIR/ca.key" ] && ! openssl x509 -in "$TLS_DIR/server.crt" -noout -ext subjectAltName 2>/dev/null | grep -q 'DNS:wisesip-asterisk'; then
+    echo "==> Reissuing the server certificate for DNS:wisesip-asterisk..."
     openssl req -new -key "$TLS_DIR/server.key" -subj "/CN=localhost/O=WiseSip" -out "$TLS_DIR/server.csr" 2>/dev/null
     issue_server_cert
 fi
@@ -60,7 +61,7 @@ if [ -n "$EXTERNAL_IP" ] && [ "$EXTERNAL_IP" != "127.0.0.1" ]; then
     sed -i "s/;EXTERNAL_IP_PLACEHOLDER_TCP/external_media_address=$EXTERNAL_IP\nexternal_signaling_address=$EXTERNAL_IP/" /etc/asterisk/pjsip.conf
     # media_address belongs to the endpoint only: the aor section shares the [NNNN] name, and an
     # aor carrying it fails to load (REGISTER then answers 404). Insert after the first match.
-    # The gate accounts of scripts/verify-sdks.sh (1011 to 1073, and 1101 to 1104 of scripts/verify-multi-account.sh, 1111 to 1144 of the SDK stages, 1151 to 1154 and 1161 to 1164 of the device gates, 1171 to 1174 of the macOS demo gate, 1201 to 1204 of the messaging gate, 1211 to 1214 of the Messenger app gate, 1221 to 1224 of the Expo Messenger gate, 1231 to 1234 of the SRTP gate; not 1081 to 1084, which call from the PBX's own
+    # The gate accounts of scripts/verify-sdks.sh (1011 to 1073, and 1101 to 1104 of scripts/verify-multi-account.sh, 1111 to 1144 of the SDK stages, 1151 to 1154 and 1161 to 1164 of the device gates, 1171 to 1174 of the macOS demo gate, 1201 to 1204 of the messaging gate, 1211 to 1214 of the Messenger app gate, 1221 to 1224 of the Expo Messenger gate, 1231 to 1234 of the SRTP gate; not 1081 to 1084, 1241 and 1242, which call from the PBX's own
     # network, see 2b) need it as 1001 to 1005 do:
     # without it the PBX offers its container address and no media reaches the host.
     for ext in 1001 1003 1004 1005 \

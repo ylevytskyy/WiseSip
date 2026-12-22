@@ -91,7 +91,8 @@ impl std::error::Error for DtlsError {}
 pub struct DtlsStep {
     /// The datagrams to send to the far end now, in order.
     pub outgoing: Vec<Vec<u8>>,
-    /// The end of the handshake, told once.
+    /// The end of the handshake. After keys there may be others, never an error: see
+    /// [`DtlsHandshake::step`].
     pub outcome: Option<Result<DtlsKeys, DtlsError>>,
 }
 
@@ -101,14 +102,21 @@ pub trait DtlsHandshake: Send {
     /// first flight.
     ///
     /// Until the outcome is there, call it at least every 100 ms: that is when what was lost is
-    /// sent again. After the outcome, pass it the DTLS datagrams that still come: the far end may
-    /// have missed our last flight.
+    /// sent again. After it, go on in the same way: the far end may have missed our last flight. A
+    /// far end that was the client may also begin anew with the same certificate, having lost what
+    /// was agreed, as often as [`may_begin_anew`](DtlsHandshake::may_begin_anew) was called; that
+    /// gives new keys to use from then on. Anyone else who tries gets no keys and leaves those that
+    /// are in use, but whoever can send from the far end's address can keep it from new ones.
     ///
     /// The caller sets the deadline: a server that hears nothing has no outcome, and a client whose
     /// far end is silent has one only after minutes. The caller also passes on only what comes from
     /// the far end's address: until the outcome, whoever is heard can end the handshake, though not
     /// get keys from it.
     fn step(&mut self, datagram: Option<&[u8]>) -> DtlsStep;
+
+    /// The far end may begin anew once more than before: a re-INVITE may have had it forget the
+    /// association. Nothing for a client, which itself begins.
+    fn may_begin_anew(&mut self);
 }
 
 /// The DTLS implementation, supplied by a plugin. It has one certificate.

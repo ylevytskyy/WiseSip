@@ -3,8 +3,27 @@
 //! The Core holds no SRTP crypto: a plugin crate implements [`SrtpProvider`]
 //! (`wisesip-srtp-rustcrypto`, ADR 0011). Nothing here prints key material.
 
-use std::{fmt, io, sync::Arc};
-use wisesip_sdp::{CryptoSuite, InlineKey, NegotiatedCrypto};
+use crate::dtls::{DtlsHandshake, DtlsKeys, DtlsProvider, DtlsRole};
+use std::{
+    fmt, io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use wisesip_sdp::{AgreedKeys, CryptoSuite, DtlsPeer, InlineKey, NegotiatedCrypto};
+
+/// How long a DTLS handshake may take before the call is ended.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a far end that is to send may be silent, soon after a re-INVITE, before we take it to
+/// have lost its association: three packets of audio.
+pub(crate) const AUDIO_LOST_AFTER: Duration = Duration::from_millis(60);
+
+/// The same for video: three pictures at 15 a second.
+pub(crate) const VIDEO_LOST_AFTER: Duration = Duration::from_millis(200);
+
+/// For how long after a re-INVITE that is looked for.
+const LOST_WITHIN: Duration = Duration::from_secs(5);
 
 /// An SRTP crypto suite (RFC 4568 §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,39 +158,43 @@ pub enum MediaEncryption {
     Required,
 }
 
-/// How the two sides agree on the SRTP keys.
+/// How our offers ask to agree on the SRTP keys. A client that has what DTLS needs answers either.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum KeyExchange {
     /// In the session description (RFC 4568), which only TLS keeps from others.
     #[default]
     Sdes,
-    /// By a DTLS handshake on the media path (RFC 5764). Not supported yet.
+    /// By a DTLS handshake on the media path (RFC 5764): no proxy sees them.
     Dtls,
 }
 
 /// Why a client cannot encrypt its media as asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaEncryptionError {
-    /// The signalling is not over TLS, so anyone on the way could read or change the keys.
+    /// The signalling is not over TLS, so anyone on the way could read or change the keys, or the
+    /// fingerprints.
     NeedsTls,
-    /// DTLS-SRTP was asked for.
-    DtlsNotSupported,
+    /// DTLS was asked for without a DTLS implementation.
+    NoDtls,
 }
 
 impl fmt::Display for MediaEncryptionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NeedsTls => "media encryption needs SIP over TLS",
-            Self::DtlsNotSupported => "DTLS-SRTP not supported yet",
+            Self::NoDtls => "no DTLS provider for DTLS-SRTP",
         })
     }
 }
 
 impl std::error::Error for MediaEncryptionError {}
 
-/// An [`SrtpProvider`] that can sit in a `Debug` type.
+/// The plugins that encrypt media, in a type that can sit in a `Debug` one.
 #[derive(Clone)]
-pub(crate) struct Srtp(pub(crate) Arc<dyn SrtpProvider>);
+pub(crate) struct Srtp {
+    pub(crate) srtp: Arc<dyn SrtpProvider>,
+    pub(crate) dtls: Option<Arc<dyn DtlsProvider>>,
+}
 
 impl fmt::Debug for Srtp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -182,7 +205,7 @@ impl fmt::Debug for Srtp {
 impl Srtp {
     /// A key of ours for one stream's session description.
     pub(crate) fn inline_key(&self) -> io::Result<InlineKey> {
-        let keys = self.0.generate_keys(SrtpSuite::AesCm128HmacSha1_80)?;
+        let keys = self.srtp.generate_keys(SrtpSuite::AesCm128HmacSha1_80)?;
         Ok(InlineKey {
             master_key: keys.master_key,
             master_salt: keys.master_salt,
@@ -194,6 +217,10 @@ impl Srtp {
 pub(crate) struct Protection {
     srtp: Option<Srtp>,
     state: State,
+    /// There will be no keys: the call has to end.
+    failed: bool,
+    /// A handshake has given keys since [`Protection::take_new_keys`] was last called.
+    new_keys: bool,
 }
 
 enum State {
@@ -207,28 +234,282 @@ enum State {
         /// in use for a while (RFC 4568 section 7.1.4).
         previous: Option<Box<dyn SrtpSession>>,
     },
-    /// Keys were agreed but there is no SRTP implementation: nothing passes, in or out.
+    Dtls(DtlsPath),
+    /// Keys were agreed but there are none: nothing passes, in or out.
     Blocked,
 }
 
+/// A stream whose keys come from a DTLS handshake.
+struct DtlsPath {
+    peer: DtlsPeer,
+    /// The far end's address: the handshake is with nobody else.
+    remote: SocketAddr,
+    handshake: Box<dyn DtlsHandshake>,
+    deadline: Instant,
+    /// Ours and theirs. Nothing passes before they are there.
+    sessions: Option<[Box<dyn SrtpSession>; 2]>,
+    /// When the far end last sent, or was told by a re-INVITE that it is to send.
+    heard: Instant,
+    /// As in [`StreamKeys`].
+    patience: Option<Duration>,
+    /// We hold the call, or are about to.
+    held: bool,
+    /// The re-INVITE of our hold is out, and has already let the far end begin anew.
+    hold_is_out: bool,
+    /// The last DTLS datagram that came meanwhile.
+    kept: Option<Vec<u8>>,
+    /// Until when silence of the far end means that it has lost the association.
+    watched_until: Option<Instant>,
+    /// A handshake that we began anew, as the client, and its deadline. It takes the place of
+    /// the other if it gives keys, and until then changes nothing.
+    renewal: Option<(Box<dyn DtlsHandshake>, Instant)>,
+}
+
+/// The keys of a stream after a re-INVITE.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamKeys {
+    pub(crate) agreed: AgreedKeys,
+    /// If the far end is to send: how long it may be silent before we take it to have lost its DTLS
+    /// association.
+    pub(crate) patience: Option<Duration>,
+    /// We hold the call.
+    pub(crate) held: bool,
+}
+
+impl DtlsPath {
+    /// Begin anew if the far end is silent since a re-INVITE that has it send. Asterisk, without
+    /// ICE, forgets the association with each re-INVITE, though it says `connection:existing`; as
+    /// the server it then waits for a hello, and can send nothing.
+    fn look_for_loss(&mut self, dtls: &dyn DtlsProvider, now: Instant) {
+        let lost = self.watched_until.is_some_and(|until| now < until)
+            && self
+                .patience
+                .is_some_and(|patience| now.duration_since(self.heard) > patience);
+        if lost && self.peer.active && self.sessions.is_some() && self.renewal.is_none() {
+            self.watched_until = None;
+            self.renewal = dtls
+                .handshake(DtlsRole::Client, &self.peer.fingerprint)
+                .ok()
+                .map(|handshake| (handshake, now + HANDSHAKE_LIMIT));
+        }
+    }
+}
+
+/// What a datagram on the RTP socket is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrived {
+    Rtp,
+    Rtcp,
+    Dtls,
+}
+
 impl Protection {
-    pub(crate) fn new(agreed: Option<&NegotiatedCrypto>, srtp: Option<&Srtp>) -> Protection {
+    /// For a stream whose far end is at `remote`.
+    pub(crate) fn new(
+        agreed: Option<&AgreedKeys>,
+        srtp: Option<&Srtp>,
+        remote: SocketAddr,
+    ) -> Protection {
         let mut protection = Protection {
             srtp: srtp.cloned(),
             state: State::Plain,
+            failed: false,
+            new_keys: false,
         };
         if let Some(agreed) = agreed {
-            protection.rekey(agreed, false);
+            protection.rekey(agreed, false, remote);
         }
         protection
     }
 
+    /// We are about to put the far end on hold, or that has failed. From here on, and not only from
+    /// its answer: it may begin anew, and forget our address, before it answers.
+    pub(crate) fn holding(&mut self, held: bool) {
+        if let State::Dtls(path) = &mut self.state {
+            path.held = held;
+            path.hold_is_out = held;
+            if held {
+                path.handshake.may_begin_anew();
+            }
+        }
+    }
+
+    /// Go on as `new` says after a re-INVITE, with the far end at `remote`. `moved` says that it is
+    /// at another address now, so that nothing under its old key is from there.
+    pub(crate) fn reinvited(&mut self, new: &StreamKeys, moved: bool, remote: SocketAddr) {
+        // Each association has its own deadline.
+        let association = |state: &State| match state {
+            State::Dtls(path) => Some(path.deadline),
+            _ => None,
+        };
+        let before = association(&self.state);
+        self.rekey(&new.agreed, moved, remote);
+        let kept = association(&self.state) == before;
+        if let State::Dtls(path) = &mut self.state {
+            // One new handshake for each re-INVITE, and none beside that of a new association.
+            if !std::mem::take(&mut path.hold_is_out) && kept {
+                path.handshake.may_begin_anew();
+            }
+            path.heard = Instant::now();
+            path.patience = new.patience;
+            path.held = new.held;
+            // It may have forgotten a hello of ours that it has not answered yet.
+            path.renewal = None;
+            path.watched_until = Some(path.heard + LOST_WITHIN);
+        }
+    }
+
+    fn rekey(&mut self, new: &AgreedKeys, moved: bool, remote: SocketAddr) {
+        match new {
+            AgreedKeys::Sdes(new) => self.rekey_sdes(new, moved),
+            AgreedKeys::Dtls(new) => self.associate(new, remote),
+        }
+    }
+
+    /// Have a handshake with `peer`, unless there was or is one: the same certificate, role and
+    /// address are the same association (RFC 5763 section 6.6). A far end on hold may name no
+    /// address; it has not moved.
+    fn associate(&mut self, peer: &DtlsPeer, remote: SocketAddr) {
+        if let State::Dtls(path) = &self.state
+            && path.peer == *peer
+            && (path.remote == remote || remote.ip().is_unspecified())
+        {
+            return;
+        }
+        let role = match peer.active {
+            true => DtlsRole::Client,
+            false => DtlsRole::Server,
+        };
+        let dtls = self.srtp.as_ref().and_then(|srtp| srtp.dtls.as_ref());
+        let handshake = dtls
+            .ok_or_else(|| io::Error::other("no DTLS implementation"))
+            .and_then(|dtls| dtls.handshake(role, &peer.fingerprint));
+        self.state = match handshake {
+            Ok(handshake) => State::Dtls(DtlsPath {
+                peer: peer.clone(),
+                remote,
+                handshake,
+                deadline: Instant::now() + HANDSHAKE_LIMIT,
+                sessions: None,
+                heard: Instant::now(),
+                patience: None,
+                held: false,
+                hold_is_out: false,
+                kept: None,
+                watched_until: None,
+                renewal: None,
+            }),
+            Err(e) => {
+                tracing::error!("DTLS cannot begin: {e}");
+                self.failed = true;
+                State::Blocked
+            }
+        };
+    }
+
+    /// Whether RTCP shares the port of RTP.
+    pub(crate) fn is_muxed(&self) -> bool {
+        matches!(self.state, State::Dtls(_))
+    }
+
+    /// Whether packets can go out: not while a handshake is to give the keys.
+    pub(crate) fn is_ready(&self) -> bool {
+        !matches!(&self.state, State::Dtls(path) if path.sessions.is_none())
+    }
+
+    /// There are no keys and there will be none: the call has to end (RFC 5763 section 5).
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Whether a handshake has given keys since the last call of this.
+    pub(crate) fn take_new_keys(&mut self) -> bool {
+        std::mem::take(&mut self.new_keys)
+    }
+
+    /// What `datagram`, which came on the RTP socket, is (RFC 7983, RFC 5761 section 4).
+    pub(crate) fn kind_of(&self, datagram: &[u8]) -> Arrived {
+        match datagram {
+            _ if !self.is_muxed() => Arrived::Rtp,
+            [20..=63, ..] => Arrived::Dtls,
+            [_, 192..=223, ..] => Arrived::Rtcp,
+            _ => Arrived::Rtp,
+        }
+    }
+
+    /// Go on with the handshake, with a datagram and where it came from, or without one: to be
+    /// called every 20 ms or so. Returns what to send now, and where to.
+    pub(crate) fn handshake(
+        &mut self,
+        arrived: Option<(&[u8], SocketAddr)>,
+        now: Instant,
+    ) -> Vec<(Vec<u8>, SocketAddr)> {
+        let (State::Dtls(path), Some(srtp)) = (&mut self.state, &self.srtp) else {
+            return Vec::new();
+        };
+        let datagram = match arrived {
+            Some((datagram, from)) if from == path.remote => Some(datagram),
+            Some(_) => return Vec::new(),
+            None => None,
+        };
+        // A far end that begins anew on being held may be deaf until it is resumed: Asterisk has no
+        // address for its answers till then, and says them again only after ever longer waits. So
+        // it is answered then.
+        if path.held && path.sessions.is_some() {
+            if let Some(datagram) = datagram {
+                path.kept = Some(datagram.to_vec());
+            }
+            return Vec::new();
+        }
+        let kept = path.kept.take();
+        let datagram = datagram.or(kept.as_deref());
+        let remote = path.remote;
+        let to_remote = |out: Vec<Vec<u8>>| out.into_iter().map(|d| (d, remote)).collect();
+        if let Some(dtls) = &srtp.dtls {
+            path.look_for_loss(dtls.as_ref(), now);
+        }
+        if let Some((renewal, deadline)) = &mut path.renewal {
+            let step = renewal.step(datagram);
+            match step.outcome {
+                Some(Ok(DtlsKeys { ours, theirs })) => {
+                    path.sessions = Some([srtp.srtp.session(&ours), srtp.srtp.session(&theirs)]);
+                    if let Some((renewed, _)) = path.renewal.take() {
+                        path.handshake = renewed;
+                    }
+                    self.new_keys = true;
+                }
+                Some(Err(_)) => path.renewal = None,
+                None if now >= *deadline => path.renewal = None,
+                None => {}
+            }
+            return to_remote(step.outgoing);
+        }
+        let step = path.handshake.step(datagram);
+        let failure = match step.outcome {
+            Some(Ok(DtlsKeys { ours, theirs })) => {
+                path.sessions = Some([srtp.srtp.session(&ours), srtp.srtp.session(&theirs)]);
+                self.new_keys = true;
+                None
+            }
+            Some(Err(e)) => Some(e.to_string()),
+            None if path.sessions.is_none() && now >= path.deadline => {
+                Some("no DTLS handshake in time".to_string())
+            }
+            None => None,
+        };
+        if let Some(why) = failure {
+            tracing::warn!(%remote, "no SRTP keys: {why}");
+            self.state = State::Blocked;
+            self.failed = true;
+        }
+        to_remote(step.outgoing)
+    }
+
     /// Go on with the keys of `new`. A key that stays keeps its session, and so its packet
     /// counters: a new session under an old key would use its keystream again (RFC 3711 section
-    /// 9.1). `moved` says that the far end is at another address now, so that nothing under its
-    /// old key is from there.
-    pub(crate) fn rekey(&mut self, new: &NegotiatedCrypto, moved: bool) {
-        let Some(srtp) = &self.srtp else {
+    /// 9.1).
+    fn rekey_sdes(&mut self, new: &NegotiatedCrypto, moved: bool) {
+        let Some(srtp) = self.srtp.as_ref().map(|srtp| &srtp.srtp) else {
             tracing::error!("encrypted media was agreed without an SRTP implementation");
             self.state = State::Blocked;
             return;
@@ -244,7 +525,7 @@ impl Protection {
         // A far end that has moved may not know the counters: they start again on both sides
         // (RFC 4568 section 7.1.4).
         let next = |old: &dyn SrtpSession, key: &InlineKey| match moved {
-            true => srtp.0.session(&keys(key)),
+            true => srtp.session(&keys(key)),
             false => old.rekeyed(&keys(key)),
         };
         let State::Srtp {
@@ -256,8 +537,8 @@ impl Protection {
         else {
             self.state = State::Srtp {
                 agreed: new.clone(),
-                ours: srtp.0.session(&keys(&new.local)),
-                theirs: srtp.0.session(&keys(&new.remote)),
+                ours: srtp.session(&keys(&new.local)),
+                theirs: srtp.session(&keys(&new.remote)),
                 previous: None,
             };
             return;
@@ -295,9 +576,13 @@ impl Protection {
     /// The packet in `datagram`: `None` for one that is not from the holder of the peer's key,
     /// or was here before.
     pub(crate) fn open_rtp(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
-        self.pass(datagram.to_vec(), false, |session, packet| {
+        let packet = self.pass(datagram.to_vec(), false, |session, packet| {
             session.unprotect_rtp(packet)
-        })
+        })?;
+        if let State::Dtls(path) = &mut self.state {
+            path.heard = Instant::now();
+        }
+        Some(packet)
     }
 
     pub(crate) fn open_rtcp(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
@@ -315,6 +600,11 @@ impl Protection {
         let result = match &mut self.state {
             State::Plain => return Some(packet),
             State::Blocked => return None,
+            State::Dtls(DtlsPath { sessions, .. }) => match sessions {
+                Some([ours, _]) if outgoing => change(ours.as_mut(), &mut packet),
+                Some([_, theirs]) => change(theirs.as_mut(), &mut packet),
+                None => return None,
+            },
             State::Srtp { ours, .. } if outgoing => change(ours.as_mut(), &mut packet),
             State::Srtp {
                 theirs, previous, ..
@@ -386,21 +676,25 @@ mod tests {
             master_key: [1; 16],
             master_salt: [2; 14],
         };
-        let agreed = NegotiatedCrypto {
+        let agreed = AgreedKeys::Sdes(NegotiatedCrypto {
             suite: CryptoSuite::AesCm128HmacSha1_80,
             local: key.clone(),
             remote: key,
+        });
+        let remote = "127.0.0.1:5000".parse().unwrap();
+        let srtp = Srtp {
+            srtp: Arc::new(Refusing),
+            dtls: None,
         };
-        let srtp = Srtp(Arc::new(Refusing));
         for srtp in [Some(&srtp), None] {
-            let mut protection = Protection::new(Some(&agreed), srtp);
+            let mut protection = Protection::new(Some(&agreed), srtp, remote);
             assert_eq!(protection.seal_rtp(vec![0x80; 172]), None);
             assert_eq!(protection.seal_rtcp(vec![0x80; 60]), None);
             assert_eq!(protection.open_rtp(&[0x80; 172]), None);
             assert_eq!(protection.open_rtcp(&[0x80; 60]), None);
         }
         assert!(srtp.inline_key().is_err());
-        let mut plain = Protection::new(None, None);
+        let mut plain = Protection::new(None, None, remote);
         assert_eq!(plain.seal_rtp(vec![7; 9]), Some(vec![7; 9]));
         assert_eq!(plain.open_rtcp(&[7; 9]), Some(vec![7; 9]));
     }

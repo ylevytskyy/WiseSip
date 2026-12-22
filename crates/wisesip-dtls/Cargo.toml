@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 wisesip-core = { path = "../wisesip-core" }
 openssl = { version = "0.10.83", features = ["vendored"] }
+# For the pointer that DTLS_set_timer_cb takes, which `openssl` does not wrap.
+foreign-types = "0.3"
 zeroize = "1.8"
 
 [dev-dependencies]

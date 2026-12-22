@@ -4,7 +4,7 @@
 use crate::client::Ids;
 use crate::gate::{OwnedGate, SendGate};
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
-use crate::srtp::{Protection, Srtp, SrtpProvider};
+use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use crate::state::CallId;
 use std::{
     fmt, io,
@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{
     net::UdpSocket,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use wisesip_audio::{
@@ -28,7 +28,7 @@ use wisesip_audio::{
     tone::Tone,
     wav,
 };
-use wisesip_sdp::{AudioFormat, Direction, Negotiated, NegotiatedCrypto};
+use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, Negotiated};
 
 /// The only sample rate there is before other codecs arrive.
 const SAMPLE_RATE: u32 = 8000;
@@ -393,14 +393,22 @@ impl MediaSession {
     }
 
     /// Encrypt with `provider` when keys are agreed. Without it such a session sends nothing.
-    pub fn with_srtp(mut self, provider: Arc<dyn SrtpProvider>) -> MediaSession {
-        self.srtp = Some(Srtp(provider));
+    pub fn with_srtp(self, provider: Arc<dyn SrtpProvider>) -> MediaSession {
+        self.with_plugins(Srtp {
+            srtp: provider,
+            dtls: None,
+        })
+    }
+
+    pub(crate) fn with_plugins(mut self, plugins: Srtp) -> MediaSession {
+        self.srtp = Some(plugins);
         self
     }
 
-    /// What the stream's datagrams go through when `agreed` was negotiated for it.
-    pub(crate) fn protection(&self, agreed: Option<&NegotiatedCrypto>) -> Protection {
-        Protection::new(agreed, self.srtp.as_ref())
+    /// What the stream's datagrams go through when `agreed` was negotiated for it, with the far
+    /// end at `remote`.
+    pub(crate) fn protection(&self, agreed: Option<&AgreedKeys>, remote: SocketAddr) -> Protection {
+        Protection::new(agreed, self.srtp.as_ref(), remote)
     }
 
     /// The RTP port, for the session description.
@@ -475,12 +483,18 @@ impl MediaSession {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let heard = Heard::new();
         let sent = Arc::new(AtomicU64::new(0));
+        let (failed, keys_failed) = watch::channel(false);
+        let sending = matches!(
+            negotiated.direction,
+            Direction::SendRecv | Direction::SendOnly
+        );
         let run = Run {
+            failed,
             heard: heard.clone(),
             sent: sent.clone(),
             gate: gate.clone(),
             commands: command_rx,
-            protection: self.protection(negotiated.crypto.as_ref()),
+            protection: self.protection(negotiated.crypto.as_ref(), negotiated.remote),
             session: self,
             stream,
             source,
@@ -488,12 +502,11 @@ impl MediaSession {
             rtp_lock: SourceLock::default(),
             rtcp_lock: SourceLock::default(),
             remote: negotiated.remote,
-            sending: matches!(
-                negotiated.direction,
-                Direction::SendRecv | Direction::SendOnly
-            ),
+            sending,
+            flowing: sending,
         };
         MediaHandle {
+            keys_failed: KeysFailed(keys_failed),
             stop,
             commands,
             heard,
@@ -515,9 +528,11 @@ pub(crate) enum MediaCommand {
         sending: bool,
         remote: Option<SocketAddr>,
         /// The keys of an encrypted stream, changed or not.
-        keys: Option<NegotiatedCrypto>,
+        keys: Option<StreamKeys>,
         applied: oneshot::Sender<Mark>,
     },
+    /// Our hold goes out, or was refused.
+    Holding(bool),
     /// Answer with the stream's counters as they are now.
     Snapshot(oneshot::Sender<StreamStats>),
 }
@@ -545,6 +560,33 @@ pub struct MediaEnd {
     pub foreign: u64,
 }
 
+/// Tells when a stream has no keys and will have none.
+#[derive(Debug, Clone)]
+pub(crate) struct KeysFailed(pub(crate) watch::Receiver<bool>);
+
+impl KeysFailed {
+    /// Never ready for a stream that is or may still be all right.
+    async fn wait(mut self) {
+        if self.0.wait_for(|failed| *failed).await.is_err() {
+            std::future::pending().await
+        }
+    }
+
+    /// Ready when one of these streams will have no keys.
+    pub(crate) async fn any(audio: Option<KeysFailed>, video: Option<KeysFailed>) {
+        let wait = |stream: Option<KeysFailed>| async {
+            match stream {
+                Some(stream) => stream.wait().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = wait(audio) => {}
+            () = wait(video) => {}
+        }
+    }
+}
+
 /// A running media session.
 #[derive(Debug)]
 pub struct MediaHandle {
@@ -554,6 +596,7 @@ pub struct MediaHandle {
     /// RTP packets handed to the socket, counted by the task after each send.
     sent: Arc<AtomicU64>,
     gate: OwnedGate,
+    pub(crate) keys_failed: KeysFailed,
     task: JoinHandle<MediaEnd>,
 }
 
@@ -576,7 +619,7 @@ impl MediaHandle {
         &self,
         sending: bool,
         remote: Option<SocketAddr>,
-        keys: Option<NegotiatedCrypto>,
+        keys: Option<StreamKeys>,
     ) -> Option<Mark> {
         let (applied, done) = oneshot::channel();
         self.commands
@@ -588,6 +631,11 @@ impl MediaHandle {
             })
             .ok()?;
         done.await.ok()
+    }
+
+    /// Our hold goes out, or was refused: see [`Protection::holding`].
+    pub(crate) fn holding(&self, held: bool) {
+        let _ = self.commands.send(MediaCommand::Holding(held));
     }
 
     /// The stream's counters now. `None` when the task is gone.
@@ -623,6 +671,13 @@ impl MediaHandle {
     }
 }
 
+/// Where the reports of a stream go whose RTP goes to `remote`: there too when RTP and RTCP share
+/// a port, else to the port above.
+pub(crate) fn rtcp_address(remote: SocketAddr, muxed: bool) -> SocketAddr {
+    let above = remote.port().wrapping_add(u16::from(!muxed));
+    SocketAddr::new(remote.ip(), above)
+}
+
 struct Run {
     heard: Heard,
     sent: Arc<AtomicU64>,
@@ -637,9 +692,68 @@ struct Run {
     rtcp_lock: SourceLock,
     remote: SocketAddr,
     sending: bool,
+    /// We send, and there are the keys for it: the stream is not paused.
+    flowing: bool,
+    failed: watch::Sender<bool>,
 }
 
 impl Run {
+    /// Pause or resume the stream after a change of direction or keys.
+    fn flow(&mut self) {
+        let flowing = self.sending && self.protection.is_ready();
+        if self.flowing && !flowing {
+            self.stream.pause(Instant::now());
+        } else if !self.flowing && flowing {
+            self.stream.resume(Instant::now());
+            // What was said on hold, or before there were keys, is not sent after it.
+            if let AudioSource::Live(feed) = &self.source {
+                feed.begin();
+            }
+        }
+        self.flowing = flowing;
+    }
+
+    /// Go on with the DTLS handshake, if there is one.
+    async fn handshake(&mut self, arrived: Option<(&[u8], SocketAddr)>) {
+        for (datagram, to) in self.protection.handshake(arrived, Instant::now()) {
+            let _ = self.session.rtp.send_to(&datagram, to).await;
+        }
+        self.failed.send_if_modified(|failed| {
+            let changed = self.protection.has_failed() && !*failed;
+            *failed |= changed;
+            changed
+        });
+        // A relay may have another source under its new keys.
+        if self.protection.take_new_keys() {
+            self.stream.follow_next_source();
+        }
+        self.flow();
+    }
+
+    fn take_rtp(&mut self, datagram: &[u8], from: SocketAddr) {
+        // What does not decrypt is nobody's: it is not heard and takes no lock.
+        if let Some(packet) = self.protection.open_rtp(datagram)
+            && self.rtp_lock.admit(from, self.remote, || {
+                wisesip_rtp::RtpPacket::parse(&packet).is_ok()
+            })
+        {
+            self.heard.mark();
+            let _ = self.stream.handle_rtp(&packet, Instant::now());
+        }
+    }
+
+    fn take_rtcp(&mut self, datagram: &[u8], from: SocketAddr) {
+        let expected = rtcp_address(self.remote, self.protection.is_muxed());
+        if let Some(packet) = self.protection.open_rtcp(datagram)
+            && self
+                .rtcp_lock
+                .admit(from, expected, || wisesip_rtp::parse_rtcp(&packet).is_ok())
+        {
+            self.heard.mark();
+            let _ = self.stream.handle_rtcp(&packet, Instant::now());
+        }
+    }
+
     /// Send `frame`, or the digit that is due instead, unless the end of the call has begun:
     /// then it does not count as sent either.
     async fn send(&mut self, frame: &[i16; FRAME_SAMPLES]) {
@@ -670,6 +784,7 @@ impl Run {
         let mut tick = tokio::time::interval(FRAME);
         let mut rtp = [0u8; 2048];
         let mut rtcp = [0u8; 2048];
+        self.flow();
         loop {
             tokio::select! {
                 // Stopped, or the handle was dropped.
@@ -683,38 +798,32 @@ impl Run {
                     MediaCommand::Direct { sending, remote, keys, applied } => {
                         // A session refresh, or a hold, moves nothing: the lock stays.
                         let moved = remote.is_some_and(|new| new != self.remote);
+                        self.remote = remote.unwrap_or(self.remote);
                         if let Some(keys) = keys {
-                            self.protection.rekey(&keys, moved);
+                            self.protection.reinvited(&keys, moved, self.remote);
                         }
                         if moved {
                             self.rtp_lock.release();
                             self.rtcp_lock.release();
                         }
-                        self.remote = remote.unwrap_or(self.remote);
-                        if self.sending && !sending {
-                            self.stream.pause(Instant::now());
-                        } else if !self.sending && sending {
-                            self.stream.resume(Instant::now());
-                            // What was said on hold is not sent after it.
-                            if let AudioSource::Live(feed) = &self.source {
-                                feed.begin();
-                            }
-                        }
                         self.sending = sending;
+                        self.flow();
                         let _ = applied.send(Mark {
                             sent: self.sent.load(Ordering::Acquire),
                             received: self.stream.stats().received,
                             decoded: 0,
                         });
                     }
+                    MediaCommand::Holding(held) => self.protection.holding(held),
                     MediaCommand::Snapshot(reply) => {
                         let _ = reply.send(self.stream.stats());
                     }
                 },
                 _ = tick.tick() => {
+                    self.handshake(None).await;
                     let now = Instant::now();
                     let frame = self.source.next_frame();
-                    if self.sending {
+                    if self.flowing {
                         self.send(&frame).await;
                     }
                     let frame = self.stream.pull_frame(now);
@@ -722,33 +831,22 @@ impl Run {
                     tap_received(received, || self.sink.write(&frame));
                     let report = self.stream.poll_rtcp(now);
                     if let Some(report) = report.and_then(|r| self.protection.seal_rtcp(r)) {
-                        // RTCP goes to the port above RTP.
-                        let remote_rtcp =
-                            SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
-                        let _ = self.session.rtcp.send_to(&report, remote_rtcp).await;
+                        let muxed = self.protection.is_muxed();
+                        let socket = if muxed { &self.session.rtp } else { &self.session.rtcp };
+                        let _ = socket.send_to(&report, rtcp_address(self.remote, muxed)).await;
                     }
                 }
                 Ok((n, from)) = self.session.rtp.recv_from(&mut rtp) => {
-                    // What does not decrypt is nobody's: it is not heard and takes no lock.
-                    if let Some(packet) = self.protection.open_rtp(&rtp[..n])
-                        && self
-                            .rtp_lock
-                            .admit(from, self.remote, || wisesip_rtp::RtpPacket::parse(&packet).is_ok())
-                    {
-                        self.heard.mark();
-                        let _ = self.stream.handle_rtp(&packet, Instant::now());
+                    match self.protection.kind_of(&rtp[..n]) {
+                        Arrived::Rtp => self.take_rtp(&rtp[..n], from),
+                        Arrived::Rtcp => self.take_rtcp(&rtp[..n], from),
+                        Arrived::Dtls => self.handshake(Some((&rtp[..n], from))).await,
                     }
                 }
                 Ok((n, from)) = self.session.rtcp.recv_from(&mut rtcp) => {
-                    let remote_rtcp =
-                        SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
-                    if let Some(packet) = self.protection.open_rtcp(&rtcp[..n])
-                        && self
-                            .rtcp_lock
-                            .admit(from, remote_rtcp, || wisesip_rtp::parse_rtcp(&packet).is_ok())
-                    {
-                        self.heard.mark();
-                        let _ = self.stream.handle_rtcp(&packet, Instant::now());
+                    // With one port for both, nothing of the call comes here.
+                    if !self.protection.is_muxed() {
+                        self.take_rtcp(&rtcp[..n], from);
                     }
                 }
             }

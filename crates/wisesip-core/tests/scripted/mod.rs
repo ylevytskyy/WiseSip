@@ -1,17 +1,18 @@
-//! A scripted far end for calls of a client that encrypts, and an SRTP double for the client. The
-//! real SRTP is tested in its own crate.
+//! A scripted far end for calls of a client that encrypts, and SRTP and DTLS doubles for the
+//! client. The real ones are tested in their own crates.
 #![allow(dead_code)]
 
 use bytes::Bytes;
 use std::{
     future::Future,
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -19,10 +20,11 @@ use tokio::{
     sync::mpsc,
 };
 use wisesip_core::{
-    Account, AudioSinkSpec, AudioSourceSpec, CallOptions, Client, Driver, KeyExchange,
-    ListenOptions, ListenProgress, MediaEncryption, MediaEncryptionError, SrtpError, SrtpKeys,
-    SrtpProvider, SrtpSession, SrtpSuite, TlsError, TlsProvider, TlsStream, TlsTransport,
-    Transport, VideoOptions, VideoSource,
+    Account, AudioSinkSpec, AudioSourceSpec, CallOptions, Client, Driver, DtlsError, DtlsHandshake,
+    DtlsKeys, DtlsProvider, DtlsRole, DtlsStep, Fingerprint, KeyExchange, ListenOptions,
+    ListenProgress, MediaEncryption, MediaEncryptionError, SrtpError, SrtpKeys, SrtpProvider,
+    SrtpSession, SrtpSuite, TlsError, TlsProvider, TlsStream, TlsTransport, Transport,
+    VideoOptions, VideoSource,
 };
 use wisesip_sip::{
     Headers, Method, Request, Response, SipMessage, Uri, framing::StreamFramer, parse,
@@ -113,11 +115,157 @@ impl SrtpSession for Tagging {
     }
 }
 
+/// The fingerprints of the client's certificate and the far end's.
+pub const OUR_PRINT: Fingerprint = [0xA1; 32];
+pub const THEIR_PRINT: Fingerprint = [0xB2; 32];
+
+/// A DTLS double of two datagrams: the hello `[22, 'C', n, fingerprint]` and its answer
+/// `[22, 'S', n, fingerprint]`. Handshake `n` gives the key [`client_key`] of n and [`server_key`]
+/// of n. A client of ours counts them from 1, over all its streams.
+#[derive(Default)]
+pub struct FakeDtls(AtomicU8);
+struct FakeHandshake {
+    role: DtlsRole,
+    n: u8,
+    peer: Fingerprint,
+    said: Option<Instant>,
+    done: bool,
+    anew: u32,
+}
+pub const fn client_key(n: u8) -> u8 {
+    50 + 2 * n
+}
+pub const fn server_key(n: u8) -> u8 {
+    51 + 2 * n
+}
+pub fn hello(kind: u8, n: u8, print: Fingerprint) -> Vec<u8> {
+    [&[22, kind, n][..], &print].concat()
+}
+impl DtlsProvider for FakeDtls {
+    fn fingerprint(&self) -> Fingerprint {
+        OUR_PRINT
+    }
+    fn handshake(&self, role: DtlsRole, peer: &Fingerprint) -> io::Result<Box<dyn DtlsHandshake>> {
+        let n = match role {
+            DtlsRole::Client => self.0.fetch_add(1, Ordering::SeqCst) + 1,
+            DtlsRole::Server => 0,
+        };
+        Ok(Box::new(FakeHandshake {
+            role,
+            n,
+            peer: *peer,
+            said: None,
+            done: false,
+            anew: 0,
+        }))
+    }
+}
+impl DtlsHandshake for FakeHandshake {
+    fn may_begin_anew(&mut self) {
+        self.anew += 1;
+    }
+
+    fn step(&mut self, datagram: Option<&[u8]>) -> DtlsStep {
+        let mut step = DtlsStep::default();
+        let (ours, theirs) = match self.role {
+            DtlsRole::Client => (b'C', b'S'),
+            DtlsRole::Server => (b'S', b'C'),
+        };
+        if let Some([22, kind, n, print @ ..]) = datagram
+            && *kind == theirs
+            && (!self.done || self.n == *n || self.anew > 0)
+        {
+            if self.role == DtlsRole::Server {
+                step.outgoing.push(hello(ours, *n, OUR_PRINT));
+            }
+            let anew = self.role == DtlsRole::Server && self.n != *n && *print == self.peer;
+            self.anew -= u32::from(self.done && anew);
+            self.n = *n;
+            if !std::mem::replace(&mut self.done, true) || anew {
+                let keys = |n: u8| SrtpKeys {
+                    suite: SrtpSuite::AesCm128HmacSha1_80,
+                    master_key: [n; 16],
+                    master_salt: [n; 14],
+                };
+                let (client, server) = (keys(client_key(*n)), keys(server_key(*n)));
+                let (ours, theirs) = match self.role {
+                    DtlsRole::Client => (client, server),
+                    DtlsRole::Server => (server, client),
+                };
+                step.outcome = Some(match *print == self.peer {
+                    true => Ok(DtlsKeys { ours, theirs }),
+                    false => Err(DtlsError::WrongFingerprint),
+                });
+            }
+        }
+        let due = self
+            .said
+            .is_none_or(|at| at.elapsed() > Duration::from_millis(50));
+        if self.role == DtlsRole::Client && !self.done && due {
+            self.said = Some(Instant::now());
+            step.outgoing.push(hello(ours, self.n, OUR_PRINT));
+        }
+        step
+    }
+}
+
+/// The far end's `a=` lines for DTLS, with this fingerprint.
+pub fn dtls_lines(setup: &str, print: Fingerprint) -> Vec<String> {
+    let hex: Vec<String> = print.iter().map(|b| format!("{b:02X}")).collect();
+    vec![
+        format!("a=setup:{setup}"),
+        format!("a=fingerprint:SHA-256 {}", hex.join(":")),
+        "a=rtcp-mux".into(),
+    ]
+}
+
+/// The next datagram on `socket`, within a second.
+pub async fn next_on(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut buf = [0u8; 2048];
+    let read = tokio::time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf));
+    let (n, from) = read.await.expect("nothing came").unwrap();
+    (buf[..n].to_vec(), from)
+}
+
+/// Be the server of the handshake that the client begins on `socket`; whatever comes before it
+/// must be a hello. Returns its number and where the client is.
+pub async fn shake_as_server(socket: &UdpSocket) -> (u8, SocketAddr) {
+    let (datagram, from) = next_on(socket).await;
+    assert_eq!(datagram[..2], [22, b'C'], "not a hello: {datagram:?}");
+    assert_eq!(datagram[3..], OUR_PRINT);
+    let answer = hello(b'S', datagram[2], THEIR_PRINT);
+    socket.send_to(&answer, from).await.unwrap();
+    (datagram[2], from)
+}
+
+/// Be the client of handshake `n` with the client under test, which is at `to`. Skips media that
+/// was still on the way.
+pub async fn shake_as_client(socket: &UdpSocket, to: SocketAddr, n: u8) {
+    let ours = hello(b'C', n, THEIR_PRINT);
+    socket.send_to(&ours, to).await.unwrap();
+    loop {
+        let (datagram, from) = next_on(socket).await;
+        if datagram[0] == 22 {
+            assert_eq!(datagram, hello(b'S', n, OUR_PRINT));
+            assert_eq!(from, to);
+            return;
+        }
+    }
+}
+
+/// A receiver report of the far end, under key `n` if there is one.
+pub fn report_packet(n: Option<u8>) -> Vec<u8> {
+    let mut packet = vec![0x80, 201, 0, 1, 7, 7, 7, 7];
+    packet.extend(n.into_iter().flat_map(|n| [n; TAG]));
+    packet
+}
+
 pub fn required(client: Client, key_exchange: KeyExchange) -> Result<Client, MediaEncryptionError> {
     client.with_media_encryption(
         MediaEncryption::Required,
         key_exchange,
         Arc::new(FakeSrtp::default()),
+        None,
     )
 }
 
@@ -133,6 +281,8 @@ pub struct Server {
     pub media: UdpSocket,
     /// What is put in here goes to the client.
     pub send: mpsc::UnboundedSender<Vec<u8>>,
+    /// How many milliseconds the server takes to answer an INVITE.
+    pub thinks: Arc<AtomicU64>,
 }
 
 pub fn description(port: u16, media: &[&str]) -> String {
@@ -159,6 +309,8 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
+    let thinks = Arc::new(AtomicU64::new(0));
+    let thinking = thinks.clone();
     let (send, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -180,6 +332,8 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
                     (Method::Invite, Some(answer)) => {
                         let offer = String::from_utf8(request.body.to_vec()).unwrap();
                         let (status, lines) = answer(&offer);
+                        let time = thinking.load(Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(time)).await;
                         if status != 200 {
                             ok = Response::for_request(&request, status, "No");
                         }
@@ -231,6 +385,7 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
     Server {
         port,
         seen,
+        thinks,
         media,
         send,
     }
@@ -289,7 +444,24 @@ impl Server {
             .unwrap();
         let srtp = Arc::new(FakeSrtp::default());
         let client = Client::new(Driver::start_tls(transport))
-            .with_media_encryption(encryption, KeyExchange::Sdes, srtp.clone())
+            .with_media_encryption(encryption, KeyExchange::Sdes, srtp.clone(), None)
+            .unwrap();
+        (client, srtp)
+    }
+
+    /// A client that can do DTLS, and offers keys by `offers`.
+    pub async fn dtls_client(
+        &self,
+        encryption: MediaEncryption,
+        offers: KeyExchange,
+    ) -> (Client, Arc<FakeSrtp>) {
+        let transport = TlsTransport::connect_host("127.0.0.1", self.port, &Passthrough)
+            .await
+            .unwrap();
+        let srtp = Arc::new(FakeSrtp::default());
+        let dtls = Arc::new(FakeDtls::default());
+        let client = Client::new(Driver::start_tls(transport))
+            .with_media_encryption(encryption, offers, srtp.clone(), Some(dtls))
             .unwrap();
         (client, srtp)
     }
@@ -302,6 +474,27 @@ impl Server {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Where the client says, in the last offer that it made, that it receives `kind`; waits until
+    /// that has been answered with 200 and acknowledged.
+    pub async fn answered_offer(&self, kind: &str) -> SocketAddr {
+        while self.requests(Method::Ack).is_empty() || !self.is_settled() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let offer = self.requests(Method::Invite).pop().unwrap();
+        let offer = String::from_utf8(offer.body.to_vec()).unwrap();
+        SocketAddr::from(([127, 0, 0, 1], port_of(&offer, kind)))
+    }
+
+    /// Whether the last INVITE has its ACK.
+    fn is_settled(&self) -> bool {
+        let number = |r: &Request| {
+            let cseq = r.headers.get("CSeq").unwrap();
+            cseq.split(' ').next().unwrap().to_string()
+        };
+        let last = |method| self.requests(method).last().map(number);
+        last(Method::Invite) == last(Method::Ack)
     }
 
     /// The final answer to the server's own INVITE.

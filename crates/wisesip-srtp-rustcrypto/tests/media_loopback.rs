@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 use wisesip_core::{
     AudioSink, AudioSource, AudioSourceSpec, MediaHandle, MediaSession, SrtpProvider, SrtpSuite,
 };
-use wisesip_sdp::{AudioFormat, CryptoSuite, Direction, Negotiated, NegotiatedCrypto};
+use wisesip_sdp::{AgreedKeys, AudioFormat, CryptoSuite, Direction, Negotiated, NegotiatedCrypto};
 use wisesip_srtp_rustcrypto::RustCryptoSrtp;
 
 fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> Negotiated {
@@ -18,7 +18,7 @@ fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> Negotiated {
         remote,
         direction: Direction::SendRecv,
         event_payload_type: None,
-        crypto,
+        crypto: crypto.map(AgreedKeys::Sdes),
     }
 }
 

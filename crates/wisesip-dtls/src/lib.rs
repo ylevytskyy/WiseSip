@@ -1,6 +1,7 @@
 //! The DTLS 1.2 handshake of DTLS-SRTP (RFC 5764) on OpenSSL, behind the Core's
 //! [`DtlsProvider`]. Nothing here prints key material.
 
+use foreign_types::ForeignTypeRef;
 use openssl::{
     asn1::Asn1Time,
     bn::{BigNum, MsbOption},
@@ -17,12 +18,14 @@ use openssl::{
     x509::{X509, X509NameBuilder, X509Ref},
 };
 use std::{
+    ffi::{c_uint, c_void},
     fmt,
     io::{self, Read, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 use wisesip_core::{
     SrtpSuite,
@@ -88,7 +91,7 @@ impl OpensslDtls {
         context.set_max_proto_version(Some(SslVersion::DTLS1_2))?;
         context.set_cipher_list(CIPHERS)?;
         context.set_tlsext_use_srtp(SRTP_PROFILES)?;
-        // Each call has a full handshake of its own, and one only.
+        // Every handshake is a full one: no session goes on in another.
         context.set_session_cache_mode(SslSessionCacheMode::OFF);
         context.set_options(
             SslOptions::NO_TICKET | SslOptions::NO_RENEGOTIATION | SslOptions::NO_QUERY_MTU,
@@ -101,6 +104,34 @@ impl OpensslDtls {
             fingerprint: fingerprint_of(&cert)?,
         })
     }
+}
+
+/// How long to wait for an answer before a flight is sent again, in microseconds: the first time,
+/// and at most. RFC 6347 section 4.2.4.1 has 1 s and 60 s, and leaves less to applications that
+/// cannot wait: here media does. OpenSSL gives up at the 13th time, more than 10 s after the first.
+const FIRST_WAIT: c_uint = 100_000;
+const LONGEST_WAIT: c_uint = 1_000_000;
+
+/// The wait after one of `last` microseconds, or the first one after 0.
+extern "C" fn next_wait(_: *mut c_void, last: c_uint) -> c_uint {
+    match last {
+        0 => FIRST_WAIT,
+        last => last.saturating_mul(2).min(LONGEST_WAIT),
+    }
+}
+
+/// Set the retransmission timer, for which the `openssl` crate has no function.
+fn say_again_soon(ssl: &SslRef) {
+    unsafe extern "C" {
+        // ssl.h; the callback takes the `SSL *`, which ours ignores.
+        fn DTLS_set_timer_cb(
+            ssl: *mut c_void,
+            callback: Option<extern "C" fn(*mut c_void, c_uint) -> c_uint>,
+        );
+    }
+    // SAFETY: the pointer is of a live SSL made with the DTLS method, and OpenSSL only stores the
+    // callback, a function that touches nothing but its number.
+    unsafe { DTLS_set_timer_cb(ssl.as_ptr().cast(), Some(next_wait)) }
 }
 
 fn fingerprint_of(cert: &X509Ref) -> Result<Fingerprint, ErrorStack> {
@@ -119,32 +150,7 @@ impl DtlsProvider for OpensslDtls {
     }
 
     fn handshake(&self, role: DtlsRole, peer: &Fingerprint) -> io::Result<Box<dyn DtlsHandshake>> {
-        let mut ssl = Ssl::new(&self.context)?;
-        ssl.set_mtu(MTU)?;
-        match role {
-            DtlsRole::Client => ssl.set_connect_state(),
-            DtlsRole::Server => ssl.set_accept_state(),
-        }
-        // The fingerprint alone says who the far end is (RFC 5763 section 5): not who signed the
-        // certificate, nor its name or dates. Refused here, the far end gets an alert.
-        let announced = *peer;
-        let stranger = Arc::new(AtomicBool::new(false));
-        let found_stranger = stranger.clone();
-        ssl.set_verify_callback(
-            SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
-            move |_, chain| {
-                let good = chain.error_depth() > 0 || is_the_one(chain.current_cert(), &announced);
-                found_stranger.fetch_or(!good, Ordering::Relaxed);
-                good
-            },
-        );
-        Ok(Box::new(Handshake {
-            stream: SslStream::new(ssl, Wire::default())?,
-            role,
-            peer: *peer,
-            stranger,
-            stage: Stage::Running,
-        }))
+        Ok(Box::new(Handshake::new(&self.context, role, peer)?))
     }
 }
 
@@ -190,9 +196,127 @@ struct Handshake {
     /// The far end has shown another certificate.
     stranger: Arc<AtomicBool>,
     stage: Stage,
+    context: SslContext,
+    /// What tells the hello that we answered, as the server, from another.
+    hello: Option<[u8; 32]>,
+    /// The handshakes that hellos have begun after this one was done, the newest last. The first
+    /// that gives keys takes the place of this one, and until then nothing changes: anyone can
+    /// send a hello, and only the far end can finish what it began.
+    next: Vec<Handshake>,
+    /// How often the far end may still begin anew.
+    anew: u32,
+    /// A hello that came while it might not, and when: the re-INVITE that allows it may be just
+    /// behind.
+    early: Option<(Instant, Vec<u8>)>,
+}
+
+/// How long a hello waits for that. After it, the far end has said it again.
+const EARLY: Duration = Duration::from_secs(1);
+
+/// How many new handshakes may be under way beside one that is done.
+const MOST_ANEW: usize = 4;
+
+/// The random of the ClientHello that `datagram` begins with, in the clear. The same hello sent
+/// again has the same.
+fn hello_random(datagram: &[u8]) -> Option<[u8; 32]> {
+    // After 13 bytes of record header and 12 of handshake header there are 2 of the version.
+    let is_hello = datagram.first() == Some(&22)
+        && datagram.get(3..5) == Some(&[0, 0])
+        && datagram.get(13) == Some(&1)
+        && datagram.get(19..22) == Some(&[0, 0, 0]);
+    let random = datagram.get(27..59).filter(|_| is_hello)?;
+    random.try_into().ok()
 }
 
 impl Handshake {
+    fn new(context: &SslContext, role: DtlsRole, peer: &Fingerprint) -> io::Result<Handshake> {
+        let mut ssl = Ssl::new(context)?;
+        ssl.set_mtu(MTU)?;
+        say_again_soon(&ssl);
+        match role {
+            DtlsRole::Client => ssl.set_connect_state(),
+            DtlsRole::Server => ssl.set_accept_state(),
+        }
+        // The fingerprint alone says who the far end is (RFC 5763 section 5): not who signed the
+        // certificate, nor its name or dates. Refused here, the far end gets an alert.
+        let announced = *peer;
+        let stranger = Arc::new(AtomicBool::new(false));
+        let found_stranger = stranger.clone();
+        ssl.set_verify_callback(
+            SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+            move |_, chain| {
+                let good = chain.error_depth() > 0 || is_the_one(chain.current_cert(), &announced);
+                found_stranger.fetch_or(!good, Ordering::Relaxed);
+                good
+            },
+        );
+        Ok(Handshake {
+            stream: SslStream::new(ssl, Wire::default())?,
+            context: context.clone(),
+            role,
+            peer: *peer,
+            stranger,
+            stage: Stage::Running,
+            hello: None,
+            next: Vec::new(),
+            anew: 0,
+            early: None,
+        })
+    }
+
+    /// Take `datagram` as one of a far end that begins, or has begun, anew. None if it has not.
+    fn step_anew(&mut self, datagram: Option<&[u8]>) -> Option<DtlsStep> {
+        let early = self.early.take_if(|_| self.anew > 0 && datagram.is_none());
+        let early = early.filter(|(came, _)| came.elapsed() < EARLY);
+        let datagram = datagram.or(early.as_ref().map(|(_, hello)| &hello[..]));
+        let random = datagram.and_then(hello_random);
+        let known = random == self.hello || self.next.iter().any(|next| next.hello == random);
+        if random.is_some() && !known {
+            if self.anew == 0 {
+                self.early = datagram.map(|hello| (Instant::now(), hello.to_vec()));
+                return Some(DtlsStep::default());
+            }
+            let next = Handshake::new(&self.context, self.role, &self.peer).ok()?;
+            if self.next.len() == MOST_ANEW {
+                self.next.remove(0);
+            }
+            self.next.push(next);
+        }
+        let newest = self.next.len().checked_sub(1)?;
+        let (mut outgoing, mut last_words) = (Vec::new(), Vec::new());
+        for (n, mut next) in std::mem::take(&mut self.next).into_iter().enumerate() {
+            // A hello is for the one that it began, and the rest does not say which it is for. Only
+            // the newest says things again unasked: two at once would confuse the far end.
+            let for_it = random.is_none() || next.hello == random || next.hello.is_none();
+            let datagram = datagram.filter(|_| for_it);
+            if datagram.is_none() && n < newest {
+                self.next.push(next);
+                continue;
+            }
+            let step = next.step(datagram);
+            match step.outcome {
+                Some(Ok(_)) => {
+                    next.anew = self.anew - 1;
+                    *self = next;
+                    return Some(step);
+                }
+                Some(Err(_)) => last_words = step.outgoing,
+                None => {
+                    outgoing.extend(step.outgoing);
+                    self.next.push(next);
+                }
+            }
+        }
+        // An alert would end the others too.
+        if self.next.is_empty() {
+            outgoing = last_words;
+        }
+        Some(DtlsStep {
+            outgoing,
+            outcome: None,
+        })
+    }
+
     /// The keys, once the handshake is through.
     fn keys(&self) -> Result<DtlsKeys, DtlsError> {
         let ssl: &SslRef = self.stream.ssl();
@@ -221,10 +345,22 @@ impl Handshake {
 }
 
 impl DtlsHandshake for Handshake {
+    fn may_begin_anew(&mut self) {
+        self.anew += 1;
+    }
+
     fn step(&mut self, datagram: Option<&[u8]>) -> DtlsStep {
         // Only what is DTLS by its first byte (RFC 7983). OpenSSL would take an empty datagram for the
         // end of the connection, and give up on media that reads as a record of an unknown type.
         let datagram = datagram.filter(|d| d.first().is_some_and(|b| (20..=63).contains(b)));
+        if self.role == DtlsRole::Server {
+            if self.stage == Stage::Done
+                && let Some(step) = self.step_anew(datagram)
+            {
+                return step;
+            }
+            self.hello = self.hello.or(datagram.and_then(hello_random));
+        }
         self.stream.get_mut().incoming = datagram.map(<[u8]>::to_vec);
         let outcome = match self.stage {
             // OpenSSL looks at its retransmission timer on each call.

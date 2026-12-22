@@ -217,6 +217,43 @@ fn any_datagram_may_be_lost() {
     });
 }
 
+/// Media waits for the handshake: a flight is sent again after 100 ms, 200 ms and so on, at most a
+/// second apart, and for as long as a call waits for its keys.
+#[test]
+fn what_is_lost_is_sent_again_soon_and_often() {
+    let (a, b) = (OpensslDtls::new().unwrap(), OpensslDtls::new().unwrap());
+    let (mut client, mut server) = pair(&a, &b);
+    let hello = client.step(None).outgoing;
+    let began = Instant::now();
+    let answer = server.step(Some(&hello[0])).outgoing;
+    assert!(!answer.is_empty());
+    let mut at = [Vec::new(), Vec::new()];
+    while began.elapsed() < Duration::from_millis(9500) {
+        for (end, at) in [&mut client, &mut server].into_iter().zip(&mut at) {
+            let step = end.step(None);
+            assert!(step.outcome.is_none(), "gave up after {at:?}");
+            if !step.outgoing.is_empty() {
+                at.push(began.elapsed().as_millis() as u64);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for at in at {
+        assert!(at.len() >= 11, "{at:?}");
+        let mut last = 0;
+        for (n, at) in at.into_iter().enumerate() {
+            let due = [100, 200, 400, 800].get(n).copied().unwrap_or(1000);
+            // OpenSSL takes the last 15 ms of a wait for passed. A busy machine is late.
+            let waited = at - last;
+            assert!(
+                (due - 20..due + 150).contains(&waited),
+                "{n}: {waited} ms, not {due}"
+            );
+            last = at;
+        }
+    }
+}
+
 #[test]
 fn repeated_datagrams_do_no_harm() {
     let (a, b) = (OpensslDtls::new().unwrap(), OpensslDtls::new().unwrap());
@@ -238,6 +275,107 @@ fn feed(
         *outcome = outcome.take().or(step.outcome);
     }
     flight
+}
+
+/// Pass datagrams between the ends in memory until neither has any; `hello` goes
+/// to the server first. Returns the outcomes told on the way.
+fn exchange(
+    client: &mut dyn DtlsHandshake,
+    server: &mut dyn DtlsHandshake,
+    hello: Vec<Vec<u8>>,
+) -> (Option<Outcome>, Option<Outcome>) {
+    let (mut at_client, mut at_server) = (None, None);
+    let mut to_server = hello;
+    for _ in 0..6 {
+        let to_client = feed(server, to_server, &mut at_server);
+        to_server = feed(client, to_client, &mut at_client);
+    }
+    (at_client, at_server)
+}
+
+/// A far end that has lost its association, as Asterisk has after each re-INVITE, begins another
+/// on the same ports: it gets new keys, as often as it may (RFC 6347 section 4.2.8). A hello that
+/// comes just before it may is answered as soon as it may.
+#[test]
+fn a_far_end_that_begins_anew_gets_new_keys() {
+    let (a, b) = (OpensslDtls::new().unwrap(), OpensslDtls::new().unwrap());
+    let (mut client, mut server) = pair(&a, &b);
+    let hello = client.step(None).outgoing;
+    let (at_client, at_server) = exchange(&mut *client, &mut *server, hello.clone());
+    let mut seen = vec![assert_agree(at_client, at_server)];
+    for _ in 0..2 {
+        // The first hello again is no new one.
+        assert!(server.step(Some(&hello[0])).outcome.is_none());
+        let (mut client, _) = pair(&a, &b);
+        // One that is given up for the next, on the way. It comes too early.
+        let (mut given_up, _) = pair(&a, &b);
+        let step = server.step(Some(&given_up.step(None).outgoing[0]));
+        assert!(step.outgoing.is_empty() && step.outcome.is_none());
+        assert!(server.step(None).outgoing.is_empty());
+        server.may_begin_anew();
+        let step = server.step(None);
+        assert!(!step.outgoing.is_empty() && step.outcome.is_none());
+        let hello = client.step(None).outgoing;
+        let (at_client, at_server) = exchange(&mut *client, &mut *server, hello);
+        let keys = assert_agree(at_client, at_server);
+        assert!(!seen.contains(&keys), "new keys");
+        seen.push(keys);
+    }
+}
+
+/// Whoever else begins anew gets no keys, and what was agreed stays: no outcome is told.
+#[test]
+fn a_stranger_that_begins_anew_changes_nothing() {
+    let (a, b, c) = (
+        OpensslDtls::new().unwrap(),
+        OpensslDtls::new().unwrap(),
+        OpensslDtls::new().unwrap(),
+    );
+    let (mut client, mut server) = pair(&a, &b);
+    let hello = client.step(None).outgoing;
+    let (at_client, at_server) = exchange(&mut *client, &mut *server, hello);
+    assert_agree(at_client, at_server);
+    server.may_begin_anew();
+    let (mut stranger, _) = pair(&c, &b);
+    let hello = stranger.step(None).outgoing;
+    let (at_stranger, at_server) = exchange(&mut *stranger, &mut *server, hello);
+    assert!(at_server.is_none(), "told of a stranger");
+    assert!(!matches!(at_stranger, Some(Ok(_))));
+    // The far end itself can still begin anew after it.
+    let (mut client, _) = pair(&a, &b);
+    let hello = client.step(None).outgoing;
+    let (at_client, at_server) = exchange(&mut *client, &mut *server, hello);
+    assert_agree(at_client, at_server);
+}
+
+/// Nor does a stranger's hello, or a few, end what the far end has begun meanwhile.
+#[test]
+fn a_stranger_does_not_end_a_new_handshake_that_is_under_way() {
+    let (a, b, c) = (
+        OpensslDtls::new().unwrap(),
+        OpensslDtls::new().unwrap(),
+        OpensslDtls::new().unwrap(),
+    );
+    let (mut client, mut server) = pair(&a, &b);
+    let hello = client.step(None).outgoing;
+    let (at_client, at_server) = exchange(&mut *client, &mut *server, hello);
+    assert_agree(at_client, at_server);
+
+    server.may_begin_anew();
+    let (mut client, _) = pair(&a, &b);
+    let mut to_client = server.step(Some(&client.step(None).outgoing[0])).outgoing;
+    for _ in 0..3 {
+        let (mut stranger, _) = pair(&c, &b);
+        let step = server.step(Some(&stranger.step(None).outgoing[0]));
+        assert!(step.outcome.is_none());
+        // The far end gets the answers to the stranger too.
+        to_client.extend(step.outgoing);
+    }
+    let (mut at_client, mut at_server) = (None, None);
+    let to_server = feed(&mut *client, to_client, &mut at_client);
+    let to_client = feed(&mut *server, to_server, &mut at_server);
+    feed(&mut *client, to_client, &mut at_client);
+    assert_agree(at_client, at_server);
 }
 
 /// Media may come before the handshake is over, and anyone can send to the port.

@@ -25,7 +25,8 @@ pub(crate) struct EncryptionArgs {
     /// SRTP when the far end can, else plain RTP. Both need `--transport tls`.
     #[arg(long, value_enum, default_value_t)]
     media_encryption: MediaEncryptionArg,
-    /// How the SRTP keys are agreed: in the SDP (`sdes`), or by DTLS (not supported yet).
+    /// How our offers ask to agree on the SRTP keys: in the SDP (`sdes`), or by a DTLS handshake
+    /// on the media path (`dtls`). Offers of the far end are answered either way.
     #[arg(long, value_enum, default_value_t)]
     key_exchange: KeyExchangeArg,
     /// For tests: write a line to this file for every RTP packet, before encryption and after
@@ -38,7 +39,7 @@ impl EncryptionArgs {
     #[cfg(feature = "srtp")]
     pub(crate) fn apply(self, client: Client) -> Result<Client, String> {
         use std::sync::Arc;
-        use wisesip_core::{KeyExchange, MediaEncryption, SrtpProvider};
+        use wisesip_core::{DtlsProvider, KeyExchange, MediaEncryption, SrtpProvider};
         let encryption = match self.media_encryption {
             MediaEncryptionArg::Off => MediaEncryption::Off,
             MediaEncryptionArg::Optional => MediaEncryption::Optional,
@@ -54,8 +55,17 @@ impl EncryptionArgs {
             ),
             None => Arc::new(wisesip_srtp_rustcrypto::RustCryptoSrtp),
         };
+        #[cfg(feature = "dtls")]
+        let dtls: Option<Arc<dyn DtlsProvider>> = match encryption {
+            MediaEncryption::Off => None,
+            _ => Some(Arc::new(
+                wisesip_dtls::OpensslDtls::new().map_err(|e| format!("DTLS: {e}"))?,
+            )),
+        };
+        #[cfg(not(feature = "dtls"))]
+        let dtls: Option<Arc<dyn DtlsProvider>> = None;
         client
-            .with_media_encryption(encryption, key_exchange, provider)
+            .with_media_encryption(encryption, key_exchange, provider, dtls)
             .map_err(|e| e.to_string())
     }
 

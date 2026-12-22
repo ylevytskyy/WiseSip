@@ -28,6 +28,7 @@ fn ours(optional: Option<bool>) -> (LocalAudio, LocalVideo) {
         crypto: optional.map(|optional| LocalKey {
             key: key(1),
             optional,
+            dtls: None,
         }),
     };
     let video = LocalVideo {

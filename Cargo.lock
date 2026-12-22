@@ -2065,6 +2065,7 @@ dependencies = [
  "wisesip-audio",
  "wisesip-core",
  "wisesip-crypto",
+ "wisesip-dtls",
  "wisesip-e2e-vodozemac",
  "wisesip-sip",
  "wisesip-srtp-rustcrypto",
@@ -2098,6 +2099,7 @@ dependencies = [
 name = "wisesip-dtls"
 version = "0.0.0"
 dependencies = [
+ "foreign-types",
  "openssl",
  "wisesip-core",
  "wisesip-srtp-rustcrypto",

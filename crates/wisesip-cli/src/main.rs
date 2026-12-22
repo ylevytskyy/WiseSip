@@ -780,7 +780,10 @@ fn call_failed(error: CallError) -> ExitCode {
 fn exit_for_ending(reason: EndReason) -> ExitCode {
     match reason {
         EndReason::LocalBye | EndReason::RemoteBye => ExitCode::SUCCESS,
-        EndReason::NoAck | EndReason::MediaTimeout | EndReason::SessionExpired => ExitCode::FAILURE,
+        EndReason::NoAck
+        | EndReason::MediaTimeout
+        | EndReason::SessionExpired
+        | EndReason::NoMediaKeys => ExitCode::FAILURE,
     }
 }
 

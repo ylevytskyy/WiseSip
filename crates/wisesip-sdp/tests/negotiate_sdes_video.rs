@@ -1,7 +1,7 @@
 //! SDES keys on the video line (RFC 4568): its own key, and never plain video beside encrypted
 //! audio or the other way round.
 use wisesip_sdp::{
-    AudioFormat, CryptoSuite, Direction, InlineKey, LocalAudio, LocalKey, LocalVideo,
+    AgreedKeys, AudioFormat, CryptoSuite, Direction, InlineKey, LocalAudio, LocalKey, LocalVideo,
     NegotiatedCrypto, SessionDescription, accept_call_answer, agreed_offer, answer_call,
     answer_call_limited, call_offer, parse, reoffer,
 };
@@ -37,6 +37,7 @@ fn audio(crypto: Option<InlineKey>) -> LocalAudio {
         crypto: crypto.map(|key| LocalKey {
             key,
             optional: false,
+            dtls: None,
         }),
     }
 }
@@ -135,8 +136,14 @@ fn the_video_answer_repeats_tag_and_suite_with_our_video_key() {
             local: filled(1),
             remote: filled(2),
         };
-        assert_eq!(agreed.video.unwrap().crypto, Some(expected));
-        assert_eq!(agreed.audio.crypto.unwrap().local, counting(0));
+        assert_eq!(
+            agreed.video.unwrap().crypto,
+            Some(AgreedKeys::Sdes(expected))
+        );
+        let Some(AgreedKeys::Sdes(audio)) = agreed.audio.crypto else {
+            panic!("no SDES keys");
+        };
+        assert_eq!(audio.local, counting(0));
     }
 }
 
@@ -179,7 +186,9 @@ fn the_answer_to_our_offer_gives_the_video_keys_or_no_video() {
     let offer = call_offer(&audio, &video);
     let good = theirs(good_audio(), ("RTP/SAVP", crypto(1, S80, PEER_VIDEO)), &[]);
     let agreed = accept_call_answer(&offer, &good).unwrap();
-    let keys = agreed.video.unwrap().crypto.unwrap();
+    let Some(AgreedKeys::Sdes(keys)) = agreed.video.unwrap().crypto else {
+        panic!("no SDES keys");
+    };
     assert_eq!((keys.local, keys.remote), (filled(1), filled(2)));
 
     for line in [

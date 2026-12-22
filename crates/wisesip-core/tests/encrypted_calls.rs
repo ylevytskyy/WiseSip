@@ -36,6 +36,7 @@ async fn encryption_without_tls_is_refused_at_setup() {
         MediaEncryption::Optional,
         KeyExchange::Sdes,
         Arc::new(FakeSrtp::default()),
+        None,
     );
     assert_eq!(optional.unwrap_err(), MediaEncryptionError::NeedsTls);
     // Off is what every client is.
@@ -43,18 +44,19 @@ async fn encryption_without_tls_is_refused_at_setup() {
         MediaEncryption::Off,
         KeyExchange::Sdes,
         Arc::new(FakeSrtp::default()),
+        None,
     );
     assert!(off.is_ok());
 }
 
 #[tokio::test]
-async fn dtls_is_refused_by_name() {
+async fn dtls_without_an_implementation_is_refused_by_name() {
     let server = server(None, None).await;
     let transport = TlsTransport::connect_host("127.0.0.1", server.port, &Passthrough)
         .await
         .unwrap();
     let error = required(Client::new(Driver::start_tls(transport)), KeyExchange::Dtls).unwrap_err();
-    assert_eq!(error.to_string(), "DTLS-SRTP not supported yet");
+    assert_eq!(error.to_string(), "no DTLS provider for DTLS-SRTP");
 }
 
 #[tokio::test]
