@@ -1,336 +1,20 @@
 //! What a client that requires media encryption offers, takes and refuses, against a scripted
-//! server. The SRTP provider here is a double: the real one is tested in its own crate.
+//! server.
 
-use bytes::Bytes;
-use std::{
-    future::Future,
-    io,
-    net::SocketAddr,
-    pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
-    },
-    time::Duration,
-};
+mod scripted;
+
+use scripted::*;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, UdpSocket},
     sync::mpsc,
 };
 use wisesip_core::{
-    Account, AudioSinkSpec, AudioSourceSpec, CallError, CallOptions, Client, Driver, EndReason,
-    KeyExchange, ListenOptions, MediaEncryption, MediaEncryptionError, SrtpError, SrtpKeys,
-    SrtpProvider, SrtpSession, SrtpSuite, TcpTransport, TlsError, TlsProvider, TlsStream,
-    TlsTransport, Transport, UdpTransport, VideoOptions, VideoSource,
+    CallError, CallOptions, Client, Driver, EndReason, KeyExchange, MediaEncryption,
+    MediaEncryptionError, TcpTransport, TlsTransport, UdpTransport,
 };
 use wisesip_sdp::NegotiateError;
-use wisesip_sip::{
-    Headers, Method, Request, Response, SipMessage, Uri, framing::StreamFramer, parse,
-};
-
-const PEER_KEY: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+";
-
-struct Passthrough;
-impl TlsProvider for Passthrough {
-    fn connect(
-        &self,
-        _server_name: &str,
-        tcp: TcpStream,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn TlsStream>, TlsError>> + Send>> {
-        Box::pin(async move { Ok(Box::new(tcp) as Box<dyn TlsStream>) })
-    }
-}
-
-/// Key n of a client is n sixteen times, then n + 100 fourteen times. Packets go out as they
-/// are, and none that comes in is authentic.
-#[derive(Default)]
-struct FakeSrtp(AtomicU8);
-/// Keys 1 and 2 as `base64` prints them.
-const OUR_KEYS: [&str; 2] = [
-    "AQEBAQEBAQEBAQEBAQEBAWVlZWVlZWVlZWVlZWVl",
-    "AgICAgICAgICAgICAgICAmZmZmZmZmZmZmZmZmZm",
-];
-struct Through;
-impl SrtpProvider for FakeSrtp {
-    fn session(&self, _keys: &SrtpKeys) -> Box<dyn SrtpSession> {
-        Box::new(Through)
-    }
-    fn generate_keys(&self, suite: SrtpSuite) -> io::Result<SrtpKeys> {
-        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(SrtpKeys {
-            suite,
-            master_key: [n; 16],
-            master_salt: [n + 100; 14],
-        })
-    }
-}
-impl SrtpSession for Through {
-    fn protect_rtp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
-        Ok(())
-    }
-    fn unprotect_rtp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
-        Err(SrtpError::AuthFailed)
-    }
-    fn protect_rtcp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
-        Ok(())
-    }
-    fn unprotect_rtcp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
-        Err(SrtpError::AuthFailed)
-    }
-}
-
-fn required(client: Client, key_exchange: KeyExchange) -> Result<Client, MediaEncryptionError> {
-    client.with_media_encryption(
-        MediaEncryption::Required,
-        key_exchange,
-        Arc::new(FakeSrtp::default()),
-    )
-}
-
-/// The server's side: it registers anyone, answers an INVITE with `answer`, and sends an INVITE
-/// with `offer` once a client has registered.
-struct Server {
-    port: u16,
-    seen: Arc<Mutex<Vec<SipMessage>>>,
-    /// Where the descriptions of the server say that it receives RTP.
-    media: UdpSocket,
-    /// What is put in here goes to the client.
-    send: mpsc::UnboundedSender<Vec<u8>>,
-}
-
-fn description(port: u16, media: &[&str]) -> String {
-    let mut text =
-        String::from("v=0\r\no=- 5 5 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n");
-    for line in media {
-        text.push_str(&line.replace("PORT", &port.to_string()));
-        text.push_str("\r\n");
-    }
-    text
-}
-
-async fn server(answer: Option<&[&str]>, offer: Option<&[&str]>) -> Server {
-    let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let media_port = media.local_addr().unwrap().port();
-    let answer = answer.map(|lines| description(media_port, lines));
-    let offer = offer.map(|lines| description(media_port, lines));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
-    let (send, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut framer = StreamFramer::new(1 << 20);
-        let mut buf = [0u8; 4096];
-        loop {
-            while let Some(message) = framer.next_message() {
-                let message = parse(&message.unwrap()).unwrap();
-                log.lock().unwrap().push(message.clone());
-                let SipMessage::Request(request) = message else {
-                    continue;
-                };
-                if request.method == Method::Ack {
-                    continue;
-                }
-                let mut ok = Response::for_request(&request, 200, "OK");
-                match (&request.method, &answer) {
-                    (Method::Register, _) => ok.headers.push("Expires", "300"),
-                    (Method::Invite, Some(answer)) => {
-                        ok.headers.push(
-                            "Contact",
-                            format!("<sip:1003@127.0.0.1:{port};transport=tls>"),
-                        );
-                        ok.headers.push("Content-Type", "application/sdp");
-                        let mut headers = Headers::new();
-                        for (name, value) in
-                            ok.headers.iter().filter(|(n, _)| *n != "Content-Length")
-                        {
-                            headers.push(name, value);
-                        }
-                        headers.push("Content-Length", answer.len().to_string());
-                        ok.headers = headers;
-                        ok.body = Bytes::from(answer.clone());
-                    }
-                    _ => {}
-                }
-                stream
-                    .write_all(&SipMessage::Response(ok).to_bytes())
-                    .await
-                    .unwrap();
-                if let (Method::Register, Some(offer)) = (&request.method, &offer) {
-                    stream.write_all(&invite(port, offer)).await.unwrap();
-                }
-            }
-            tokio::select! {
-                read = stream.read(&mut buf) => match read {
-                    Ok(n) if n > 0 => framer.push(&buf[..n]),
-                    _ => return,
-                },
-                Some(bytes) = to_send.recv() => stream.write_all(&bytes).await.unwrap(),
-            }
-        }
-    });
-    Server {
-        port,
-        seen,
-        media,
-        send,
-    }
-}
-
-fn invite(port: u16, offer: &str) -> Vec<u8> {
-    request(port, Method::Invite, 1, "<sip:1001@example.com>", offer)
-}
-
-/// A request of the server's call; `to` has the client's tag once there is one.
-fn request(port: u16, method: Method, cseq: u32, to: &str, body: &str) -> Vec<u8> {
-    let mut h = Headers::new();
-    h.push(
-        "Via",
-        format!("SIP/2.0/TLS 127.0.0.1:{port};branch=z9hG4bKsrv{cseq}{method:?}"),
-    );
-    h.push("From", "<sip:1003@example.com>;tag=abc");
-    h.push("To", to);
-    h.push("Call-ID", "invite-1@test");
-    h.push("CSeq", format!("{cseq} {}", method.as_str()));
-    h.push("Max-Forwards", "70");
-    h.push(
-        "Contact",
-        format!("<sip:1003@127.0.0.1:{port};transport=tls>"),
-    );
-    h.push("Content-Type", "application/sdp");
-    h.push("Content-Length", body.len().to_string());
-    SipMessage::Request(Request {
-        method,
-        uri: Uri::new("sip:1001@127.0.0.1"),
-        headers: h,
-        body: Bytes::from(body.to_string()),
-    })
-    .to_bytes()
-}
-
-impl Server {
-    fn account(&self) -> Account {
-        Account {
-            outbound_proxy: None,
-            user: "1001".into(),
-            password: "pw".into(),
-            domain: "127.0.0.1".into(),
-            port: self.port,
-            transport: Transport::Tls,
-        }
-    }
-
-    async fn client(&self) -> Client {
-        let transport = TlsTransport::connect_host("127.0.0.1", self.port, &Passthrough)
-            .await
-            .unwrap();
-        required(Client::new(Driver::start_tls(transport)), KeyExchange::Sdes).unwrap()
-    }
-
-    fn requests(&self, method: Method) -> Vec<Request> {
-        let seen = self.seen.lock().unwrap();
-        seen.iter()
-            .filter_map(|m| match m {
-                SipMessage::Request(r) if r.method == method => Some(r.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The final answer to the server's own INVITE.
-    async fn final_response(&self) -> Response {
-        self.final_response_to(1).await
-    }
-
-    async fn final_response_to(&self, cseq: u32) -> Response {
-        let cseq = format!("{cseq} INVITE");
-        for _ in 0..500 {
-            let found = self.seen.lock().unwrap().iter().find_map(|m| match m {
-                SipMessage::Response(r)
-                    if r.status >= 200 && r.headers.get("CSeq") == Some(cseq.as_str()) =>
-                {
-                    Some(r.clone())
-                }
-                _ => None,
-            });
-            if let Some(response) = found {
-                return response;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("no final response");
-    }
-
-    async fn heard_media(&self) -> bool {
-        let mut buf = [0u8; 2048];
-        let heard = self.media.recv_from(&mut buf);
-        tokio::time::timeout(Duration::from_millis(300), heard)
-            .await
-            .is_ok()
-    }
-}
-
-fn call_options() -> CallOptions {
-    CallOptions {
-        target: "1003".into(),
-        duration: Duration::from_millis(300),
-        audio_source: AudioSourceSpec::Tone(440),
-        audio_sink: AudioSinkSpec::Null,
-        media_timeout: Duration::ZERO,
-        dtmf: String::new(),
-        dtmf_at: Duration::ZERO,
-        hold_at: None,
-        hold_for: Duration::ZERO,
-        cancel_after: None,
-        answer_timeout: Duration::from_secs(5),
-        session_expires: None,
-    }
-}
-
-fn camera() -> VideoOptions {
-    VideoOptions {
-        source: VideoSource::Camera,
-        ..VideoOptions::default()
-    }
-}
-
-/// Answer the server's INVITE, taking video if that is offered.
-async fn listen(server: &Server) -> Response {
-    listen_while(server, server.final_response()).await
-}
-
-async fn listen_while<T>(server: &Server, script: impl Future<Output = T>) -> T {
-    let client = server.client().await;
-    let options = ListenOptions {
-        auto_answer: true,
-        answer_after: Duration::ZERO,
-        reject: None,
-        reject_after: Duration::ZERO,
-        max_calls: None,
-        audio_source: AudioSourceSpec::Tone(440),
-        audio_sink: AudioSinkSpec::Null,
-        media_timeout: Duration::ZERO,
-        dtmf: String::new(),
-        dtmf_at: Duration::ZERO,
-        hold_at: None,
-        hold_for: Duration::ZERO,
-        session_expires: None,
-    };
-    let (progress, _kept) = mpsc::unbounded_channel();
-    let listening = client.listen_with_video(
-        server.account(),
-        options,
-        camera(),
-        std::future::pending(),
-        progress,
-    );
-    tokio::select! {
-        ended = listening => panic!("stopped listening: {ended:?}"),
-        done = script => done,
-    }
-}
+use wisesip_sip::Method;
 
 #[tokio::test]
 async fn encryption_without_tls_is_refused_at_setup() {
@@ -348,6 +32,12 @@ async fn encryption_without_tls_is_refused_at_setup() {
             MediaEncryptionError::NeedsTls
         );
     }
+    let optional = udp().await.with_media_encryption(
+        MediaEncryption::Optional,
+        KeyExchange::Sdes,
+        Arc::new(FakeSrtp::default()),
+    );
+    assert_eq!(optional.unwrap_err(), MediaEncryptionError::NeedsTls);
     // Off is what every client is.
     let off = udp().await.with_media_encryption(
         MediaEncryption::Off,
@@ -466,10 +156,10 @@ async fn the_next_call_has_another_key_and_debug_shows_neither() {
     }
 }
 
-/// A re-INVITE in an encrypted call: the same keys are taken, and plain RTP, other keys and
-/// another suite are refused, which leaves the call as it was.
+/// A re-INVITE in an encrypted call: the same keys get ours again and new ones a new one of
+/// ours. Plain RTP, and the old key in another suite, are refused, which leaves the call as it was.
 #[tokio::test]
-async fn a_reinvite_keeps_the_keys_or_is_refused() {
+async fn srtp_reinvite_with_keys_is_taken_and_a_plain_one_is_refused() {
     let line = |suite: &str, key: &str| format!("a=crypto:1 {suite} inline:{key}");
     let (s80, s32) = ("AES_CM_128_HMAC_SHA1_80", "AES_CM_128_HMAC_SHA1_32");
     let same = line(s80, PEER_KEY);
@@ -483,14 +173,19 @@ async fn a_reinvite_keeps_the_keys_or_is_refused() {
             server.send.send(bytes).unwrap();
         };
         send(Method::Ack, 1, "");
-        let offers: [(&[&str], u16); 5] = [
-            (&["m=audio PORT RTP/AVP 0"], 488),
-            (&["m=audio PORT RTP/SAVP 0", &line(s80, OUR_KEYS[1])], 488),
-            (&["m=audio PORT RTP/SAVP 0", &line(s32, PEER_KEY)], 488),
-            (&["m=audio PORT RTP/SAVP 0", &same, "a=sendonly"], 200),
-            (&["m=audio PORT RTP/SAVP 0", &same], 200),
+        let new = key(9);
+        // The last field is which key of ours is in the answer; the second is the video's.
+        let offers: [(&[&str], u16, u8); 8] = [
+            (&["m=audio PORT RTP/AVP 0"], 488, 0),
+            (&["m=audio PORT RTP/SAVP 0", &line(s32, PEER_KEY)], 488, 0),
+            (&["m=audio PORT RTP/SAVP 0", &same, "a=sendonly"], 200, 1),
+            (&["m=audio PORT RTP/SAVP 0", &same], 200, 1),
+            (&["m=audio PORT RTP/SAVP 0", &line(s80, &new)], 200, 3),
+            (&["m=audio PORT RTP/SAVP 0", &line(s80, &new)], 200, 3),
+            (&["m=audio PORT RTP/SAVP 0", &line(s32, &new)], 488, 0),
+            (&["m=audio PORT RTP/SAVP 0", &line(s32, PEER_KEY)], 200, 4),
         ];
-        for (cseq, (offer, status)) in (2..).zip(offers) {
+        for (cseq, (offer, status, ours)) in (2..).zip(offers) {
             send(Method::Invite, cseq, &description(port, offer));
             let response = server.final_response_to(cseq).await;
             assert_eq!(response.status, status, "{offer:?}");
@@ -498,7 +193,8 @@ async fn a_reinvite_keeps_the_keys_or_is_refused() {
             if status == 200 {
                 let answer = String::from_utf8(response.body.to_vec()).unwrap();
                 assert!(answer.contains(" RTP/SAVP "), "{answer}");
-                assert!(answer.contains(OUR_KEYS[0]), "{answer}");
+                let ours = format!("inline:{}", our_key(ours));
+                assert!(answer.contains(&ours), "{offer:?}: {answer}");
             }
         }
     };
@@ -538,17 +234,10 @@ async fn unauthentic_packets_are_not_a_sign_of_life() {
     assert_eq!(report.reason, EndReason::MediaTimeout);
 }
 
-const H264: [&str; 2] = [
-    "a=rtpmap:96 H264/90000",
-    "a=fmtp:96 profile-level-id=42C01E;packetization-mode=1",
-];
-/// 30 bytes of 9, as `base64` prints them.
-const PEER_VIDEO_KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ";
-
-/// Encrypted video is taken with our second key, and a re-INVITE keeps the video's keys too:
-/// another key or suite for the video alone is refused, and the call goes on as it was.
+/// Encrypted video is taken with our second key, and a re-INVITE keeps the video's keys too.
+/// Keys of a kind we do not take, for the video alone, are refused, and the call goes on as it was.
 #[tokio::test]
-async fn encrypted_video_is_taken_and_a_reinvite_keeps_its_keys_or_is_refused() {
+async fn srtp_reinvite_keeps_encrypted_video_or_is_refused() {
     let line = |suite: &str, key: &str| format!("a=crypto:1 {suite} inline:{key}");
     let (s80, s32) = ("AES_CM_128_HMAC_SHA1_80", "AES_CM_128_HMAC_SHA1_32");
     let (s256, lifetime) = ("AES_256_CM_HMAC_SHA1_80", format!("{PEER_KEY}|2^20"));
@@ -585,7 +274,6 @@ async fn encrypted_video_is_taken_and_a_reinvite_keeps_its_keys_or_is_refused() 
         };
         send(Method::Ack, 1, "");
         let offers = [
-            (with_video(&line(s80, PEER_KEY), &[]), 488),
             (with_video(&line(s32, PEER_VIDEO_KEY), &[]), 488),
             (with_video(&line(s256, PEER_VIDEO_KEY), &[]), 488),
             (with_video(&line(s80, &lifetime), &[]), 488),

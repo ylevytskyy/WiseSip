@@ -514,6 +514,8 @@ pub(crate) enum MediaCommand {
     Direct {
         sending: bool,
         remote: Option<SocketAddr>,
+        /// The keys of an encrypted stream, changed or not.
+        keys: Option<NegotiatedCrypto>,
         applied: oneshot::Sender<Mark>,
     },
     /// Answer with the stream's counters as they are now.
@@ -566,15 +568,22 @@ impl MediaHandle {
         self.sent.load(Ordering::Acquire)
     }
 
-    /// Have the task send, or stop sending, from now on, to `remote` if given. Returns when the
+    /// Have the task send, or stop sending, from now on, to `remote` if given and with
+    /// `keys` if the stream is encrypted. Returns when the
     /// change has taken effect: a task told to stop has sent its last packet by then. `None`
     /// when the task is gone.
-    pub(crate) async fn direct(&self, sending: bool, remote: Option<SocketAddr>) -> Option<Mark> {
+    pub(crate) async fn direct(
+        &self,
+        sending: bool,
+        remote: Option<SocketAddr>,
+        keys: Option<NegotiatedCrypto>,
+    ) -> Option<Mark> {
         let (applied, done) = oneshot::channel();
         self.commands
             .send(MediaCommand::Direct {
                 sending,
                 remote,
+                keys,
                 applied,
             })
             .ok()?;
@@ -671,9 +680,13 @@ impl Run {
                             tracing::warn!("digits not sent: {e}");
                         }
                     }
-                    MediaCommand::Direct { sending, remote, applied } => {
+                    MediaCommand::Direct { sending, remote, keys, applied } => {
                         // A session refresh, or a hold, moves nothing: the lock stays.
-                        if remote.is_some_and(|new| new != self.remote) {
+                        let moved = remote.is_some_and(|new| new != self.remote);
+                        if let Some(keys) = keys {
+                            self.protection.rekey(&keys, moved);
+                        }
+                        if moved {
                             self.rtp_lock.release();
                             self.rtcp_lock.release();
                         }

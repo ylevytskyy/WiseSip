@@ -1,9 +1,9 @@
 //! SDES keys on the video line (RFC 4568): its own key, and never plain video beside encrypted
 //! audio or the other way round.
 use wisesip_sdp::{
-    AudioFormat, CryptoSuite, Direction, InlineKey, LocalAudio, LocalVideo, NegotiatedCrypto,
-    SessionDescription, accept_call_answer, agreed_offer, answer_call, answer_call_limited,
-    call_offer, parse, reoffer,
+    AudioFormat, CryptoSuite, Direction, InlineKey, LocalAudio, LocalKey, LocalVideo,
+    NegotiatedCrypto, SessionDescription, accept_call_answer, agreed_offer, answer_call,
+    answer_call_limited, call_offer, parse, reoffer,
 };
 
 const AUDIO: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd";
@@ -34,7 +34,10 @@ fn audio(crypto: Option<InlineKey>) -> LocalAudio {
         port: 40000,
         session_id: 77,
         formats: vec![AudioFormat::Pcmu],
-        crypto,
+        crypto: crypto.map(|key| LocalKey {
+            key,
+            optional: false,
+        }),
     }
 }
 
@@ -142,7 +145,7 @@ fn a_video_line_that_cannot_be_encrypted_is_declined() {
     let (audio, video) = secure();
     for line in [
         ("RTP/AVP", None),
-        ("RTP/AVP", crypto(1, S80, PEER_VIDEO)),
+        ("RTP/AVP", crypto(1, "AES_CM_256_HMAC_SHA1_80", PEER_VIDEO)),
         ("RTP/SAVP", None),
         ("RTP/SAVP", crypto(1, "AES_CM_256_HMAC_SHA1_80", PEER_VIDEO)),
         ("RTP/SAVP", crypto(1, S80, &format!("{PEER_VIDEO}|2^20"))),

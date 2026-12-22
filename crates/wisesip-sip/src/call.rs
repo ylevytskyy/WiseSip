@@ -370,6 +370,8 @@ struct Caller {
     timer: Option<SessionTimerConfig>,
     /// A 422 has been answered by a new INVITE; a second one is final.
     retried_too_small: bool,
+    /// What to offer when the first offer gets a 488; `None` once it has been.
+    fallback: Option<Body>,
 }
 
 impl Caller {
@@ -507,6 +509,7 @@ impl Call {
             held_via: None,
             timer,
             retried_too_small: false,
+            fallback: None,
         };
         let invite = caller.build_invite();
         let call = Call {
@@ -517,6 +520,14 @@ impl Call {
             session: Session::new(timer),
         };
         Ok((call, invite))
+    }
+
+    /// Offer `offer` instead, in one new INVITE of this call, if the far end finds the first offer
+    /// not acceptable (488). For an outgoing call that is not answered yet.
+    pub fn offer_after_488(&mut self, offer: Bytes) {
+        if let (Role::Caller(caller), State::Inviting) = (&mut self.role, &self.state) {
+            caller.fallback = Some(offer.into());
+        }
     }
 
     /// Take an incoming INVITE, with RFC 3261 default timers on an unreliable transport.
@@ -882,6 +893,12 @@ impl Call {
                 match caller.authorize(response) {
                     Ok(request) => CallEvent::Send(request),
                     Err(reason) => self.fail(response, reason),
+                }
+            }
+            (State::Inviting, 488) if caller.left_by.is_none() && caller.fallback.is_some() => {
+                match caller.retry_with_fallback() {
+                    Some(request) => CallEvent::Send(request),
+                    None => self.fail(response, None),
                 }
             }
             (State::Inviting, 422) => match caller.retry_too_small(response) {
@@ -1445,6 +1462,14 @@ impl Caller {
         timer.min_se = timer.min_se.max(min_se);
         timer.interval = min_se.max(timer.min_se);
         self.authenticated = false;
+        Some(self.build_invite())
+    }
+
+    /// The INVITE with the other offer, once. The server may challenge it anew.
+    fn retry_with_fallback(&mut self) -> Option<Request> {
+        self.offer = self.fallback.take()?;
+        self.authenticated = false;
+        self.provisional = false;
         Some(self.build_invite())
     }
 

@@ -240,6 +240,8 @@ pub struct SrtpContext {
     rtp_sent: HashMap<u32, u64>,
     /// Receiver: the SRTP replay window, per SSRC.
     rtp_received: HashMap<u32, ReplayWindow>,
+    /// Receiver: the highest SRTP index per SSRC under the keys before these.
+    rtp_before: HashMap<u32, u64>,
     /// Sender: the next SRTCP index, per SSRC.
     rtcp_next: HashMap<u32, u32>,
     /// The SRTCP index a new sending SSRC starts from.
@@ -264,6 +266,7 @@ impl SrtpContext {
             rtcp: Keyed::new(DerivedKeys::rtcp(keys)),
             rtp_sent: HashMap::new(),
             rtp_received: HashMap::new(),
+            rtp_before: HashMap::new(),
             rtcp_next: HashMap::new(),
             rtcp_first: 0,
             rtcp_received: HashMap::new(),
@@ -315,20 +318,29 @@ impl SrtpSession for SrtpContext {
         let header = rtp_header_len(&packet[..body])?;
         let seq = u16::from_be_bytes([packet[2], packet[3]]);
         let ssrc = be32(&packet[8..12]);
-        let window = self.rtp_received.get(&ssrc).copied();
-        let index = match window {
+        let authentic = |index: u64| {
+            let roc = (index >> 16) as u32;
+            let expected = self.rtp.tag(&[&packet[..body], &roc.to_be_bytes()]);
+            bool::from(expected[..tag_len].ct_eq(&packet[body..]))
+        };
+        let index = match self.rtp_received.get(&ssrc) {
             Some(w) => {
                 let index = estimate_index(w.top, seq)?;
                 w.check(index)?;
-                index
+                Some(index).filter(|index| authentic(*index))
             }
-            None => u64::from(seq),
+            // The first packet settles whether the sender's rollover counter went on or began again.
+            None => {
+                let before = self.rtp_before.get(&ssrc);
+                let went_on = before.and_then(|top| estimate_index(*top, seq).ok());
+                let began = Some(u64::from(seq)).filter(|began| went_on != Some(*began));
+                [went_on, began]
+                    .into_iter()
+                    .flatten()
+                    .find(|i| authentic(*i))
+            }
         };
-        let roc = (index >> 16) as u32;
-        let expected = self.rtp.tag(&[&packet[..body], &roc.to_be_bytes()]);
-        if !bool::from(expected[..tag_len].ct_eq(&packet[body..])) {
-            return Err(SrtpError::AuthFailed);
-        }
+        let index = index.ok_or(SrtpError::AuthFailed)?;
         packet.truncate(body);
         self.rtp.crypt(ssrc, index, &mut packet[header..]);
         self.rtp_received
@@ -339,6 +351,16 @@ impl SrtpSession for SrtpContext {
             })
             .accept(index);
         Ok(())
+    }
+
+    fn rekeyed(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
+        let mut next = SrtpContext::new(keys);
+        next.rtp_sent = self.rtp_sent.clone();
+        next.rtcp_next = self.rtcp_next.clone();
+        next.rtp_before = self.rtp_before.clone();
+        let heard = self.rtp_received.iter().map(|(ssrc, w)| (*ssrc, w.top));
+        next.rtp_before.extend(heard);
+        Box::new(next)
     }
 
     fn protect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {

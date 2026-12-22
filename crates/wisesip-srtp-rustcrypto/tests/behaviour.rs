@@ -285,3 +285,88 @@ fn a_late_packet_from_before_the_wrap_is_accepted() {
         }
     }
 }
+
+fn other_keys(suite: SrtpSuite) -> SrtpKeys {
+    SrtpKeys {
+        master_key: [0x3c; 16],
+        ..keys(suite)
+    }
+}
+
+/// A sender and a receiver whose packet numbers have wrapped once: the rollover counter is 1.
+fn wrapped(suite: SrtpSuite) -> (Box<dyn SrtpSession>, Box<dyn SrtpSession>) {
+    let (mut tx, mut rx) = pair(suite);
+    for seq in [65534, 65535, 0, 1] {
+        rx.unprotect_rtp(&mut protected_rtp(&mut tx, seq)).unwrap();
+        rx.unprotect_rtcp(&mut protected_rtcp(&mut tx)).unwrap();
+    }
+    (tx, rx)
+}
+
+/// RFC 3711 §3.3.1 and §3.4: neither counter begins again with other keys.
+#[test]
+fn a_change_of_keys_keeps_the_counters() {
+    for suite in SUITES {
+        let (tx, rx) = wrapped(suite);
+        let keys = other_keys(suite);
+        let (mut tx, mut rx) = (tx.rekeyed(&keys), rx.rekeyed(&keys));
+        let packet = protected_rtp(&mut tx, 2);
+        // A receiver whose counter is 0 cannot read it: the sender's is not.
+        let mut fresh = RustCryptoSrtp.session(&keys);
+        assert_eq!(
+            fresh.unprotect_rtp(&mut packet.clone()),
+            Err(SrtpError::AuthFailed)
+        );
+        let mut opened = packet.clone();
+        rx.unprotect_rtp(&mut opened).unwrap();
+        assert_eq!(opened, rtp(2));
+        assert_eq!(
+            rx.unprotect_rtp(&mut packet.clone()),
+            Err(SrtpError::Replayed)
+        );
+        // Four reports went out before.
+        let report = protected_rtcp(&mut tx);
+        let trailer = &report[rtcp().len()..rtcp().len() + 4];
+        assert_eq!(trailer, 0x8000_0004u32.to_be_bytes());
+        rx.unprotect_rtcp(&mut report.clone()).unwrap();
+        // Twice before a packet is no different.
+        let (mut tx, mut rx) = (
+            tx.rekeyed(&self::keys(suite)).rekeyed(&keys),
+            rx.rekeyed(&self::keys(suite)).rekeyed(&keys),
+        );
+        rx.unprotect_rtp(&mut protected_rtp(&mut tx, 3)).unwrap();
+    }
+}
+
+/// A sender that begins its rollover counter again is heard too, and then held to it.
+#[test]
+fn a_sender_that_resets_its_rollover_counter_with_new_keys_is_heard() {
+    for suite in SUITES {
+        let keys = other_keys(suite);
+        let mut rx = wrapped(suite).1.rekeyed(&keys);
+        let mut tx = RustCryptoSrtp.session(&keys);
+        for seq in [2, 3] {
+            let mut packet = protected_rtp(&mut tx, seq);
+            rx.unprotect_rtp(&mut packet).unwrap();
+            assert_eq!(packet, rtp(seq));
+        }
+        let mut went_on = wrapped(suite).0.rekeyed(&keys);
+        assert_eq!(
+            rx.unprotect_rtp(&mut protected_rtp(&mut went_on, 4)),
+            Err(SrtpError::AuthFailed)
+        );
+    }
+}
+
+/// The old key says nothing about the packets of the new one.
+#[test]
+fn a_packet_under_the_old_keys_is_refused_by_the_session_that_follows() {
+    for suite in SUITES {
+        let (mut tx, rx) = wrapped(suite);
+        let mut rx = rx.rekeyed(&other_keys(suite));
+        let old = protected_rtp(&mut tx, 2);
+        let mut packet = old.clone();
+        assert_eq!(rx.unprotect_rtp(&mut packet), Err(SrtpError::AuthFailed));
+        assert_eq!(packet, old);
+    }
+}

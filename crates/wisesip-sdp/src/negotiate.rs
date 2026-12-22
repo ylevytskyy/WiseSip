@@ -1,6 +1,8 @@
 //! Audio offer/answer (RFC 3264) for one G.711 stream.
 
-use crate::crypto::{CryptoLine, InlineKey, NegotiatedCrypto, accept, answer_with};
+use crate::crypto::{
+    CryptoLine, LocalKey, NegotiatedCrypto, accept_keys, answer_keys, asks_for_encryption,
+};
 use crate::session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, SessionDescription, address_type,
 };
@@ -52,9 +54,11 @@ pub struct LocalAudio {
     pub port: u16,
     pub session_id: u64,
     pub formats: Vec<AudioFormat>,
-    /// The key we encrypt this stream with (SDES, RFC 4568). With one, the stream is SRTP or
-    /// nothing: only `RTP/SAVP` is offered and taken.
-    pub crypto: Option<InlineKey>,
+    /// The key we encrypt this stream with (SDES, RFC 4568). With one that is not optional, the
+    /// stream is SRTP or nothing: it is offered as `RTP/SAVP`. With an optional one it is
+    /// offered as `RTP/AVP` with the key, which RFC 4568 does not define but others do too, and
+    /// is plain RTP when the far end has no key for it. Keys are taken on either profile.
+    pub crypto: Option<LocalKey>,
 }
 
 /// The agreed stream, from our side.
@@ -102,7 +106,12 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
             &formats,
             Some(OFFERED_EVENT_PAYLOAD_TYPE),
             Direction::SendRecv,
-            local.crypto.clone().map(CryptoLine::offered).as_ref(),
+            offered_profile(local),
+            local
+                .crypto
+                .clone()
+                .map(|c| CryptoLine::offered(c.key))
+                .as_ref(),
         )],
     )
 }
@@ -168,25 +177,31 @@ pub(crate) fn answer_audio_at(
         .media
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_usable_audio(m, local.crypto.is_some()))
+        .filter(|(_, m)| is_usable_audio(m, local.crypto.as_ref()))
         .collect();
     if usable.is_empty() {
         return Err(NegotiateError::NoAudioStream);
     }
-    let (index, media, payload_type, format) = usable
+    let mut common = usable
         .iter()
-        .find_map(|(i, m)| {
+        .filter_map(|(i, m)| {
             let (pt, format) = formats_of(m).find(|(_, f)| local.formats.contains(f))?;
             Some((*i, *m, pt, format))
         })
-        .ok_or(NegotiateError::NoCommonFormat)?;
-    let (line, crypto) = match &local.crypto {
-        None => (None, None),
-        Some(key) => {
-            let (line, agreed) = answer_with(media, key).ok_or(NegotiateError::NoUsableKey)?;
-            (Some(line), Some(agreed))
-        }
-    };
+        .peekable();
+    if common.peek().is_none() {
+        return Err(NegotiateError::NoCommonFormat);
+    }
+    let key = local.crypto.as_ref();
+    // The first line there is a key for, else the first that may be plain.
+    let (index, media, payload_type, format, keys) = common
+        .filter_map(|(i, m, pt, format)| {
+            let keys = answer_keys(m, key.map(|c| &c.key), key.is_some_and(|c| c.optional))?;
+            Some((i, m, pt, format, keys))
+        })
+        .min_by_key(|(.., keys)| keys.is_none())
+        .ok_or(NegotiateError::NoUsableKey)?;
+    let (line, crypto) = keys.unzip();
     let remote = remote_of(offer, media)?;
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
@@ -202,6 +217,7 @@ pub(crate) fn answer_audio_at(
                     &[(payload_type, format)],
                     event_payload_type,
                     direction,
+                    &media.protocol,
                     line.as_ref(),
                 )
             } else {
@@ -255,11 +271,7 @@ pub fn accept_answer(
     if media.protocol != offered.protocol {
         return Err(NegotiateError::NoAudioStream);
     }
-    let crypto = if offered.protocol == SECURE_PROFILE {
-        Some(accept(offered, media).ok_or(NegotiateError::NoUsableKey)?)
-    } else {
-        None
-    };
+    let crypto = accept_keys(offered, media).ok_or(NegotiateError::NoUsableKey)?;
     // Events count only on a payload type the offer listed as events.
     let event_payload_type = event_payload_type_of(media)
         .filter(|pt| event_payload_types(offered).any(|offered_pt| offered_pt == *pt));
@@ -277,15 +289,26 @@ pub fn accept_answer(
     })
 }
 
-/// An audio line of the profile we take: SRTP when `secure`, else plain RTP. Never the other.
-fn is_usable_audio(media: &Media, secure: bool) -> bool {
-    let profile = if secure { SECURE_PROFILE } else { PROFILE };
-    media.kind == MediaKind::Audio && media.port != 0 && media.protocol == profile
+/// An audio line that may be plain when `key`, ours, is none or optional, and may be encrypted
+/// when there is one.
+fn is_usable_audio(media: &Media, key: Option<&LocalKey>) -> bool {
+    let plain_will_do = key.is_none_or(|key| key.optional) && media.protocol == PROFILE;
+    let encrypted = key.is_some() && asks_for_encryption(media);
+    media.kind == MediaKind::Audio && media.port != 0 && (plain_will_do || encrypted)
 }
 
 /// The audio line of an offer of ours, plain or encrypted.
 pub(crate) fn is_live_audio(media: &Media) -> bool {
-    is_usable_audio(media, false) || is_usable_audio(media, true)
+    let known = [PROFILE, SECURE_PROFILE].contains(&media.protocol.as_str());
+    media.kind == MediaKind::Audio && media.port != 0 && known
+}
+
+/// The profile of every line of our offer.
+pub(crate) fn offered_profile(local: &LocalAudio) -> &'static str {
+    match &local.crypto {
+        Some(key) if !key.optional => SECURE_PROFILE,
+        _ => PROFILE,
+    }
 }
 
 /// The formats of `media` that are G.711 at 8 kHz, with their payload type, in listed order.
@@ -351,13 +374,14 @@ pub(crate) fn remote_of(
         .ok_or(NegotiateError::UnusableAddress)
 }
 
-/// An audio line listing `formats`, then the events format on `event_payload_type` if any. With
-/// `crypto` it is an SRTP line that carries it.
+/// An audio line listing `formats`, then the events format on `event_payload_type` if any, and
+/// `crypto` if the stream is or may be encrypted.
 pub(crate) fn audio_line(
     port: u16,
     formats: &[(u8, AudioFormat)],
     event_payload_type: Option<u8>,
     direction: Direction,
+    profile: &str,
     crypto: Option<&CryptoLine>,
 ) -> Media {
     let attribute = |name: &str, value: Option<String>| Attribute {
@@ -380,11 +404,6 @@ pub(crate) fn audio_line(
     attributes.push(attribute("ptime", Some("20".to_string())));
     attributes.extend(crypto.map(CryptoLine::attribute));
     attributes.push(attribute(direction.as_str(), None));
-    let profile = if crypto.is_some() {
-        SECURE_PROFILE
-    } else {
-        PROFILE
-    };
     Media {
         kind: MediaKind::Audio,
         port,

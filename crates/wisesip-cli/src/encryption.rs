@@ -8,6 +8,7 @@ use wisesip_core::Client;
 enum MediaEncryptionArg {
     #[default]
     Off,
+    Optional,
     Required,
 }
 
@@ -20,7 +21,8 @@ enum KeyExchangeArg {
 
 #[derive(Args, Default)]
 pub(crate) struct EncryptionArgs {
-    /// `required`: calls are SRTP or refused, with a key for each stream. Needs `--transport tls`.
+    /// `required`: calls are SRTP or refused, with a key for each stream. `optional`: calls are
+    /// SRTP when the far end can, else plain RTP. Both need `--transport tls`.
     #[arg(long, value_enum, default_value_t)]
     media_encryption: MediaEncryptionArg,
     /// How the SRTP keys are agreed: in the SDP (`sdes`), or by DTLS (not supported yet).
@@ -39,6 +41,7 @@ impl EncryptionArgs {
         use wisesip_core::{KeyExchange, MediaEncryption, SrtpProvider};
         let encryption = match self.media_encryption {
             MediaEncryptionArg::Off => MediaEncryption::Off,
+            MediaEncryptionArg::Optional => MediaEncryption::Optional,
             MediaEncryptionArg::Required => MediaEncryption::Required,
         };
         let key_exchange = match self.key_exchange {
@@ -155,6 +158,9 @@ mod hashes {
     }
 
     impl SrtpSession for HashingSession {
+        fn rekeyed(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
+            Box::new(HashingSession(self.0.rekeyed(keys), self.1.clone()))
+        }
         fn protect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
             self.log(packet);
             self.0.protect_rtp(packet)

@@ -8,7 +8,7 @@ pub mod negotiate;
 pub mod session;
 pub mod video;
 
-pub use crypto::{CryptoSuite, InlineKey, NegotiatedCrypto};
+pub use crypto::{CryptoSuite, InlineKey, LocalKey, NegotiatedCrypto};
 pub use negotiate::{
     AudioFormat, LocalAudio, NegotiateError, Negotiated, accept_answer, answer_audio,
     answer_audio_limited, audio_offer, reoffer,

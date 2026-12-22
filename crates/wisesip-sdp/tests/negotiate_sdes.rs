@@ -1,9 +1,10 @@
 //! SDES keys in offers and answers (RFC 4568) for audio, and what is refused under them.
 use std::net::IpAddr;
 use wisesip_sdp::{
-    AudioFormat, CallNegotiated, CryptoSuite, Direction, InlineKey, LocalAudio, LocalVideo,
-    NegotiateError, SessionDescription, accept_answer, accept_call_answer, agreed_offer,
-    answer_audio, answer_call, answer_call_limited, audio_offer, call_offer, parse, reoffer,
+    AudioFormat, CallNegotiated, CryptoSuite, Direction, InlineKey, LocalAudio, LocalKey,
+    LocalVideo, NegotiateError, SessionDescription, accept_answer, accept_call_answer,
+    agreed_offer, answer_audio, answer_call, answer_call_limited, audio_offer, call_offer, parse,
+    reoffer,
 };
 
 /// Bytes 0 to 29; the text is what `base64` prints for them.
@@ -23,7 +24,10 @@ fn local(crypto: Option<InlineKey>) -> LocalAudio {
         port: 40000,
         session_id: 77,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
-        crypto,
+        crypto: crypto.map(|key| LocalKey {
+            key,
+            optional: false,
+        }),
     }
 }
 
@@ -88,19 +92,11 @@ fn the_answer_repeats_tag_and_suite_with_our_own_key() {
 
 #[test]
 fn a_plain_offer_is_refused_when_we_require_keys() {
-    for media in [
-        &["m=audio 10104 RTP/AVP 0"][..],
-        // Keys under the plain profile: what an "optional" caller sends. Not taken before S4.
-        &[
-            "m=audio 10104 RTP/AVP 0",
-            "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+",
-        ],
-    ] {
-        assert_eq!(
-            answer_audio(&sdp(media), &local(Some(key(0)))).unwrap_err(),
-            NegotiateError::NoAudioStream
-        );
-    }
+    let offer = sdp(&["m=audio 10104 RTP/AVP 0"]);
+    assert_eq!(
+        answer_audio(&offer, &local(Some(key(0)))).unwrap_err(),
+        NegotiateError::NoAudioStream
+    );
 }
 
 #[test]

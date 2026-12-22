@@ -1,5 +1,6 @@
 //! SDES keys in the session description: the `a=crypto` attribute (RFC 4568).
 
+use crate::negotiate::{PROFILE, SECURE_PROFILE};
 use crate::session::{Attribute, Media};
 use std::fmt;
 
@@ -80,6 +81,15 @@ impl InlineKey {
     }
 }
 
+/// The key we encrypt a call's audio with, and whether we insist on encryption, for all of its
+/// streams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalKey {
+    pub key: InlineKey,
+    /// Plain RTP will do when the far end does not encrypt.
+    pub optional: bool,
+}
+
 /// What both sides agreed for one stream: we encrypt with `local`, the peer with `remote`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegotiatedCrypto {
@@ -149,12 +159,48 @@ pub(crate) fn first_usable(media: &Media) -> Option<CryptoLine> {
         .find_map(|a| CryptoLine::parse(a.value.as_deref()?))
 }
 
+fn has_keys(media: &Media) -> bool {
+    media.attributes.iter().any(|a| a.name == "crypto")
+}
+
+/// Whether the far end wants `media` encrypted: by its profile, or by keys on a plain one, which
+/// means that plain RTP will do too.
+pub(crate) fn asks_for_encryption(media: &Media) -> bool {
+    media.protocol == SECURE_PROFILE || (media.protocol == PROFILE && has_keys(media))
+}
+
+/// How we answer the offered line `media` with `key`, ours if we encrypt: with our crypto line
+/// and what it agrees to, or with neither, in the clear. `None` when we cannot take the line.
+pub(crate) fn answer_keys(
+    media: &Media,
+    key: Option<&InlineKey>,
+    optional: bool,
+) -> Option<Option<(CryptoLine, NegotiatedCrypto)>> {
+    let plain_will_do = media.protocol == PROFILE && (key.is_none() || optional);
+    let keys = key
+        .filter(|_| asks_for_encryption(media))
+        .and_then(|key| answer_with(media, key));
+    (keys.is_some() || plain_will_do).then_some(keys)
+}
+
+/// What the answered line `media` agrees to of our line `offered`: keys, or plain RTP when the
+/// profile allows it and the answer has no key. An answer with keys that are not for our line is
+/// `None`: the far end does not expect plain RTP. So is another profile than the offered one
+/// (RFC 3264 section 6).
+pub(crate) fn accept_keys(offered: &Media, media: &Media) -> Option<Option<NegotiatedCrypto>> {
+    if media.protocol != offered.protocol {
+        return None;
+    }
+    let plain = offered.protocol == PROFILE && !(has_keys(offered) && has_keys(media));
+    if plain {
+        return Some(None);
+    }
+    accept(offered, media).map(Some)
+}
+
 /// Our line in the answer to the offered line `media`, and what is agreed with it: their tag and
 /// suite with our own key (RFC 4568 section 5.1.2). `None` without a line we can use.
-pub(crate) fn answer_with(
-    media: &Media,
-    key: &InlineKey,
-) -> Option<(CryptoLine, NegotiatedCrypto)> {
+fn answer_with(media: &Media, key: &InlineKey) -> Option<(CryptoLine, NegotiatedCrypto)> {
     let theirs = first_usable(media)?;
     let agreed = NegotiatedCrypto {
         suite: theirs.suite,
@@ -170,7 +216,7 @@ pub(crate) fn answer_with(
 
 /// What the answered line `media` agrees to of our line `offered`: it takes the tag and suite we
 /// offered, with the peer's key. `None` when it does not.
-pub(crate) fn accept(offered: &Media, media: &Media) -> Option<NegotiatedCrypto> {
+fn accept(offered: &Media, media: &Media) -> Option<NegotiatedCrypto> {
     let ours = first_usable(offered)?;
     let theirs = first_usable(media)
         .filter(|theirs| (theirs.tag, theirs.suite) == (ours.tag, ours.suite))?;

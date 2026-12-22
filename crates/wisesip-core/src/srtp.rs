@@ -111,6 +111,11 @@ pub trait SrtpSession: Send {
     fn protect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError>;
     /// Checks and decrypts an SRTCP packet, removing the index and tag.
     fn unprotect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError>;
+    /// The session that follows this one when the stream goes on under other keys. Its rollover
+    /// counters and SRTCP indexes go on from this one's (RFC 3711 §3.3.1 and §3.4). As some
+    /// senders start the rollover counter again, one of 0 is taken as well from a sender that
+    /// has not been heard under the new keys.
+    fn rekeyed(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession>;
 }
 
 /// The SRTP implementation, supplied by a plugin.
@@ -127,6 +132,9 @@ pub enum MediaEncryption {
     /// Plain RTP.
     #[default]
     Off,
+    /// SRTP with a far end that can, plain RTP with one that cannot. Whoever can change the
+    /// signalling on the way, such as a SIP proxy, can make such a call plain.
+    Optional,
     /// SRTP or no call: a far end without it is refused, and nothing goes out in the clear.
     Required,
 }
@@ -183,12 +191,21 @@ impl Srtp {
 }
 
 /// What a stream's datagrams go through between the RTP stack and the socket.
-pub(crate) enum Protection {
+pub(crate) struct Protection {
+    srtp: Option<Srtp>,
+    state: State,
+}
+
+enum State {
     /// Plain RTP was agreed.
     Plain,
     Srtp {
+        agreed: NegotiatedCrypto,
         ours: Box<dyn SrtpSession>,
         theirs: Box<dyn SrtpSession>,
+        /// Their key before the last change, until a packet under the new one has come: both are
+        /// in use for a while (RFC 4568 section 7.1.4).
+        previous: Option<Box<dyn SrtpSession>>,
     },
     /// Keys were agreed but there is no SRTP implementation: nothing passes, in or out.
     Blocked,
@@ -196,26 +213,71 @@ pub(crate) enum Protection {
 
 impl Protection {
     pub(crate) fn new(agreed: Option<&NegotiatedCrypto>, srtp: Option<&Srtp>) -> Protection {
-        let Some(agreed) = agreed else {
-            return Protection::Plain;
+        let mut protection = Protection {
+            srtp: srtp.cloned(),
+            state: State::Plain,
         };
-        let Some(srtp) = srtp else {
+        if let Some(agreed) = agreed {
+            protection.rekey(agreed, false);
+        }
+        protection
+    }
+
+    /// Go on with the keys of `new`. A key that stays keeps its session, and so its packet
+    /// counters: a new session under an old key would use its keystream again (RFC 3711 section
+    /// 9.1). `moved` says that the far end is at another address now, so that nothing under its
+    /// old key is from there.
+    pub(crate) fn rekey(&mut self, new: &NegotiatedCrypto, moved: bool) {
+        let Some(srtp) = &self.srtp else {
             tracing::error!("encrypted media was agreed without an SRTP implementation");
-            return Protection::Blocked;
+            self.state = State::Blocked;
+            return;
         };
-        let session = |key: &InlineKey| {
-            srtp.0.session(&SrtpKeys {
-                suite: match agreed.suite {
-                    CryptoSuite::AesCm128HmacSha1_80 => SrtpSuite::AesCm128HmacSha1_80,
-                    CryptoSuite::AesCm128HmacSha1_32 => SrtpSuite::AesCm128HmacSha1_32,
-                },
-                master_key: key.master_key,
-                master_salt: key.master_salt,
-            })
+        let keys = |key: &InlineKey| SrtpKeys {
+            suite: match new.suite {
+                CryptoSuite::AesCm128HmacSha1_80 => SrtpSuite::AesCm128HmacSha1_80,
+                CryptoSuite::AesCm128HmacSha1_32 => SrtpSuite::AesCm128HmacSha1_32,
+            },
+            master_key: key.master_key,
+            master_salt: key.master_salt,
         };
-        Protection::Srtp {
-            ours: session(&agreed.local),
-            theirs: session(&agreed.remote),
+        // A far end that has moved may not know the counters: they start again on both sides
+        // (RFC 4568 section 7.1.4).
+        let next = |old: &dyn SrtpSession, key: &InlineKey| match moved {
+            true => srtp.0.session(&keys(key)),
+            false => old.rekeyed(&keys(key)),
+        };
+        let State::Srtp {
+            agreed,
+            ours,
+            theirs,
+            previous,
+        } = &mut self.state
+        else {
+            self.state = State::Srtp {
+                agreed: new.clone(),
+                ours: srtp.0.session(&keys(&new.local)),
+                theirs: srtp.0.session(&keys(&new.remote)),
+                previous: None,
+            };
+            return;
+        };
+        let same_suite = agreed.suite == new.suite;
+        if !same_suite || agreed.local != new.local {
+            *ours = next(ours.as_ref(), &new.local);
+        }
+        if !same_suite || agreed.remote != new.remote {
+            let new = next(theirs.as_ref(), &new.remote);
+            let old = std::mem::replace(theirs, new);
+            *previous = (!moved).then_some(old);
+        }
+        *agreed = new.clone();
+    }
+
+    /// The call is encrypted now, and this stream has no keys: nothing plain goes out or comes in.
+    pub(crate) fn end_plain(&mut self) {
+        if matches!(self.state, State::Plain) {
+            self.state = State::Blocked;
         }
     }
 
@@ -246,15 +308,25 @@ impl Protection {
         &mut self,
         mut packet: Vec<u8>,
         outgoing: bool,
-        change: impl FnOnce(&mut dyn SrtpSession, &mut Vec<u8>) -> Result<(), SrtpError>,
+        change: impl Fn(&mut dyn SrtpSession, &mut Vec<u8>) -> Result<(), SrtpError>,
     ) -> Option<Vec<u8>> {
-        let session = match self {
-            Protection::Plain => return Some(packet),
-            Protection::Blocked => return None,
-            Protection::Srtp { ours, .. } if outgoing => ours,
-            Protection::Srtp { theirs, .. } => theirs,
+        let result = match &mut self.state {
+            State::Plain => return Some(packet),
+            State::Blocked => return None,
+            State::Srtp { ours, .. } if outgoing => change(ours.as_mut(), &mut packet),
+            State::Srtp {
+                theirs, previous, ..
+            } => match (change(theirs.as_mut(), &mut packet), &mut *previous) {
+                (Ok(()), _) => {
+                    *previous = None;
+                    Ok(())
+                }
+                // A packet that is refused is left as it came.
+                (Err(_), Some(old)) => change(old.as_mut(), &mut packet),
+                (refused, None) => refused,
+            },
         };
-        match change(session.as_mut(), &mut packet) {
+        match result {
             Ok(()) => Some(packet),
             Err(e) => {
                 tracing::debug!(outgoing, "SRTP packet dropped: {e}");
@@ -300,6 +372,9 @@ mod tests {
         }
         fn unprotect_rtcp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
             Err(SrtpError::AuthFailed)
+        }
+        fn rekeyed(&self, _: &SrtpKeys) -> Box<dyn SrtpSession> {
+            Box::new(Refusing)
         }
     }
 

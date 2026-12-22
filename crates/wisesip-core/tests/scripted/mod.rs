@@ -1,0 +1,454 @@
+//! A scripted far end for calls of a client that encrypts, and an SRTP double for the client. The
+//! real SRTP is tested in its own crate.
+#![allow(dead_code)]
+
+use bytes::Bytes;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::mpsc,
+};
+use wisesip_core::{
+    Account, AudioSinkSpec, AudioSourceSpec, CallOptions, Client, Driver, KeyExchange,
+    ListenOptions, ListenProgress, MediaEncryption, MediaEncryptionError, SrtpError, SrtpKeys,
+    SrtpProvider, SrtpSession, SrtpSuite, TlsError, TlsProvider, TlsStream, TlsTransport,
+    Transport, VideoOptions, VideoSource,
+};
+use wisesip_sip::{
+    Headers, Method, Request, Response, SipMessage, Uri, framing::StreamFramer, parse,
+};
+
+pub const PEER_KEY: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+";
+
+pub struct Passthrough;
+impl TlsProvider for Passthrough {
+    fn connect(
+        &self,
+        _server_name: &str,
+        tcp: TcpStream,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn TlsStream>, TlsError>> + Send>> {
+        Box::pin(async move { Ok(Box::new(tcp) as Box<dyn TlsStream>) })
+    }
+}
+
+/// An SRTP double. Key n of a client is n sixteen times, then n + 100 fourteen times. A packet
+/// goes out with the start of its master key as the tag, and one that comes in is authentic when
+/// it ends with the start of the peer's.
+#[derive(Default)]
+pub struct FakeSrtp {
+    keys: AtomicU8,
+    /// The first byte of the key of every session made.
+    pub sessions: Mutex<Vec<u8>>,
+    /// Each session that went on from another: the first bytes of both keys, as `1>3`.
+    pub rekeyed: Arc<Mutex<Vec<String>>>,
+}
+/// Keys 1 and 2 as `base64` prints them.
+pub const OUR_KEYS: [&str; 2] = [
+    "AQEBAQEBAQEBAQEBAQEBAWVlZWVlZWVlZWVlZWVl",
+    "AgICAgICAgICAgICAgICAmZmZmZmZmZmZmZmZmZm",
+];
+pub struct Tagging([u8; TAG], Arc<Mutex<Vec<String>>>);
+pub const TAG: usize = 10;
+impl Tagging {
+    fn seal(&self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        packet.extend(self.0);
+        Ok(())
+    }
+    fn open(&self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        let end = packet.len().saturating_sub(TAG);
+        if packet[end..] != self.0 {
+            return Err(SrtpError::AuthFailed);
+        }
+        packet.truncate(end);
+        Ok(())
+    }
+}
+impl SrtpProvider for FakeSrtp {
+    fn session(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
+        self.sessions.lock().unwrap().push(keys.master_key[0]);
+        Box::new(Tagging(
+            keys.master_key[..TAG].try_into().unwrap(),
+            self.rekeyed.clone(),
+        ))
+    }
+    fn generate_keys(&self, suite: SrtpSuite) -> io::Result<SrtpKeys> {
+        let n = self.keys.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(SrtpKeys {
+            suite,
+            master_key: [n; 16],
+            master_salt: [n + 100; 14],
+        })
+    }
+}
+impl SrtpSession for Tagging {
+    fn rekeyed(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
+        let step = format!("{}>{}", self.0[0], keys.master_key[0]);
+        self.1.lock().unwrap().push(step);
+        Box::new(Tagging(
+            keys.master_key[..TAG].try_into().unwrap(),
+            self.1.clone(),
+        ))
+    }
+    fn protect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        self.seal(packet)
+    }
+    fn unprotect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        self.open(packet)
+    }
+    fn protect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        self.seal(packet)
+    }
+    fn unprotect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        self.open(packet)
+    }
+}
+
+pub fn required(client: Client, key_exchange: KeyExchange) -> Result<Client, MediaEncryptionError> {
+    client.with_media_encryption(
+        MediaEncryption::Required,
+        key_exchange,
+        Arc::new(FakeSrtp::default()),
+    )
+}
+
+/// What the server says to an INVITE with this description: a status, and the lines of its own.
+pub type Answer = Box<dyn FnMut(&str) -> (u16, Vec<String>) + Send>;
+
+/// The server's side: it registers anyone, answers an INVITE with `answer`, and sends an INVITE
+/// with `offer` once a client has registered.
+pub struct Server {
+    pub port: u16,
+    pub seen: Arc<Mutex<Vec<SipMessage>>>,
+    /// Where the descriptions of the server say that it receives RTP.
+    pub media: UdpSocket,
+    /// What is put in here goes to the client.
+    pub send: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+pub fn description(port: u16, media: &[&str]) -> String {
+    let mut text =
+        String::from("v=0\r\no=- 5 5 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n");
+    for line in media {
+        text.push_str(&line.replace("PORT", &port.to_string()));
+        text.push_str("\r\n");
+    }
+    text
+}
+
+pub async fn server(answer: Option<&[&str]>, offer: Option<&[&str]>) -> Server {
+    let lines = answer.map(|lines| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+    let answer = lines.map(|lines| Box::new(move |_: &str| (200u16, lines.clone())) as Answer);
+    server_that(answer, offer).await
+}
+
+pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> Server {
+    let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let media_port = media.local_addr().unwrap().port();
+    let offer = offer.map(|lines| description(media_port, lines));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let (send, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut framer = StreamFramer::new(1 << 20);
+        let mut buf = [0u8; 4096];
+        loop {
+            while let Some(message) = framer.next_message() {
+                let message = parse(&message.unwrap()).unwrap();
+                log.lock().unwrap().push(message.clone());
+                let SipMessage::Request(request) = message else {
+                    continue;
+                };
+                if request.method == Method::Ack {
+                    continue;
+                }
+                let mut ok = Response::for_request(&request, 200, "OK");
+                match (&request.method, &mut answer) {
+                    (Method::Register, _) => ok.headers.push("Expires", "300"),
+                    (Method::Invite, Some(answer)) => {
+                        let offer = String::from_utf8(request.body.to_vec()).unwrap();
+                        let (status, lines) = answer(&offer);
+                        if status != 200 {
+                            ok = Response::for_request(&request, status, "No");
+                        }
+                        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+                        let answer = match status {
+                            200 => description(media_port, &lines),
+                            _ => String::new(),
+                        };
+                        ok.headers.push(
+                            "Contact",
+                            format!("<sip:1003@127.0.0.1:{port};transport=tls>"),
+                        );
+                        // The client refreshes the session, if it asked for a timer.
+                        if let Some(interval) = request.headers.get("Session-Expires") {
+                            let interval = interval.split(';').next().unwrap();
+                            ok.headers
+                                .push("Session-Expires", format!("{interval};refresher=uac"));
+                        }
+                        ok.headers.push("Content-Type", "application/sdp");
+                        let mut headers = Headers::new();
+                        for (name, value) in
+                            ok.headers.iter().filter(|(n, _)| *n != "Content-Length")
+                        {
+                            headers.push(name, value);
+                        }
+                        headers.push("Content-Length", answer.len().to_string());
+                        ok.headers = headers;
+                        ok.body = Bytes::from(answer);
+                    }
+                    _ => {}
+                }
+                stream
+                    .write_all(&SipMessage::Response(ok).to_bytes())
+                    .await
+                    .unwrap();
+                if let (Method::Register, Some(offer)) = (&request.method, &offer) {
+                    stream.write_all(&invite(port, offer)).await.unwrap();
+                }
+            }
+            tokio::select! {
+                read = stream.read(&mut buf) => match read {
+                    Ok(n) if n > 0 => framer.push(&buf[..n]),
+                    _ => return,
+                },
+                Some(bytes) = to_send.recv() => stream.write_all(&bytes).await.unwrap(),
+            }
+        }
+    });
+    Server {
+        port,
+        seen,
+        media,
+        send,
+    }
+}
+
+pub fn invite(port: u16, offer: &str) -> Vec<u8> {
+    request(port, Method::Invite, 1, "<sip:1001@example.com>", offer)
+}
+
+/// A request of the server's call; `to` has the client's tag once there is one.
+pub fn request(port: u16, method: Method, cseq: u32, to: &str, body: &str) -> Vec<u8> {
+    let mut h = Headers::new();
+    h.push(
+        "Via",
+        format!("SIP/2.0/TLS 127.0.0.1:{port};branch=z9hG4bKsrv{cseq}{method:?}"),
+    );
+    h.push("From", "<sip:1003@example.com>;tag=abc");
+    h.push("To", to);
+    h.push("Call-ID", "invite-1@test");
+    h.push("CSeq", format!("{cseq} {}", method.as_str()));
+    h.push("Max-Forwards", "70");
+    h.push(
+        "Contact",
+        format!("<sip:1003@127.0.0.1:{port};transport=tls>"),
+    );
+    h.push("Content-Type", "application/sdp");
+    h.push("Content-Length", body.len().to_string());
+    SipMessage::Request(Request {
+        method,
+        uri: Uri::new("sip:1001@127.0.0.1"),
+        headers: h,
+        body: Bytes::from(body.to_string()),
+    })
+    .to_bytes()
+}
+
+impl Server {
+    pub fn account(&self) -> Account {
+        Account {
+            outbound_proxy: None,
+            user: "1001".into(),
+            password: "pw".into(),
+            domain: "127.0.0.1".into(),
+            port: self.port,
+            transport: Transport::Tls,
+        }
+    }
+
+    pub async fn client(&self) -> Client {
+        self.client_with(MediaEncryption::Required).await.0
+    }
+
+    pub async fn client_with(&self, encryption: MediaEncryption) -> (Client, Arc<FakeSrtp>) {
+        let transport = TlsTransport::connect_host("127.0.0.1", self.port, &Passthrough)
+            .await
+            .unwrap();
+        let srtp = Arc::new(FakeSrtp::default());
+        let client = Client::new(Driver::start_tls(transport))
+            .with_media_encryption(encryption, KeyExchange::Sdes, srtp.clone())
+            .unwrap();
+        (client, srtp)
+    }
+
+    pub fn requests(&self, method: Method) -> Vec<Request> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter_map(|m| match m {
+                SipMessage::Request(r) if r.method == method => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The final answer to the server's own INVITE.
+    pub async fn final_response(&self) -> Response {
+        self.final_response_to(1).await
+    }
+
+    pub async fn final_response_to(&self, cseq: u32) -> Response {
+        let cseq = format!("{cseq} INVITE");
+        for _ in 0..500 {
+            let found = self.seen.lock().unwrap().iter().find_map(|m| match m {
+                SipMessage::Response(r)
+                    if r.status >= 200 && r.headers.get("CSeq") == Some(cseq.as_str()) =>
+                {
+                    Some(r.clone())
+                }
+                _ => None,
+            });
+            if let Some(response) = found {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no final response");
+    }
+
+    pub async fn heard_media(&self) -> bool {
+        let mut buf = [0u8; 2048];
+        let heard = self.media.recv_from(&mut buf);
+        tokio::time::timeout(Duration::from_millis(300), heard)
+            .await
+            .is_ok()
+    }
+}
+
+pub fn call_options() -> CallOptions {
+    CallOptions {
+        target: "1003".into(),
+        duration: Duration::from_millis(300),
+        audio_source: AudioSourceSpec::Tone(440),
+        audio_sink: AudioSinkSpec::Null,
+        media_timeout: Duration::ZERO,
+        dtmf: String::new(),
+        dtmf_at: Duration::ZERO,
+        hold_at: None,
+        hold_for: Duration::ZERO,
+        cancel_after: None,
+        answer_timeout: Duration::from_secs(5),
+        session_expires: None,
+    }
+}
+
+pub fn camera() -> VideoOptions {
+    VideoOptions {
+        source: VideoSource::Camera,
+        ..VideoOptions::default()
+    }
+}
+
+/// Answer the server's INVITE, taking video if that is offered.
+pub async fn listen(server: &Server) -> Response {
+    listen_while(server, server.final_response()).await
+}
+
+pub async fn listen_while<T>(server: &Server, script: impl Future<Output = T>) -> T {
+    let (progress, _kept) = mpsc::unbounded_channel();
+    listen_with(server, server.client().await, progress, script).await
+}
+
+/// `client` answers every INVITE of the server, with video, until `script` is done.
+pub async fn listen_with<T>(
+    server: &Server,
+    client: Client,
+    progress: mpsc::UnboundedSender<ListenProgress>,
+    script: impl Future<Output = T>,
+) -> T {
+    let options = ListenOptions {
+        auto_answer: true,
+        answer_after: Duration::ZERO,
+        reject: None,
+        reject_after: Duration::ZERO,
+        max_calls: None,
+        audio_source: AudioSourceSpec::Tone(440),
+        audio_sink: AudioSinkSpec::Null,
+        media_timeout: Duration::ZERO,
+        dtmf: String::new(),
+        dtmf_at: Duration::ZERO,
+        hold_at: None,
+        hold_for: Duration::ZERO,
+        session_expires: None,
+    };
+    let listening = client.listen_with_video(
+        server.account(),
+        options,
+        camera(),
+        std::future::pending(),
+        progress,
+    );
+    tokio::select! {
+        ended = listening => panic!("stopped listening: {ended:?}"),
+        done = script => done,
+    }
+}
+
+pub const H264: [&str; 2] = [
+    "a=rtpmap:96 H264/90000",
+    "a=fmtp:96 profile-level-id=42C01E;packetization-mode=1",
+];
+/// 30 bytes of 9, as `base64` prints them.
+pub const PEER_VIDEO_KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ";
+
+/// Key `n` of a client, as `base64` prints it.
+pub fn our_key(n: u8) -> String {
+    // 16 bytes n and 14 bytes n + 100: five groups of n, one mixed, four of n + 100.
+    let mixed = [n, n + 100, n + 100];
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bits = u32::from_be_bytes([0, mixed[0], mixed[1], mixed[2]]);
+    let group = [18, 12, 6, 0].map(|shift| char::from(alphabet[(bits >> shift) as usize & 63]));
+    let mixed: String = group.iter().collect();
+    format!("{}{mixed}{}", &key(n)[..20], &key(n + 100)[..16])
+}
+
+/// The key that is `n` thirty times, as `base64` prints it. Its tag is `[n; TAG]`.
+pub fn key(n: u8) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bits = u32::from_be_bytes([0, n, n, n]);
+    let group = [18, 12, 6, 0].map(|shift| char::from(alphabet[(bits >> shift) as usize & 63]));
+    group.iter().collect::<String>().repeat(10)
+}
+
+pub fn crypto(n: u8) -> String {
+    format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{}", key(n))
+}
+
+/// A G.711 packet of the far end, under key `n` if there is one.
+pub fn audio_packet(seq: u16, n: Option<u8>) -> Vec<u8> {
+    let mut packet = vec![0x80, 0];
+    packet.extend(seq.to_be_bytes());
+    packet.extend((u32::from(seq) * 160).to_be_bytes());
+    packet.extend([7, 7, 7, 7]);
+    packet.resize(172, 0xD5);
+    packet.extend(n.into_iter().flat_map(|n| [n; TAG]));
+    packet
+}
+
+/// The port of the client's media line that begins with `m=<kind> `.
+pub fn port_of(description: &str, kind: &str) -> u16 {
+    let (_, line) = description.split_once(&format!("m={kind} ")).unwrap();
+    line.split(' ').next().unwrap().parse().unwrap()
+}

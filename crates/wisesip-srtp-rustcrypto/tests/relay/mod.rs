@@ -31,6 +31,9 @@ impl SrtpProvider for Recording {
 }
 
 impl SrtpSession for RecordingSession {
+    fn rekeyed(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
+        Box::new(RecordingSession(self.0.rekeyed(keys), self.1.clone()))
+    }
     fn protect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
         self.1.lock().unwrap().push(packet[12..].to_vec());
         self.0.protect_rtp(packet)

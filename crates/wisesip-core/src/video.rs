@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
-use wisesip_sdp::{Direction, VideoNegotiated};
+use wisesip_sdp::{Direction, NegotiatedCrypto, VideoNegotiated};
 use wisesip_video::{Camera, VideoStats, VideoStream, VideoStreamConfig};
 
 /// The environment variable that names a file to which a call writes the video it receives, as
@@ -325,6 +325,10 @@ enum VideoCommand {
     Direct {
         sending: bool,
         remote: Option<SocketAddr>,
+        /// The keys of an encrypted stream, changed or not.
+        keys: Option<NegotiatedCrypto>,
+        /// The call is encrypted, whether or not this stream has keys.
+        encrypted: bool,
         applied: oneshot::Sender<Mark>,
     },
     /// Answer with the stream's counters as they are now.
@@ -342,15 +346,25 @@ impl VideoHandle {
         self.sent.load(Ordering::Acquire)
     }
 
-    /// Have the thread send, or stop sending, from now on, to `remote` if given. Returns when
-    /// the change has taken effect: a thread told to stop has sent its last packet by then. A
-    /// stream that has no camera never sends. `None` when the thread is gone.
-    pub(crate) async fn direct(&self, sending: bool, remote: Option<SocketAddr>) -> Option<Mark> {
+    /// Have the thread send, or stop sending, from now on, to `remote` if given and with `keys`
+    /// if the stream is encrypted. In a call that is `encrypted`, a stream without keys takes
+    /// nothing plain any more. Returns when the change has taken effect: a thread told to stop
+    /// has sent its last packet by then. A stream that has no camera never sends. `None` when
+    /// the thread is gone.
+    pub(crate) async fn direct(
+        &self,
+        sending: bool,
+        remote: Option<SocketAddr>,
+        keys: Option<NegotiatedCrypto>,
+        encrypted: bool,
+    ) -> Option<Mark> {
         let (applied, done) = oneshot::channel();
         self.commands
             .send(VideoCommand::Direct {
                 sending,
                 remote,
+                keys,
+                encrypted,
                 applied,
             })
             .ok()?;
@@ -436,6 +450,8 @@ impl Run {
                     VideoCommand::Direct {
                         sending,
                         remote,
+                        keys,
+                        encrypted,
                         applied,
                     } => {
                         let sending = sending && self.can_send;
@@ -450,7 +466,13 @@ impl Run {
                         }
                         self.sending = sending;
                         // A session refresh, or a hold, moves nothing: the lock stays.
-                        if remote.is_some_and(|new| new != self.remote) {
+                        let moved = remote.is_some_and(|new| new != self.remote);
+                        if let Some(keys) = keys {
+                            self.protection.rekey(&keys, moved);
+                        } else if encrypted {
+                            self.protection.end_plain();
+                        }
+                        if moved {
                             self.rtp_lock.release();
                             self.rtcp_lock.release();
                         }

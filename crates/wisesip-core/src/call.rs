@@ -23,8 +23,8 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
-    AudioFormat, CallNegotiated, LocalAudio, NegotiateError, accept_call_answer, agreed_offer,
-    audio_offer, call_offer,
+    AudioFormat, CallNegotiated, LocalAudio, LocalKey, NegotiateError, SessionDescription,
+    accept_call_answer, agreed_offer, audio_offer, call_offer,
 };
 use wisesip_sip::{
     Request, Response, SipMessage, Uri,
@@ -521,10 +521,23 @@ impl Client {
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
             crypto,
         };
-        let offer = match &local_video {
-            Some(local_video) => call_offer(&local, local_video),
-            None => audio_offer(&local),
+        let describe = |local: &LocalAudio| match &local_video {
+            Some(local_video) => call_offer(local, local_video),
+            None => audio_offer(local),
         };
+        let mut offer = describe(&local);
+        // What a far end that takes nothing but SRTP is offered once it has refused `offer`.
+        let mut fallback = local.crypto.clone().filter(|key| key.optional).map(|key| {
+            let mut insisting = describe(&LocalAudio {
+                crypto: Some(LocalKey {
+                    optional: false,
+                    ..key
+                }),
+                ..local.clone()
+            });
+            insisting.origin.session_version += 1;
+            insisting
+        });
         let (mut call, invite) = Call::outgoing(
             CallConfig {
                 user: account.user.clone(),
@@ -544,6 +557,9 @@ impl Client {
             offer.to_bytes().into(),
         )
         .map_err(|e| CallError::InvalidCall(e.to_string()))?;
+        if let Some(fallback) = &fallback {
+            call.offer_after_488(fallback.to_bytes().into());
+        }
         let _ = progress.send(CallProgress::Calling {
             sip_call_id: invite.headers.call_id().unwrap_or_default().to_string(),
         });
@@ -563,7 +579,8 @@ impl Client {
                 &mut call,
                 invite,
                 proxy,
-                &offer,
+                &mut offer,
+                &mut fallback,
                 progress,
                 incoming,
                 control,
@@ -614,7 +631,8 @@ impl Client {
             &negotiated,
             options.hold_at.map(|at| answered_at + at),
             options.hold_for,
-        );
+        )
+        .with_srtp(self.srtp.clone());
         reoffers.seeded_from(&offer);
         let sink = sink.of_call(control.call);
         let media = media.start_in_call(&negotiated.audio, source, sink, cname, gate);
@@ -828,6 +846,8 @@ impl Client {
 
     /// Send the INVITE (and once more with credentials when challenged) until the call is
     /// answered, acknowledging the 2xx. Returns the channel that carries repeats of the 2xx.
+    /// `call` sends `fallback` in place of `offer` when that is not acceptable to the far end;
+    /// `offer` is then that one.
     ///
     /// The call is cancelled (RFC 3261 section 9.1) when `limits.cancel_after` has passed since
     /// the first provisional response, and when `limits.answer_timeout` runs out. The result is
@@ -842,7 +862,8 @@ impl Client {
         call: &mut Call,
         mut invite: Request,
         proxy: SocketAddr,
-        offer: &wisesip_sdp::SessionDescription,
+        offer: &mut SessionDescription,
+        fallback: &mut Option<SessionDescription>,
         progress: &mpsc::UnboundedSender<CallProgress>,
         incoming: &mut Queue,
         control: &mut Control<'_>,
@@ -948,6 +969,10 @@ impl Client {
                 }
                 match call.handle_response_at(&response, Instant::now()) {
                     CallEvent::Send(next) => {
+                        // From here on the answer is to the other offer.
+                        if let Some(sent) = fallback.take_if(|f| f.to_bytes() == next.body[..]) {
+                            *offer = sent;
+                        }
                         invite = next;
                         continue 'transaction;
                     }

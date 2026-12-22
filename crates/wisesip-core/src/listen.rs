@@ -1325,7 +1325,8 @@ impl Client {
                     &negotiated,
                     settings.options.hold_at.map(|at| answered_at + at),
                     settings.options.hold_for,
-                );
+                )
+                .with_srtp(self.srtp.clone());
                 let sink = sink.of_call(id);
                 *active = Some(Active {
                     call,

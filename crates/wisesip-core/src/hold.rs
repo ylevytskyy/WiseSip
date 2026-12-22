@@ -6,6 +6,7 @@
 use crate::client::sleep_until;
 use crate::driver::{Driver, ServerTx, TxError};
 use crate::media::{Mark, MediaHandle};
+use crate::srtp::Srtp;
 use crate::video::{VideoHandle, VideoReport};
 use std::{
     collections::VecDeque,
@@ -17,8 +18,8 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
-    CallNegotiated, Direction, LocalAudio, LocalVideo, NegotiatedCrypto, SessionDescription,
-    accept_call_answer, answer_call_limited, has_unusable_video_keys, reoffer,
+    CallNegotiated, Direction, InlineKey, LocalAudio, LocalVideo, NegotiatedCrypto,
+    SessionDescription, accept_call_answer, answer_call_limited, has_unusable_video_keys, reoffer,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage,
@@ -227,6 +228,26 @@ pub(crate) struct HoldReport {
     pub video_decoded_after_resume: u64,
 }
 
+/// What a re-INVITE of the far end does to the keys of a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyChange {
+    /// Nothing, or the stream was or is plain.
+    None,
+    /// The far end has a new key.
+    New,
+    /// It uses its old key in another suite. What it sent before could be cut to the tag of
+    /// the new suite and sent again.
+    Unsafe,
+}
+
+fn key_change(old: Option<&NegotiatedCrypto>, new: Option<&NegotiatedCrypto>) -> KeyChange {
+    match (old, new) {
+        (Some(old), Some(new)) if old.remote != new.remote => KeyChange::New,
+        (Some(old), Some(new)) if old.suite != new.suite => KeyChange::Unsafe,
+        _ => KeyChange::None,
+    }
+}
+
 /// Where the far end receives audio and video, as `agreed` has it.
 fn remotes_of(agreed: &CallNegotiated) -> (SocketAddr, Option<SocketAddr>) {
     (
@@ -249,7 +270,9 @@ pub(crate) struct Reoffers {
     /// Where the far end receives audio and video, after the last re-offer: a re-INVITE that
     /// leaves these and our directions as they were is a session refresh.
     remotes: (SocketAddr, Option<SocketAddr>),
-    /// The keys the audio and the video run on, for the whole call.
+    /// Where new keys of ours come from; `None` when we do not encrypt.
+    srtp: Option<Srtp>,
+    /// The keys the audio and the video run on. Once there are keys the call stays encrypted.
     crypto: Option<NegotiatedCrypto>,
     video_crypto: Option<NegotiatedCrypto>,
     /// Session refreshes of ours that were answered with a 2xx.
@@ -283,6 +306,7 @@ impl Reoffers {
             unsent: false,
             sending: sends(agreed.audio.direction),
             remotes: remotes_of(agreed),
+            srtp: None,
             crypto: agreed.audio.crypto.clone(),
             video_crypto: agreed.video.as_ref().and_then(|v| v.crypto.clone()),
             refreshes_sent: 0,
@@ -305,6 +329,12 @@ impl Reoffers {
             },
             resumed: None,
         }
+    }
+
+    /// Take new keys of ours from `srtp`, when the far end changes its own.
+    pub(crate) fn with_srtp(mut self, srtp: Option<Srtp>) -> Reoffers {
+        self.srtp = srtp;
+        self
     }
 
     /// The session refreshes of the call so far: ours that were answered, and the far end's.
@@ -593,7 +623,9 @@ impl Reoffers {
                 }
                 let agreed = wisesip_sdp::parse(&answer)
                     .ok()
-                    .and_then(|answer| accept_call_answer(&sent.offer, &answer).ok());
+                    .and_then(|answer| accept_call_answer(&sent.offer, &answer).ok())
+                    // An encrypted call stays one: a plain answer is as good as none.
+                    .filter(|new| self.crypto.is_none() || new.audio.crypto.is_some());
                 if sent.sent != Sent::Refresh {
                     self.own.glared = false;
                 }
@@ -665,14 +697,21 @@ impl Reoffers {
             ),
             None => (self.sending, self.sending),
         };
-        if agreed.is_some() {
+        let video_agreed = agreed.and_then(|agreed| agreed.video.as_ref());
+        if let Some(agreed) = agreed {
             self.sending = audio_sends || video_sends;
+            self.crypto = agreed.audio.crypto.clone();
+            // Video that is declined keeps its keys: it may come back with them.
+            if let Some(video) = video_agreed {
+                self.video_crypto = video.crypto.clone();
+            }
         }
         // Each stream first, so that none sends a packet after the 2xx or the 200 goes out.
         let audio = media
             .direct(
                 audio_sends && !holding,
                 agreed.map(|agreed| agreed.audio.remote),
+                agreed.and_then(|agreed| agreed.audio.crypto.clone()),
             )
             .await
             .unwrap_or_default();
@@ -680,9 +719,9 @@ impl Reoffers {
             Some(video) => video
                 .direct(
                     video_sends && !holding,
-                    agreed
-                        .and_then(|agreed| agreed.video.as_ref())
-                        .map(|v| v.remote),
+                    video_agreed.map(|v| v.remote),
+                    video_agreed.and_then(|v| v.crypto.clone()),
+                    self.crypto.is_some(),
                 )
                 .await
                 .unwrap_or_default(),
@@ -744,30 +783,10 @@ impl Reoffers {
         } else {
             Direction::SendRecv
         };
-        let offer = wisesip_sdp::parse(offer).ok();
-        let agreed = offer.as_ref().and_then(|offer| {
-            answer_call_limited(
-                offer,
-                &self.local,
-                self.local_video.as_ref(),
-                ours,
-                Some(&self.last_sent),
-            )
+        // Refused, the call goes on as it was, with the keys it has.
+        let agreed = wisesip_sdp::parse(offer)
             .ok()
-        });
-        // The streams keep the keys they started with: other keys are refused, and the call goes
-        // on as it was, rather than accepted into silence.
-        let agreed = agreed.filter(|(_, new)| {
-            let same_video_keys = match &new.video {
-                Some(video) => video.crypto == self.video_crypto,
-                // Declined: fine, unless it is for keys of a kind we do not take.
-                None => {
-                    self.video_crypto.is_none()
-                        || !offer.as_ref().is_some_and(has_unusable_video_keys)
-                }
-            };
-            new.audio.crypto == self.crypto && same_video_keys
-        });
+            .and_then(|offer| self.agree(&offer, ours));
         let Some((mut answer, negotiated)) = agreed else {
             let refusal = call.refuse_reinvite(488, "Not Acceptable Here").ok()?;
             return Some((refusal, None));
@@ -805,6 +824,61 @@ impl Reoffers {
         self.last_sent = answer;
         self.unsent = false;
         Some((ok, change))
+    }
+
+    /// Our answer to the re-INVITE's `offer`, and what it agrees to; `None` when we refuse it.
+    ///
+    /// An encrypted call stays encrypted, whatever was wanted of it at first. When the far end
+    /// has a new key for a stream, so have we: its media may be handled elsewhere now, where
+    /// nobody knows how many packets our old key has seen (RFC 4568 section 7.1.4).
+    fn agree(
+        &mut self,
+        offer: &SessionDescription,
+        direction: Direction,
+    ) -> Option<(SessionDescription, CallNegotiated)> {
+        let mut local = self.local.clone();
+        let mut local_video = self.local_video.clone();
+        if let Some(key) = &mut local.crypto {
+            key.optional &= self.crypto.is_none();
+        }
+        let answer = |local: &LocalAudio, video: Option<&LocalVideo>| {
+            answer_call_limited(offer, local, video, direction, Some(&self.last_sent)).ok()
+        };
+        let mut agreed = answer(&local, local_video.as_ref())?;
+        let new = &agreed.1;
+        // Video that is declined for keys of a kind we do not take is refused, not dropped.
+        if new.video.is_none() && self.video_crypto.is_some() && has_unusable_video_keys(offer) {
+            return None;
+        }
+        let new_video = new.video.as_ref().and_then(|video| video.crypto.as_ref());
+        let changes = [
+            key_change(self.crypto.as_ref(), new.audio.crypto.as_ref()),
+            key_change(self.video_crypto.as_ref(), new_video),
+        ];
+        if changes.contains(&KeyChange::Unsafe) {
+            return None;
+        }
+        if changes.contains(&KeyChange::New) {
+            let audio = local.crypto.as_mut().map(|key| &mut key.key);
+            let video = local_video.as_mut().and_then(|v| v.crypto.as_mut());
+            for (change, key) in changes.into_iter().zip([audio, video]) {
+                if change == KeyChange::New {
+                    *key? = self.new_key()?;
+                }
+            }
+            agreed = answer(&local, local_video.as_ref())?;
+            if let (Some(ours), Some(new)) = (&mut self.local.crypto, local.crypto) {
+                ours.key = new.key;
+            }
+            self.local_video = local_video;
+        }
+        Some(agreed)
+    }
+
+    fn new_key(&self) -> Option<InlineKey> {
+        let key = self.srtp.as_ref()?.inline_key();
+        key.inspect_err(|e| tracing::warn!("no new SRTP key: {e}"))
+            .ok()
     }
 
     /// The hold fields of the report, once the streams have stopped. `sent` is the RTP packets

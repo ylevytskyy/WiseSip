@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use wisesip_sdp::{InlineKey, LocalVideo};
+use wisesip_sdp::{LocalKey, LocalVideo};
 use wisesip_sip::digest::has_control_char;
 use wisesip_sip::registration::{Registration, RegistrationConfig, RegistrationEvent};
 use wisesip_sip::{Request, Response};
@@ -163,8 +163,10 @@ impl From<TxError> for RegisterError {
 pub struct Client {
     pub(crate) driver: Driver,
     keepalive_interval: Duration,
-    /// With it, calls are SRTP or refused (`MediaEncryption::Required`, SDES keys).
-    srtp: Option<Srtp>,
+    /// With it, calls are SRTP with SDES keys: or refused, or plain when `plain_will_do`.
+    pub(crate) srtp: Option<Srtp>,
+    /// `MediaEncryption::Optional`.
+    plain_will_do: bool,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -226,6 +228,7 @@ impl Client {
             driver,
             keepalive_interval: KEEPALIVE_INTERVAL,
             srtp: None,
+            plain_will_do: false,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -261,22 +264,29 @@ impl Client {
     ) -> Result<Client, MediaEncryptionError> {
         self.srtp = match (encryption, key_exchange) {
             (MediaEncryption::Off, _) => None,
-            (MediaEncryption::Required, _) if self.driver.transport() != Transport::Tls => {
+            _ if self.driver.transport() != Transport::Tls => {
                 return Err(MediaEncryptionError::NeedsTls);
             }
-            (MediaEncryption::Required, KeyExchange::Dtls) => {
+            (_, KeyExchange::Dtls) => {
                 return Err(MediaEncryptionError::DtlsNotSupported);
             }
-            (MediaEncryption::Required, KeyExchange::Sdes) => Some(Srtp(provider)),
+            (_, KeyExchange::Sdes) => Some(Srtp(provider)),
         };
+        self.plain_will_do = encryption == MediaEncryption::Optional;
         Ok(self)
     }
 
     /// The sockets of a call's audio, and our key for it when calls are encrypted.
-    pub(crate) async fn bind_audio(&self) -> io::Result<(MediaSession, Option<InlineKey>)> {
+    pub(crate) async fn bind_audio(&self) -> io::Result<(MediaSession, Option<LocalKey>)> {
         let media = MediaSession::bind(self.media_bind_address()).await?;
         Ok(match &self.srtp {
-            Some(srtp) => (media.with_srtp(srtp.0.clone()), Some(srtp.inline_key()?)),
+            Some(srtp) => {
+                let key = LocalKey {
+                    key: srtp.inline_key()?,
+                    optional: self.plain_will_do,
+                };
+                (media.with_srtp(srtp.0.clone()), Some(key))
+            }
             None => (media, None),
         })
     }
