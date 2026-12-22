@@ -2,7 +2,7 @@
 
 use clap::{Args, ValueEnum};
 use std::path::PathBuf;
-use wisesip_core::{Client, VideoOptions};
+use wisesip_core::Client;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 enum MediaEncryptionArg {
@@ -20,26 +20,19 @@ enum KeyExchangeArg {
 
 #[derive(Args, Default)]
 pub(crate) struct EncryptionArgs {
-    /// `required`: calls are SRTP or refused, and audio only for now. Needs `--transport tls`.
+    /// `required`: calls are SRTP or refused, with a key for each stream. Needs `--transport tls`.
     #[arg(long, value_enum, default_value_t)]
     media_encryption: MediaEncryptionArg,
     /// How the SRTP keys are agreed: in the SDP (`sdes`), or by DTLS (not supported yet).
     #[arg(long, value_enum, default_value_t)]
     key_exchange: KeyExchangeArg,
-    /// For tests: write the SHA-256 of every audio payload, before encryption and after
-    /// decryption, to this file, one per line.
+    /// For tests: write a line to this file for every RTP packet, before encryption and after
+    /// decryption: SSRC, sequence number, size and the SHA-256 of its payload.
     #[arg(long, hide = true)]
     debug_plain_hashes: Option<PathBuf>,
 }
 
 impl EncryptionArgs {
-    /// Say so when the video that was asked for will not be there.
-    pub(crate) fn note_audio_only(&self, video: &VideoOptions) {
-        if self.media_encryption == MediaEncryptionArg::Required && video.enabled() {
-            eprintln!("encrypted calls have no video yet: audio only");
-        }
-    }
-
     #[cfg(feature = "srtp")]
     pub(crate) fn apply(self, client: Client) -> Result<Client, String> {
         use std::sync::Arc;
@@ -134,9 +127,18 @@ mod hashes {
 
     impl HashingSession {
         fn log(&self, packet: &[u8]) {
-            let hash = wisesip_crypto::sha256(packet.get(RTP_HEADER..).unwrap_or_default());
-            let mut line: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-            line.push('\n');
+            let Some((header, payload)) = packet.split_at_checked(RTP_HEADER) else {
+                return;
+            };
+            let hex =
+                |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+            let line = format!(
+                "{} {} {} {}\n",
+                hex(&header[8..12]),
+                u16::from_be_bytes([header[2], header[3]]),
+                packet.len(),
+                hex(&wisesip_crypto::sha256(payload)),
+            );
             if let Ok(mut file) = self.1.lock() {
                 let _ = file.write_all(line.as_bytes());
             }

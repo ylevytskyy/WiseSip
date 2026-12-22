@@ -5,7 +5,8 @@
 use crate::client::Ids;
 use crate::gate::SendGate;
 use crate::live::{VideoFeed, VideoIo};
-use crate::media::{Heard, Mark, MediaSession, SourceLock};
+use crate::media::{Heard, Mark, MediaSession, SourceLock, first_sequence};
+use crate::srtp::{Protection, SrtpProvider};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -182,6 +183,13 @@ impl VideoSession {
         })
     }
 
+    /// Encrypt the stream with `provider` when keys are agreed for it.
+    pub fn with_srtp(self, provider: Arc<dyn SrtpProvider>) -> VideoSession {
+        VideoSession {
+            media: self.media.with_srtp(provider),
+        }
+    }
+
     /// The RTP port, for the session description.
     pub fn local_port(&self) -> u16 {
         self.media.local_port()
@@ -244,7 +252,7 @@ impl VideoSession {
         let ids = Ids::new();
         let random = || u64::from_str_radix(&ids.next(), 16).unwrap_or(1);
         let mut config = options.stream_config(negotiated.payload_type, random() as u32, cname);
-        config.first_sequence = random() as u16;
+        config.first_sequence = first_sequence(random());
         config.first_timestamp = random() as u32;
         let mut stream = VideoStream::new(config, Instant::now()).map_err(io::Error::other)?;
         // A capture for tests: the pictures received, as Annex B, in the file this names.
@@ -256,6 +264,7 @@ impl VideoSession {
         if let Some(tap) = io.tap {
             stream.on_picture(Box::new(move |frame| tap(frame)));
         }
+        let protection = self.media.protection(negotiated.crypto.as_ref());
         let (rtp, rtcp) = self.media.into_std()?;
         let stop = Arc::new(AtomicBool::new(false));
         let heard = Heard::new();
@@ -269,6 +278,7 @@ impl VideoSession {
             commands: command_rx,
             rtp,
             rtcp,
+            protection,
             stream,
             rtp_lock: SourceLock::default(),
             rtcp_lock: SourceLock::default(),
@@ -378,6 +388,7 @@ struct Run {
     commands: mpsc::Receiver<VideoCommand>,
     rtp: std::net::UdpSocket,
     rtcp: std::net::UdpSocket,
+    protection: Protection,
     stream: VideoStream,
     rtp_lock: SourceLock,
     rtcp_lock: SourceLock,
@@ -461,12 +472,15 @@ impl Run {
                     break;
                 };
                 busy = true;
-                let datagram = &buf[..n];
+                // What does not decrypt is as if it had not come: not heard, and no lock.
+                let Some(packet) = self.protection.open_rtp(&buf[..n]) else {
+                    continue;
+                };
                 if self.rtp_lock.admit(from, self.remote, || {
-                    wisesip_rtp::RtpPacket::parse(datagram).is_ok()
+                    wisesip_rtp::RtpPacket::parse(&packet).is_ok()
                 }) {
                     self.heard.mark();
-                    let _ = self.stream.handle_rtp(&buf[..n], Instant::now());
+                    let _ = self.stream.handle_rtp(&packet, Instant::now());
                 }
             }
             for _ in 0..READS_PER_PASS {
@@ -477,14 +491,16 @@ impl Run {
                     break;
                 };
                 busy = true;
-                let datagram = &buf[..n];
+                let Some(packet) = self.protection.open_rtcp(&buf[..n]) else {
+                    continue;
+                };
                 let remote_rtcp =
                     SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
                 if self.rtcp_lock.admit(from, remote_rtcp, || {
-                    wisesip_rtp::parse_rtcp(datagram).is_ok()
+                    wisesip_rtp::parse_rtcp(&packet).is_ok()
                 }) {
                     self.heard.mark();
-                    let _ = self.stream.handle_rtcp(&buf[..n], Instant::now());
+                    let _ = self.stream.handle_rtcp(&packet, Instant::now());
                 }
             }
             let now = Instant::now();
@@ -509,7 +525,10 @@ impl Run {
                     match self.stream.send_frame(&picture) {
                         Ok(packets) => {
                             send_until(&self.stop, &self.gate, packets, |packet| {
-                                if self.rtp.send_to(packet, self.remote).is_ok() {
+                                let sealed = self.protection.seal_rtp(packet.to_vec());
+                                if sealed.is_some_and(|sealed| {
+                                    self.rtp.send_to(&sealed, self.remote).is_ok()
+                                }) {
                                     self.sent.fetch_add(1, Ordering::AcqRel);
                                 }
                             });
@@ -526,7 +545,9 @@ impl Run {
             for report in self.stream.poll_rtcp(Instant::now()).into_iter() {
                 let remote_rtcp =
                     SocketAddr::new(self.remote.ip(), self.remote.port().wrapping_add(1));
-                let _ = self.rtcp.send_to(&report, remote_rtcp);
+                if let Some(report) = self.protection.seal_rtcp(report) {
+                    let _ = self.rtcp.send_to(&report, remote_rtcp);
+                }
             }
             if !busy {
                 std::thread::sleep(IDLE);

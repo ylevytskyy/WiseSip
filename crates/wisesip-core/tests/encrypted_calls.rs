@@ -368,9 +368,10 @@ async fn dtls_is_refused_by_name() {
 }
 
 #[tokio::test]
-async fn the_offer_is_encrypted_audio_only_and_its_answer_is_taken() {
+async fn the_offer_encrypts_audio_and_video_with_a_key_each() {
     let crypto = format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{PEER_KEY}");
-    let server = server(Some(&["m=audio PORT RTP/SAVP 0", &crypto]), None).await;
+    let answer = ["m=audio PORT RTP/SAVP 0", &crypto, "m=video 0 RTP/SAVP 96"];
+    let server = server(Some(&answer), None).await;
     let client = server.client().await;
     let (progress, _kept) = mpsc::unbounded_channel();
     client
@@ -380,15 +381,13 @@ async fn the_offer_is_encrypted_audio_only_and_its_answer_is_taken() {
     let invites = server.requests(Method::Invite);
     let offer = String::from_utf8(invites[0].body.to_vec()).unwrap();
     assert!(offer.contains(" RTP/SAVP "), "{offer}");
-    assert!(
-        !offer.contains("RTP/AVP") && !offer.contains("m=video"),
-        "{offer}"
-    );
-    assert_eq!(offer.matches("a=crypto:").count(), 1);
-    assert!(
-        offer.contains(&format!("inline:{}\r\n", OUR_KEYS[0])),
-        "{offer}"
-    );
+    assert!(!offer.contains("RTP/AVP"), "{offer}");
+    let (audio, video) = offer.split_once("m=video ").unwrap();
+    for (line, key) in [(audio, OUR_KEYS[0]), (video, OUR_KEYS[1])] {
+        assert!(line.contains(" RTP/SAVP "), "{offer}");
+        assert_eq!(line.matches("a=crypto:").count(), 1, "{offer}");
+        assert!(line.contains(&format!("inline:{key}\r\n")), "{offer}");
+    }
     assert!(server.heard_media().await);
 }
 
@@ -536,5 +535,173 @@ async fn unauthentic_packets_are_not_a_sign_of_life() {
         report = call => report.unwrap(),
         () = junk => unreachable!(),
     };
+    assert_eq!(report.reason, EndReason::MediaTimeout);
+}
+
+const H264: [&str; 2] = [
+    "a=rtpmap:96 H264/90000",
+    "a=fmtp:96 profile-level-id=42C01E;packetization-mode=1",
+];
+/// 30 bytes of 9, as `base64` prints them.
+const PEER_VIDEO_KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ";
+
+/// Encrypted video is taken with our second key, and a re-INVITE keeps the video's keys too:
+/// another key or suite for the video alone is refused, and the call goes on as it was.
+#[tokio::test]
+async fn encrypted_video_is_taken_and_a_reinvite_keeps_its_keys_or_is_refused() {
+    let line = |suite: &str, key: &str| format!("a=crypto:1 {suite} inline:{key}");
+    let (s80, s32) = ("AES_CM_128_HMAC_SHA1_80", "AES_CM_128_HMAC_SHA1_32");
+    let (s256, lifetime) = ("AES_256_CM_HMAC_SHA1_80", format!("{PEER_KEY}|2^20"));
+    let audio = line(s80, PEER_KEY);
+    let with_video = |video: &str, more: &[&'static str]| -> Vec<String> {
+        let lines = [
+            "m=audio PORT RTP/SAVP 0",
+            &audio,
+            "m=video PORT RTP/SAVP 96",
+            H264[0],
+            H264[1],
+            video,
+        ];
+        let lines = lines.iter().chain(more);
+        lines.map(|line| line.to_string()).collect()
+    };
+    let same = with_video(&line(s80, PEER_VIDEO_KEY), &[]);
+    let same: Vec<&str> = same.iter().map(String::as_str).collect();
+    let server = server(None, Some(&same)).await;
+    let port = server.media.local_addr().unwrap().port();
+    let script = async {
+        let answered = server.final_response().await;
+        assert_eq!(answered.status, 200);
+        let answer = String::from_utf8(answered.body.to_vec()).unwrap();
+        let (_, video) = answer.split_once("m=video ").unwrap();
+        assert!(!video.starts_with("0 "), "{answer}");
+        assert!(video.contains(" RTP/SAVP "), "{answer}");
+        assert!(video.contains(&line(s80, OUR_KEYS[1])), "{answer}");
+
+        let to = answered.headers.get("To").unwrap().to_string();
+        let send = |method, cseq, body: &str| {
+            let bytes = request(server.port, method, cseq, &to, body);
+            server.send.send(bytes).unwrap();
+        };
+        send(Method::Ack, 1, "");
+        let offers = [
+            (with_video(&line(s80, PEER_KEY), &[]), 488),
+            (with_video(&line(s32, PEER_VIDEO_KEY), &[]), 488),
+            (with_video(&line(s256, PEER_VIDEO_KEY), &[]), 488),
+            (with_video(&line(s80, &lifetime), &[]), 488),
+            (with_video(&line(s80, PEER_VIDEO_KEY), &["a=sendonly"]), 200),
+            (with_video(&line(s80, PEER_VIDEO_KEY), &[]), 200),
+        ];
+        for (cseq, (offer, status)) in (2..).zip(offers) {
+            let offer: Vec<&str> = offer.iter().map(String::as_str).collect();
+            send(Method::Invite, cseq, &description(port, &offer));
+            let response = server.final_response_to(cseq).await;
+            assert_eq!(response.status, status, "{offer:?}");
+            send(Method::Ack, cseq, "");
+            if status == 200 {
+                let answer = String::from_utf8(response.body.to_vec()).unwrap();
+                let (_, video) = answer.split_once("m=video ").unwrap();
+                assert!(video.contains(OUR_KEYS[1]), "{answer}");
+            }
+        }
+        // Plain video is declined and the encrypted audio stays; video may come back after it.
+        let good = with_video(&line(s80, PEER_VIDEO_KEY), &[]);
+        let plain: Vec<String> = good
+            .iter()
+            .filter(|l| !l.contains(PEER_VIDEO_KEY))
+            .map(|l| l.replace("m=video PORT RTP/SAVP", "m=video PORT RTP/AVP"))
+            .collect();
+        for (cseq, offer, has_video) in [(20, &plain, false), (21, &good, true)] {
+            let offer: Vec<&str> = offer.iter().map(String::as_str).collect();
+            send(Method::Invite, cseq, &description(port, &offer));
+            let response = server.final_response_to(cseq).await;
+            assert_eq!(response.status, 200);
+            send(Method::Ack, cseq, "");
+            let answer = String::from_utf8(response.body.to_vec()).unwrap();
+            let (audio, video) = answer.split_once("m=video ").unwrap();
+            assert!(audio.contains(OUR_KEYS[0]), "{answer}");
+            assert_eq!(!video.starts_with("0 "), has_video, "{answer}");
+            assert_eq!(video.contains(OUR_KEYS[1]), has_video, "{answer}");
+        }
+    };
+    listen_while(&server, script).await;
+}
+
+/// A plain or keyless answer for the video leaves an encrypted audio call, and nothing but its
+/// audio goes out.
+#[tokio::test]
+async fn a_video_answer_without_keys_gives_no_video() {
+    let audio = format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{PEER_KEY}");
+    for profile in ["RTP/AVP", "RTP/SAVP"] {
+        let pictures = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = pictures.local_addr().unwrap().port();
+        let video = format!("m=video {port} {profile} 96");
+        let answer = ["m=audio PORT RTP/SAVP 0", &audio, &video, H264[0], H264[1]];
+        let server = server(Some(&answer), None).await;
+        let client = server.client().await;
+        let (progress, _kept) = mpsc::unbounded_channel();
+        // Long enough for a debug build to encode a picture.
+        let options = CallOptions {
+            duration: Duration::from_secs(2),
+            ..call_options()
+        };
+        client
+            .call_with_video(server.account(), options, camera(), progress)
+            .await
+            .unwrap();
+        assert!(server.heard_media().await, "{profile}");
+        let mut buf = [0u8; 2048];
+        let heard = pictures.recv_from(&mut buf);
+        let heard = tokio::time::timeout(Duration::from_millis(300), heard).await;
+        assert!(heard.is_err(), "{profile}: a video packet went out");
+    }
+}
+
+/// The encrypted video goes out, and packets on its ports that do not authenticate do not keep a
+/// dead call alive.
+#[tokio::test]
+async fn unauthentic_video_is_not_a_sign_of_life() {
+    let line = |key: &str| format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}");
+    let (audio, keys) = (line(PEER_KEY), line(PEER_VIDEO_KEY));
+    let pictures = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = pictures.local_addr().unwrap().port();
+    let video = format!("m=video {port} RTP/SAVP 96");
+    let answer = [
+        "m=audio PORT RTP/SAVP 0",
+        &audio,
+        &video,
+        H264[0],
+        H264[1],
+        &keys,
+    ];
+    let server = server(Some(&answer), None).await;
+    let client = server.client().await;
+    let options = CallOptions {
+        duration: Duration::from_secs(8),
+        media_timeout: Duration::from_secs(2),
+        ..call_options()
+    };
+    let (progress, _kept) = mpsc::unbounded_channel();
+    let call = client.call_with_video(server.account(), options, camera(), progress);
+    let mut video_heard = false;
+    let junk = async {
+        let mut buf = [0u8; 2048];
+        let (n, rtp) = pictures.recv_from(&mut buf).await.unwrap();
+        video_heard = n > 12 && buf[1] & 0x7F == 96;
+        let rtcp = SocketAddr::new(rtp.ip(), rtp.port() + 1);
+        let mut packet = vec![0x80, 96, 0, 1, 0, 0, 0, 1, 9, 9, 9, 9];
+        packet.resize(182, 0x55);
+        loop {
+            pictures.send_to(&packet, rtp).await.unwrap();
+            let report = [0x80, 201, 0, 1, 9, 9, 9, 9];
+            pictures.send_to(&report, rtcp).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let report = tokio::select! {
+        report = call => report.unwrap(),
+        () = junk => unreachable!(),
+    };
+    assert!(video_heard, "no video packet went out");
     assert_eq!(report.reason, EndReason::MediaTimeout);
 }

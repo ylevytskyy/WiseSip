@@ -148,3 +148,35 @@ pub(crate) fn first_usable(media: &Media) -> Option<CryptoLine> {
         .filter(|a| a.name == "crypto")
         .find_map(|a| CryptoLine::parse(a.value.as_deref()?))
 }
+
+/// Our line in the answer to the offered line `media`, and what is agreed with it: their tag and
+/// suite with our own key (RFC 4568 section 5.1.2). `None` without a line we can use.
+pub(crate) fn answer_with(
+    media: &Media,
+    key: &InlineKey,
+) -> Option<(CryptoLine, NegotiatedCrypto)> {
+    let theirs = first_usable(media)?;
+    let agreed = NegotiatedCrypto {
+        suite: theirs.suite,
+        local: key.clone(),
+        remote: theirs.key.clone(),
+    };
+    let ours = CryptoLine {
+        key: key.clone(),
+        ..theirs
+    };
+    Some((ours, agreed))
+}
+
+/// What the answered line `media` agrees to of our line `offered`: it takes the tag and suite we
+/// offered, with the peer's key. `None` when it does not.
+pub(crate) fn accept(offered: &Media, media: &Media) -> Option<NegotiatedCrypto> {
+    let ours = first_usable(offered)?;
+    let theirs = first_usable(media)
+        .filter(|theirs| (theirs.tag, theirs.suite) == (ours.tag, ours.suite))?;
+    Some(NegotiatedCrypto {
+        suite: ours.suite,
+        local: ours.key,
+        remote: theirs.key,
+    })
+}

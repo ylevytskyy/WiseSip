@@ -196,10 +196,13 @@ fn an_answer_that_leaves_the_encryption_out_is_refused() {
     );
 }
 
-/// Video has no keys before S3: it is never offered or taken beside encrypted audio.
+/// Video without a key is never offered or taken beside encrypted audio.
 #[test]
 fn no_plain_video_beside_encrypted_audio() {
-    let video = LocalVideo { port: 40002 };
+    let video = LocalVideo {
+        port: 40002,
+        crypto: None,
+    };
     let offer = call_offer(&local(Some(key(0))), &video);
     assert_eq!(offer.media.len(), 1);
 

@@ -3,7 +3,7 @@
 use crate::driver::{Driver, TxError};
 use crate::media::MediaSession;
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
-use crate::video::VideoOptions;
+use crate::video::{VideoOptions, VideoSession};
 use std::{
     collections::hash_map::RandomState,
     fmt,
@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use wisesip_sdp::InlineKey;
+use wisesip_sdp::{InlineKey, LocalVideo};
 use wisesip_sip::digest::has_control_char;
 use wisesip_sip::registration::{Registration, RegistrationConfig, RegistrationEvent};
 use wisesip_sip::{Request, Response};
@@ -251,8 +251,8 @@ impl Client {
     }
 
     /// Encrypt the media of every call as `encryption` says, with SRTP from `provider` and keys
-    /// agreed by `key_exchange`. Refused unless the client's signalling goes over TLS. Encrypted
-    /// calls are audio only for now: video is neither offered nor taken.
+    /// agreed by `key_exchange`, one for each stream. Refused unless the client's signalling goes
+    /// over TLS.
     pub fn with_media_encryption(
         mut self,
         encryption: MediaEncryption,
@@ -281,12 +281,25 @@ impl Client {
         })
     }
 
-    /// Whether a call may have video as `video` asks: not while calls are encrypted.
-    pub(crate) fn takes_video(&self, video: &VideoOptions) -> bool {
-        if video.enabled() && self.srtp.is_some() {
-            tracing::warn!("encrypted calls have no video yet: audio only");
+    /// The sockets of a call's video, never the audio's, and our side of it for the session
+    /// description, with a key of its own when calls are encrypted. `None` when `video` is off.
+    pub(crate) async fn bind_video(
+        &self,
+        video: &VideoOptions,
+    ) -> io::Result<Option<(VideoSession, LocalVideo)>> {
+        if !video.enabled() {
+            return Ok(None);
         }
-        video.enabled() && self.srtp.is_none()
+        let session = VideoSession::bind(self.media_bind_address()).await?;
+        let (session, crypto) = match &self.srtp {
+            Some(srtp) => (session.with_srtp(srtp.0.clone()), Some(srtp.inline_key()?)),
+            None => (session, None),
+        };
+        let local = LocalVideo {
+            port: session.local_port(),
+            crypto,
+        };
+        Ok(Some((session, local)))
     }
 
     /// REGISTER `account`, answering one digest challenge. Each request is sent once per

@@ -16,7 +16,10 @@ fn local() -> LocalAudio {
 }
 
 fn video() -> LocalVideo {
-    LocalVideo { port: 40002 }
+    LocalVideo {
+        port: 40002,
+        crypto: None,
+    }
 }
 
 fn sdp(lines: &[&str]) -> SessionDescription {

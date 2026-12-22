@@ -152,6 +152,7 @@ fn video_negotiated(remote_port: u16) -> VideoNegotiated {
         remote: SocketAddr::new(LOCAL, remote_port),
         direction: Direction::SendRecv,
         packetization_mode: 1,
+        crypto: None,
     }
 }
 

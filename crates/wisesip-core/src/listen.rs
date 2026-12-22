@@ -1081,13 +1081,7 @@ impl Client {
         }
         // The sockets, and the source and sink (checked once already when listening began).
         let audio = self.bind_audio().await;
-        let video_session = if self.takes_video(video) {
-            VideoSession::bind(self.media_bind_address())
-                .await
-                .map(Some)
-        } else {
-            Ok(None)
-        };
+        let video_sockets = self.bind_video(video).await;
         let source = live.map_or_else(
             || AudioSource::open(&options.audio_source),
             |live| Ok(live.source()),
@@ -1096,8 +1090,8 @@ impl Client {
             || AudioSink::create(&options.audio_sink),
             |live| Ok(live.sink()),
         );
-        let (Ok((media, crypto)), Ok(video_session), Ok(source), Ok(sink)) =
-            (audio, video_session, source, sink)
+        let (Ok((media, crypto)), Ok(video_sockets), Ok(source), Ok(sink)) =
+            (audio, video_sockets, source, sink)
         else {
             tx.respond(call.reject(500, "Server Internal Error"));
             return None;
@@ -1109,9 +1103,7 @@ impl Client {
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
             crypto,
         };
-        let local_video = video_session.as_ref().map(|session| LocalVideo {
-            port: session.local_port(),
-        });
+        let (video_session, local_video) = video_sockets.unzip();
         // No offer, an unreadable one, or one with nothing we support.
         let agreed = wisesip_sdp::parse(call.offer())
             .ok()
@@ -1306,7 +1298,7 @@ impl Client {
                 let gate = gate_of(settings.ends, id);
                 let video_handle =
                     video_session
-                        .zip(negotiated.video)
+                        .zip(negotiated.video.clone())
                         .and_then(|(session, agreed)| {
                             session
                                 .start_in_call(

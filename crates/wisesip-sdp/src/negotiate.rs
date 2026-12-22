@@ -1,6 +1,6 @@
 //! Audio offer/answer (RFC 3264) for one G.711 stream.
 
-use crate::crypto::{CryptoLine, InlineKey, NegotiatedCrypto, first_usable};
+use crate::crypto::{CryptoLine, InlineKey, NegotiatedCrypto, accept, answer_with};
 use crate::session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, SessionDescription, address_type,
 };
@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 /// The RTP profiles we speak, without a feedback profile: plain RTP, and SRTP (RFC 3711).
-const PROFILE: &str = "RTP/AVP";
-const SECURE_PROFILE: &str = "RTP/SAVP";
+pub(crate) const PROFILE: &str = "RTP/AVP";
+pub(crate) const SECURE_PROFILE: &str = "RTP/SAVP";
 const CLOCK_RATE: u32 = 8000;
 /// The payload type we offer RFC 4733 events on.
 pub(crate) const OFFERED_EVENT_PAYLOAD_TYPE: u8 = 101;
@@ -180,16 +180,11 @@ pub(crate) fn answer_audio_at(
             Some((*i, *m, pt, format))
         })
         .ok_or(NegotiateError::NoCommonFormat)?;
-    // Their line, and ours: the same tag and suite with our own key (RFC 4568 section 5.1.2).
-    let lines = match &local.crypto {
-        None => None,
+    let (line, crypto) = match &local.crypto {
+        None => (None, None),
         Some(key) => {
-            let theirs = first_usable(media).ok_or(NegotiateError::NoUsableKey)?;
-            let ours = CryptoLine {
-                key: key.clone(),
-                ..theirs
-            };
-            Some((ours, theirs.key))
+            let (line, agreed) = answer_with(media, key).ok_or(NegotiateError::NoUsableKey)?;
+            (Some(line), Some(agreed))
         }
     };
     let remote = remote_of(offer, media)?;
@@ -207,7 +202,7 @@ pub(crate) fn answer_audio_at(
                     &[(payload_type, format)],
                     event_payload_type,
                     direction,
-                    lines.as_ref().map(|(ours, _)| ours),
+                    line.as_ref(),
                 )
             } else {
                 // RFC 3264 section 6: a declined stream keeps its place, with port 0.
@@ -230,11 +225,7 @@ pub(crate) fn answer_audio_at(
             remote,
             direction,
             event_payload_type,
-            crypto: lines.map(|(ours, remote)| NegotiatedCrypto {
-                suite: ours.suite,
-                local: ours.key,
-                remote,
-            }),
+            crypto,
         },
     ))
 }
@@ -265,16 +256,7 @@ pub fn accept_answer(
         return Err(NegotiateError::NoAudioStream);
     }
     let crypto = if offered.protocol == SECURE_PROFILE {
-        let ours = first_usable(offered).ok_or(NegotiateError::NoUsableKey)?;
-        // The answer takes a line we offered: its tag and suite, with the peer's key.
-        let theirs = first_usable(media)
-            .filter(|theirs| (theirs.tag, theirs.suite) == (ours.tag, ours.suite))
-            .ok_or(NegotiateError::NoUsableKey)?;
-        Some(NegotiatedCrypto {
-            suite: ours.suite,
-            local: ours.key,
-            remote: theirs.key,
-        })
+        Some(accept(offered, media).ok_or(NegotiateError::NoUsableKey)?)
     } else {
         None
     };

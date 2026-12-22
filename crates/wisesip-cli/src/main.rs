@@ -659,7 +659,6 @@ async fn call(
     video: VideoOptions,
     (dtmf, hold): (&DtmfArgs, &HoldArgs),
 ) -> ExitCode {
-    account.encryption.note_audio_only(&video);
     let (client, account) = match connect(account).await {
         Ok(connected) => connected,
         Err(code) => return code,
@@ -839,7 +838,6 @@ async fn stop_signal() {
 }
 
 async fn listen(options: ListenOptions, account: AccountArgs, video: VideoOptions) -> ExitCode {
-    account.encryption.note_audio_only(&video);
     let (client, account) = match connect(account).await {
         Ok(connected) => connected,
         Err(code) => return code,

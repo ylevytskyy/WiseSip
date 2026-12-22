@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
     CallNegotiated, Direction, LocalAudio, LocalVideo, NegotiatedCrypto, SessionDescription,
-    accept_call_answer, answer_call_limited, reoffer,
+    accept_call_answer, answer_call_limited, has_unusable_video_keys, reoffer,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage,
@@ -229,7 +229,10 @@ pub(crate) struct HoldReport {
 
 /// Where the far end receives audio and video, as `agreed` has it.
 fn remotes_of(agreed: &CallNegotiated) -> (SocketAddr, Option<SocketAddr>) {
-    (agreed.audio.remote, agreed.video.map(|video| video.remote))
+    (
+        agreed.audio.remote,
+        agreed.video.as_ref().map(|video| video.remote),
+    )
 }
 
 /// The state a call needs to answer the far end's re-INVITEs and to send its own.
@@ -246,8 +249,9 @@ pub(crate) struct Reoffers {
     /// Where the far end receives audio and video, after the last re-offer: a re-INVITE that
     /// leaves these and our directions as they were is a session refresh.
     remotes: (SocketAddr, Option<SocketAddr>),
-    /// The keys the audio runs on, for the whole call.
+    /// The keys the audio and the video run on, for the whole call.
     crypto: Option<NegotiatedCrypto>,
+    video_crypto: Option<NegotiatedCrypto>,
     /// Session refreshes of ours that were answered with a 2xx.
     refreshes_sent: u32,
     /// Re-INVITEs of the far end that changed nothing.
@@ -280,6 +284,7 @@ impl Reoffers {
             sending: sends(agreed.audio.direction),
             remotes: remotes_of(agreed),
             crypto: agreed.audio.crypto.clone(),
+            video_crypto: agreed.video.as_ref().and_then(|v| v.crypto.clone()),
             refreshes_sent: 0,
             refreshes_received: 0,
             refresh_after: None,
@@ -656,7 +661,7 @@ impl Reoffers {
         let (audio_sends, video_sends) = match agreed {
             Some(agreed) => (
                 sends(agreed.audio.direction),
-                agreed.video.is_some_and(|v| sends(v.direction)),
+                agreed.video.as_ref().is_some_and(|v| sends(v.direction)),
             ),
             None => (self.sending, self.sending),
         };
@@ -675,7 +680,9 @@ impl Reoffers {
             Some(video) => video
                 .direct(
                     video_sends && !holding,
-                    agreed.and_then(|agreed| agreed.video).map(|v| v.remote),
+                    agreed
+                        .and_then(|agreed| agreed.video.as_ref())
+                        .map(|v| v.remote),
                 )
                 .await
                 .unwrap_or_default(),
@@ -737,9 +744,10 @@ impl Reoffers {
         } else {
             Direction::SendRecv
         };
-        let agreed = wisesip_sdp::parse(offer).ok().and_then(|offer| {
+        let offer = wisesip_sdp::parse(offer).ok();
+        let agreed = offer.as_ref().and_then(|offer| {
             answer_call_limited(
-                &offer,
+                offer,
                 &self.local,
                 self.local_video.as_ref(),
                 ours,
@@ -749,7 +757,17 @@ impl Reoffers {
         });
         // The streams keep the keys they started with: other keys are refused, and the call goes
         // on as it was, rather than accepted into silence.
-        let agreed = agreed.filter(|(_, new)| new.audio.crypto == self.crypto);
+        let agreed = agreed.filter(|(_, new)| {
+            let same_video_keys = match &new.video {
+                Some(video) => video.crypto == self.video_crypto,
+                // Declined: fine, unless it is for keys of a kind we do not take.
+                None => {
+                    self.video_crypto.is_none()
+                        || !offer.as_ref().is_some_and(has_unusable_video_keys)
+                }
+            };
+            new.audio.crypto == self.crypto && same_video_keys
+        });
         let Some((mut answer, negotiated)) = agreed else {
             let refusal = call.refuse_reinvite(488, "Not Acceptable Here").ok()?;
             return Some((refusal, None));

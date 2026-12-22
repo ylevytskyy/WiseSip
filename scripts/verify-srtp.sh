@@ -2,15 +2,17 @@
 # Encrypted media against the docker Asterisk (ADR 0011), proven on a capture taken at the PBX.
 #
 #   scripts/verify-srtp.sh sdes-audio
+#   scripts/verify-srtp.sh sdes-video
 #
-# sdes-audio: 1231 calls 1232 over TLS with `--media-encryption required --key-exchange sdes`. Both endpoints take
-# SRTP only. Stages:
+# 1231 calls 1232 over TLS with `--media-encryption required --key-exchange sdes`, with audio only or with a camera
+# on both sides. Both endpoints take SRTP only. Stages:
 #   build    the release CLI
 #   pbx      the container is healthy, idle, and has the SDES endpoints and tcpdump
-#   call     the call connects, and each side receives at least 90% of the expected frames
+#   call     the call connects, and each side receives at least 90% of the expected audio frames, and decodes at
+#            least as many pictures as scripts/verify-tls.sh asks for
 #   capture  every packet on the PBX's media ports is SRTP or SRTCP (scripts/srtp-capture-check.py)
 # Prints PASS or FAIL per stage. A failed build or pbx stage ends it; the capture is checked after a failed call too,
-# as it says what went out. Logs: .logs/srtp/verify-srtp/. Exit 0: all stages pass;
+# as it says what went out. Logs: .logs/srtp/verify-srtp/<mode>/. Exit 0: all stages pass;
 # 1: a stage failed; 2: the setup is missing (docker, the container). No other call may use the PBX meanwhile.
 set -euo pipefail
 
@@ -22,9 +24,19 @@ PBX_HOST="${WISESIP_PBX_HOST:-127.0.0.1}"
 TLS_PORT="${WISESIP_TLS_PORT:-5071}"
 CA_FILE="${WISESIP_CA_FILE:-docker/asterisk/tls/ca.pem}"
 BIN="${CARGO_TARGET_DIR:-target}/release/wisesip"
+MODE="${1:-}"
+[[ "$MODE" == sdes-audio || "$MODE" == sdes-video ]] && [[ $# -eq 1 ]] \
+  || { echo "usage: $0 sdes-audio|sdes-video" >&2; exit 2; }
 DURATION=8
+MIN_DECODED=0
+VIDEO=()
+if [[ "$MODE" == sdes-video ]]; then
+  DURATION=12
+  MIN_DECODED=150
+  VIDEO=(--video-source camera)
+fi
 MIN_RECEIVED=$((DURATION * 50 * 90 / 100))
-LOG_DIR=".logs/srtp/verify-srtp"
+LOG_DIR=".logs/srtp/verify-srtp/$MODE"
 LISTENER=""
 CALLER=""
 CAPTURE=""
@@ -111,7 +123,7 @@ stage_pbx() {
 
 # side <who> <output>: the call ended well and heard enough.
 side() {
-  local line received
+  local line received decoded
   line="$(grep '^ENDED ' "$2" | tail -n 1 || true)"
   [[ -n "$line" ]] || { STAGE_REASON="$1: no ENDED line: $(tail -n 1 "$2")"; return 1; }
   received="$(grep -oE ' rtp_received=[0-9]+' <<<"$line" | cut -d= -f2)"
@@ -119,20 +131,25 @@ side() {
     STAGE_REASON="$1: rtp_received=${received:-none}, below $MIN_RECEIVED: $line"
     return 1
   fi
+  decoded="$(grep -oE ' video_frames_decoded=[0-9]+' <<<"$line" | cut -d= -f2 || true)"
+  if (( ${decoded:-0} < MIN_DECODED )); then
+    STAGE_REASON="$1: video_frames_decoded=${decoded:-none}, below $MIN_DECODED: $line"
+    return 1
+  fi
 }
 
 stage_call() {
   local common=(--domain "$PBX_HOST" --port "$TLS_PORT" --transport tls --ca-file "$CA_FILE"
-    --media-encryption required --key-exchange sdes)
+    --media-encryption required --key-exchange sdes ${VIDEO[@]+"${VIDEO[@]}"})
   docker exec "$PBX_CONTAINER" tcpdump -Z root -i eth0 -s 0 -U -w - 'udp portrange 10100-10199' \
     >"$LOG_DIR/media.pcap" 2>"$LOG_DIR/tcpdump.log" &
   CAPTURE=$!
   wait_for "$LOG_DIR/tcpdump.log" 'listening on' "$CAPTURE" "tcpdump did not start" || return 1
-  "$BIN" listen --user 1232 --password test1232 "${common[@]}" --auto-answer --max-calls 1 \
+  WISESIP_VIDEO_DUMP="$LOG_DIR/callee.h264" "$BIN" listen --user 1232 --password test1232 "${common[@]}" --auto-answer --max-calls 1 \
     --audio-source tone:880 --debug-plain-hashes "$LOG_DIR/callee.hashes" >"$LOG_DIR/listen.out" 2>&1 &
   LISTENER=$!
   wait_for "$LOG_DIR/listen.out" '^LISTENING' "$LISTENER" "wisesip listen did not start" || return 1
-  "$BIN" call 1232 --user 1231 --password test1231 "${common[@]}" --duration "$DURATION" \
+  WISESIP_VIDEO_DUMP="$LOG_DIR/caller.h264" "$BIN" call 1232 --user 1231 --password test1231 "${common[@]}" --duration "$DURATION" \
     --audio-source tone:440 --debug-plain-hashes "$LOG_DIR/caller.hashes" >"$LOG_DIR/call.out" 2>&1 &
   CALLER=$!
   finish "$CALLER" 30 "wisesip call" \
@@ -146,14 +163,14 @@ stage_call() {
 }
 
 stage_capture() {
-  local rc=0
+  local rc=0 videos=()
+  [[ "$MODE" == sdes-video ]] && videos=(--video "$LOG_DIR/caller.h264" "$LOG_DIR/callee.h264")
   python3 -I scripts/srtp-capture-check.py "$LOG_DIR/media.pcap" 1231,1232 \
-    "$LOG_DIR/caller.hashes" "$LOG_DIR/callee.hashes" >"$LOG_DIR/capture.out" 2>&1 || rc=$?
+    "$LOG_DIR/caller.hashes" "$LOG_DIR/callee.hashes" ${videos[@]+"${videos[@]}"} >"$LOG_DIR/capture.out" 2>&1 || rc=$?
   sed 's/^/  /' "$LOG_DIR/capture.out"
   [[ $rc -eq 0 ]] || { STAGE_REASON="$(tail -n 1 "$LOG_DIR/capture.out")"; return 1; }
 }
 
-[[ "${1:-}" == sdes-audio && $# -eq 1 ]] || { echo "usage: $0 sdes-audio" >&2; exit 2; }
 rm -rf "$LOG_DIR"
 mkdir -p "$LOG_DIR"
 failed=0

@@ -14,7 +14,7 @@ use crate::media::{
     SilenceGuard,
 };
 use crate::state::CallId;
-use crate::video::{VideoHandle, VideoOptions, VideoReport, VideoSession};
+use crate::video::{VideoHandle, VideoOptions, VideoReport};
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -23,8 +23,8 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
-    AudioFormat, CallNegotiated, LocalAudio, LocalVideo, NegotiateError, accept_call_answer,
-    agreed_offer, audio_offer, call_offer,
+    AudioFormat, CallNegotiated, LocalAudio, NegotiateError, accept_call_answer, agreed_offer,
+    audio_offer, call_offer,
 };
 use wisesip_sip::{
     Request, Response, SipMessage, Uri,
@@ -507,16 +507,11 @@ impl Client {
         let proxy = proxy?;
         let contact = self.driver.contact_addr(proxy);
         let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
-        // The video sockets are the video's own, never the audio's.
-        let video_session = if self.takes_video(&video) {
-            Some(
-                VideoSession::bind(self.media_bind_address())
-                    .await
-                    .map_err(CallError::Transport)?,
-            )
-        } else {
-            None
-        };
+        let (video_session, local_video) = self
+            .bind_video(&video)
+            .await
+            .map_err(CallError::Transport)?
+            .unzip();
         let cname = format!("{}@{}", account.user, contact.ip());
         let ids = Ids::new();
         let local = LocalAudio {
@@ -526,18 +521,10 @@ impl Client {
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
             crypto,
         };
-        let offer = match &video_session {
-            Some(session) => call_offer(
-                &local,
-                &LocalVideo {
-                    port: session.local_port(),
-                },
-            ),
+        let offer = match &local_video {
+            Some(local_video) => call_offer(&local, local_video),
             None => audio_offer(&local),
         };
-        let local_video = video_session.as_ref().map(|session| LocalVideo {
-            port: session.local_port(),
-        });
         let (mut call, invite) = Call::outgoing(
             CallConfig {
                 user: account.user.clone(),
@@ -602,21 +589,22 @@ impl Client {
             format: negotiated.audio.format,
         });
         let gate = gate_of(control.ends, control.call);
-        let video_handle = video_session
-            .zip(negotiated.video)
-            .and_then(|(session, agreed)| {
-                session
-                    .start_in_call(
-                        &agreed,
-                        video.source,
-                        &video,
-                        cname.clone(),
-                        io.of_call(control.call),
-                        gate.clone(),
-                    )
-                    .inspect_err(|e| tracing::warn!("video not started: {e}"))
-                    .ok()
-            });
+        let video_handle =
+            video_session
+                .zip(negotiated.video.clone())
+                .and_then(|(session, agreed)| {
+                    session
+                        .start_in_call(
+                            &agreed,
+                            video.source,
+                            &video,
+                            cname.clone(),
+                            io.of_call(control.call),
+                            gate.clone(),
+                        )
+                        .inspect_err(|e| tracing::warn!("video not started: {e}"))
+                        .ok()
+                });
         // Our re-offers keep the session as agreed, not as first offered.
         let session = agreed_offer(&offer, &negotiated);
         let mut reoffers = Reoffers::new(

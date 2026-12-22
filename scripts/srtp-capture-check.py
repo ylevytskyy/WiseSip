@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Check that a capture taken on the PBX holds one SRTP audio call and nothing in the clear.
+"""Check that a capture taken on the PBX holds one SRTP call and nothing in the clear.
 
-Usage: python3 -I scripts/srtp-capture-check.py <pcap> <user,user> <plain-hashes>...
+Usage: python3 -I scripts/srtp-capture-check.py <pcap> <user,user> <plain-hashes>... [--video <received.h264>...]
 
-The pcap has every UDP packet of the PBX's media port range during the call. Two legs are expected: two even
-ports (SRTP), each with traffic both ways, and the odd port above each (SRTCP). Exit 0: all checks pass.
+The pcap has every UDP packet of the PBX's media port range during the call. The hash files are those of the
+clients' --debug-plain-hashes. Two legs are expected, each with audio and, with --video, a video stream: an even
+port (SRTP) with traffic both ways, and the odd port above it (SRTCP). The files after --video are the Annex B
+streams the clients received; their SPS must not be in the capture. Exit 0: all checks pass.
 """
 import hashlib
 import struct
@@ -12,6 +14,8 @@ import sys
 
 PORTS = range(10100, 10200)
 MIN_PACKETS = 100
+# Packets the PBX may still send to a client that has left: about 100 ms of video.
+MAX_AFTER_THE_END = 20
 RTP_HEADER, PCMU_FRAME, TAG = 12, 160, 10
 
 
@@ -44,17 +48,34 @@ def is_plain_rtcp(payload):
     return at == len(payload)
 
 
+def sps_of(path):
+    """The sequence parameter sets of an Annex B stream."""
+    with open(path, "rb") as f:
+        units = f.read().replace(b"\0\0\0\1", b"\0\0\1").split(b"\0\0\1")
+    found = {unit.rstrip(b"\0") for unit in units if unit and unit[0] & 0x1F == 7}
+    return {unit for unit in found if len(unit) >= 6}
+
+
 def main():
-    pcap, users = sys.argv[1], sys.argv[2].split(",")
-    plain = set()
-    for path in sys.argv[3:]:
+    args = sys.argv[1:]
+    videos = args[args.index("--video") + 1:] if "--video" in args else []
+    pcap, users, *hash_files = args[:args.index("--video")] if "--video" in args else args
+    users = users.split(",")
+    # A picture stream without one means that a client received no video: reported below.
+    sps_by_file = {path: sps_of(path) for path in videos}
+    sps = set().union(*sps_by_file.values())
+    # The payload hashes, and the plain size of each packet by SSRC and sequence number.
+    plain, sizes = set(), {}
+    for path in hash_files:
         with open(path) as f:
-            lines = f.read().split()
+            lines = [line.split() for line in f]
         if len(lines) < MIN_PACKETS:
             sys.exit(f"FAIL {path} has {len(lines)} hashes, below {MIN_PACKETS}")
-        plain.update(lines)
+        for ssrc, sequence, size, payload_hash in lines:
+            plain.add(payload_hash)
+            sizes[ssrc, int(sequence)] = int(size)
     # Each kind of problem, with how often it came and where it came first.
-    flows, problems = {}, {}
+    flows, problems, known, unlogged, audio_ports = {}, {}, {}, {}, set()
     with open(pcap, "rb") as f:
         packets = list(udp_packets(f.read()))
     for number, (source, target, payload) in enumerate(packets):
@@ -77,24 +98,51 @@ def main():
             if any(user.encode() + b"@" in payload for user in users):
                 bad("RTCP names the user in the clear")
         else:
-            if payload[1] & 0x7F != 0:
+            kind = "video"
+            if payload[1] & 0x7F == 0:
+                kind = "audio"
+                audio_ports.add(port)
+                if len(payload) != RTP_HEADER + PCMU_FRAME + TAG:
+                    bad(f"{len(payload)} bytes, not {RTP_HEADER + PCMU_FRAME + TAG}")
+            elif not videos:
                 bad(f"payload type {payload[1] & 0x7F}, not PCMU")
-            if len(payload) != RTP_HEADER + PCMU_FRAME + TAG:
-                bad(f"{len(payload)} bytes, not {RTP_HEADER + PCMU_FRAME + TAG}")
-            for end in (RTP_HEADER + PCMU_FRAME, len(payload)):
+            for end in (len(payload) - TAG, len(payload)):
                 if hashlib.sha256(payload[RTP_HEADER:end]).hexdigest() in plain:
-                    bad("a plain payload")
+                    bad(f"a plain {kind} payload")
                     break
+            if any(unit in payload for unit in sps):
+                bad("the encoder's SPS in the clear")
+            size = sizes.get((payload[8:12].hex(), struct.unpack(">H", payload[2:4])[0]))
+            if size is not None:
+                known[flow] = known.get(flow, 0) + 1
+                # A client reads everything until it leaves: only the last packets may be missing from its log.
+                if unlogged.pop(flow, 0):
+                    bad(f"{kind} that no client logged, before this packet")
+                if len(payload) != size + TAG:
+                    bad(f"{kind} not one tag longer than its plain form")
+            elif to_pbx:
+                bad(f"{kind} that no client logged")
+            else:
+                unlogged[flow] = unlogged.get(flow, 0) + 1
+                # The PBX passes payloads on as they are, so the other client logged its size.
+                if len(payload) - TAG not in sizes.values():
+                    bad(f"{kind} not one tag longer than any plain packet")
+    for path, found in sps_by_file.items():
+        if not found:
+            problems[f"no SPS to look for in {path}"] = (1, "whole capture")
     for flow, count in sorted(flows.items()):
         print(f"{flow[0]} {flow[1]}: {count} packets")
     print(f"{len(plain)} plain payload hashes looked for in {len(packets)} packets")
     rtp_ports = sorted({port for port, _ in flows if port % 2 == 0})
-    if len(rtp_ports) != 2:
-        problems[f"{len(rtp_ports)} RTP ports, not the two legs of one call"] = (1, "whole capture")
+    expected = 4 if videos else 2
+    if len(rtp_ports) != expected or len(audio_ports) != 2:
+        problems[f"{len(rtp_ports)} RTP ports, {len(audio_ports)} of them audio, not {expected} and 2"] = (1, "whole capture")
     for port in rtp_ports:
         for way in ("to PBX", "from PBX"):
             if flows.get((port, way), 0) < MIN_PACKETS:
                 problems[f"{flows.get((port, way), 0)} RTP packets on {port} {way}, below {MIN_PACKETS}"] = (1, "whole capture")
+            if unlogged.get((port, way), 0) > MAX_AFTER_THE_END:
+                problems[f"the last {unlogged[port, way]} packets on {port} {way} are in no client's log"] = (1, "whole capture")
             if not flows.get((port + 1, way)):
                 problems[f"no RTCP on {port + 1} {way}"] = (1, "whole capture")
     for why, (count, first) in problems.items():

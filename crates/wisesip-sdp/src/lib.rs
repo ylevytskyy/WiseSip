@@ -19,5 +19,5 @@ pub use session::{
 };
 pub use video::{
     CallNegotiated, LocalVideo, VideoNegotiated, accept_call_answer, agreed_offer, answer_call,
-    answer_call_limited, call_offer,
+    answer_call_limited, call_offer, has_unusable_video_keys,
 };

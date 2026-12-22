@@ -28,7 +28,7 @@ use wisesip_audio::{
     tone::Tone,
     wav,
 };
-use wisesip_sdp::{AudioFormat, Direction, Negotiated};
+use wisesip_sdp::{AudioFormat, Direction, Negotiated, NegotiatedCrypto};
 
 /// The only sample rate there is before other codecs arrive.
 const SAMPLE_RATE: u32 = 8000;
@@ -354,6 +354,12 @@ impl SilenceGuard {
     }
 }
 
+/// The first sequence number of a stream, from `random`: in the lower half, so that packets lost
+/// at the start cannot hide a rollover from the far end (RFC 3711 section 3.3.1).
+pub(crate) fn first_sequence(random: u64) -> u16 {
+    random as u16 >> 1
+}
+
 /// The sockets of one call's audio, bound before the offer or answer names their port.
 #[derive(Debug)]
 pub struct MediaSession {
@@ -390,6 +396,11 @@ impl MediaSession {
     pub fn with_srtp(mut self, provider: Arc<dyn SrtpProvider>) -> MediaSession {
         self.srtp = Some(Srtp(provider));
         self
+    }
+
+    /// What the stream's datagrams go through when `agreed` was negotiated for it.
+    pub(crate) fn protection(&self, agreed: Option<&NegotiatedCrypto>) -> Protection {
+        Protection::new(agreed, self.srtp.as_ref())
     }
 
     /// The RTP port, for the session description.
@@ -454,7 +465,7 @@ impl MediaSession {
                 payload_type: negotiated.payload_type,
                 event_payload_type: negotiated.event_payload_type,
                 ssrc: random() as u32,
-                first_sequence: random() as u16,
+                first_sequence: first_sequence(random()),
                 first_timestamp: random() as u32,
                 cname,
             },
@@ -469,7 +480,7 @@ impl MediaSession {
             sent: sent.clone(),
             gate: gate.clone(),
             commands: command_rx,
-            protection: Protection::new(negotiated.crypto.as_ref(), self.srtp.as_ref()),
+            protection: self.protection(negotiated.crypto.as_ref()),
             session: self,
             stream,
             source,
@@ -747,6 +758,12 @@ mod tests {
 
     /// The jitter buffer keeps the first packet for 60 ms, and what follows as long: a tap is
     /// told when a frame was received, and not only when it is played.
+    #[test]
+    fn a_stream_starts_in_the_lower_half_of_the_sequence_numbers() {
+        assert_eq!(first_sequence(u64::MAX), 0x7FFF);
+        assert_eq!(first_sequence(0x1_0002), 1);
+    }
+
     #[tokio::test]
     async fn a_tap_is_told_when_a_frame_came_before_it_waited_in_the_jitter_buffer() {
         let local: IpAddr = "127.0.0.1".parse().unwrap();

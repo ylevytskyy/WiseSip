@@ -1,84 +1,15 @@
 //! Encrypted audio between two `MediaSession`s, through a relay that keeps every datagram.
 
-use std::{
-    io,
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::{net::UdpSocket, time::Instant};
+mod relay;
+
+use relay::{Packets, Recording, contains, first_sequence, forward, keys, pair, port_of, until};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::net::UdpSocket;
 use wisesip_core::{
-    AudioSink, AudioSource, AudioSourceSpec, MediaHandle, MediaSession, SrtpError, SrtpKeys,
-    SrtpProvider, SrtpSession, SrtpSuite,
+    AudioSink, AudioSource, AudioSourceSpec, MediaHandle, MediaSession, SrtpProvider, SrtpSuite,
 };
-use wisesip_sdp::{AudioFormat, CryptoSuite, Direction, InlineKey, Negotiated, NegotiatedCrypto};
+use wisesip_sdp::{AudioFormat, CryptoSuite, Direction, Negotiated, NegotiatedCrypto};
 use wisesip_srtp_rustcrypto::RustCryptoSrtp;
-
-type Packets = Arc<Mutex<Vec<Vec<u8>>>>;
-
-/// The real provider, keeping what it was given to encrypt.
-struct Recording(Packets);
-struct RecordingSession(Box<dyn SrtpSession>, Packets);
-
-impl SrtpProvider for Recording {
-    fn session(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
-        Box::new(RecordingSession(
-            RustCryptoSrtp.session(keys),
-            self.0.clone(),
-        ))
-    }
-    fn generate_keys(&self, suite: SrtpSuite) -> io::Result<SrtpKeys> {
-        RustCryptoSrtp.generate_keys(suite)
-    }
-}
-
-impl SrtpSession for RecordingSession {
-    fn protect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
-        self.1.lock().unwrap().push(packet[12..].to_vec());
-        self.0.protect_rtp(packet)
-    }
-    fn unprotect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
-        self.0.unprotect_rtp(packet)
-    }
-    fn protect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
-        self.1.lock().unwrap().push(packet[8..].to_vec());
-        self.0.protect_rtcp(packet)
-    }
-    fn unprotect_rtcp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
-        self.0.unprotect_rtcp(packet)
-    }
-}
-
-/// An even port and the one above it.
-async fn pair() -> (Arc<UdpSocket>, Arc<UdpSocket>) {
-    loop {
-        let rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = rtp.local_addr().unwrap().port();
-        if port % 2 == 0
-            && let Ok(rtcp) = UdpSocket::bind(("127.0.0.1", port + 1)).await
-        {
-            return (Arc::new(rtp), Arc::new(rtcp));
-        }
-    }
-}
-
-/// Everything that comes in on `from` goes out of `to` to `target`, and into `wire`.
-fn forward(from: Arc<UdpSocket>, to: Arc<UdpSocket>, target: SocketAddr, wire: Packets) {
-    tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        while let Ok((n, _)) = from.recv_from(&mut buf).await {
-            wire.lock().unwrap().push(buf[..n].to_vec());
-            let _ = to.send_to(&buf[..n], target).await;
-        }
-    });
-}
-
-fn key(first: u8) -> InlineKey {
-    InlineKey {
-        master_key: [first; 16],
-        master_salt: [first + 1; 14],
-    }
-}
 
 fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> Negotiated {
     Negotiated {
@@ -89,18 +20,6 @@ fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> Negotiated {
         event_payload_type: None,
         crypto,
     }
-}
-
-fn keys(suite: CryptoSuite, local: u8, remote: u8) -> Option<NegotiatedCrypto> {
-    Some(NegotiatedCrypto {
-        suite,
-        local: key(local),
-        remote: key(remote),
-    })
-}
-
-fn port_of(port: u16) -> SocketAddr {
-    ([127, 0, 0, 1], port).into()
 }
 
 fn tone(session: MediaSession, agreed: &Negotiated, cname: &str) -> MediaHandle {
@@ -149,18 +68,6 @@ async fn call(suite: CryptoSuite, b_expects: u8) -> Call {
         rtcp,
         plain,
     }
-}
-
-async fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !done() {
-        assert!(Instant::now() < deadline, "no {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-fn contains(datagram: &[u8], part: &[u8]) -> bool {
-    datagram.windows(part.len()).any(|w| w == part)
 }
 
 #[tokio::test]
@@ -289,4 +196,19 @@ fn generated_keys_differ_and_do_not_show_in_debug() {
         format!("{a:?}"),
         "SrtpKeys { suite: AesCm128HmacSha1_80, .. }"
     );
+}
+
+/// Packets lost at the start must not hide a rollover from the far end (RFC 3711 section 3.3.1).
+/// Of 16 streams that started anywhere, all would pass once in 65536 runs.
+#[tokio::test]
+async fn every_stream_starts_in_the_lower_half_of_the_sequence_numbers() {
+    for _ in 0..16 {
+        let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = MediaSession::bind([127, 0, 0, 1].into()).await.unwrap();
+        let agreed = agreed(far.local_addr().unwrap(), None);
+        let handle = tone(session, &agreed, "alice@test");
+        let first = first_sequence(&far).await;
+        assert!(first < 0x8000, "{first}");
+        handle.stop().await;
+    }
 }
