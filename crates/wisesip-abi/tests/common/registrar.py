@@ -1,4 +1,4 @@
-import socket, ssl, sys, threading
+import os, re, socket, ssl, sys, threading
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(sys.argv[1], sys.argv[2])
@@ -20,6 +20,23 @@ def answer(request):
             out.append(line if "tag=" in line else line + ";tag=registrar")
     out += ["Expires: 300", "Content-Length: 0", "", ""]
     return "\r\n".join(out).encode()
+
+
+def invite(request, sdp):
+    contact = re.search(r"(?im)^contact:.*?<([^>]+)>", request).group(1)
+    head = [
+        f"INVITE {contact} SIP/2.0",
+        f"Via: SIP/2.0/TLS 127.0.0.1:{listener.getsockname()[1]};branch=z9hG4bK-caller",
+        "Max-Forwards: 70",
+        "From: <sip:1002@127.0.0.1>;tag=caller",
+        "To: <sip:1001@127.0.0.1>",
+        "Call-ID: from-the-registrar",
+        "CSeq: 1 INVITE",
+        f"Contact: <sip:1002@127.0.0.1:{listener.getsockname()[1]};transport=tls>",
+        "Content-Type: application/sdp",
+        f"Content-Length: {len(sdp)}",
+    ]
+    return "\r\n".join(head).encode() + b"\r\n\r\n" + sdp
 
 
 def serve(raw):
@@ -45,11 +62,16 @@ def serve(raw):
                 if len(rest) < length:
                     break
                 pending = rest[length:]
-                # One write for each request, so that a reader sees whole ones.
+                # One write for each message, so that a reader sees whole ones.
                 with lock, open("requests.log", "ab") as log:
                     log.write(head + b"\r\n\r\n" + rest[:length] + b"\0")
-                if not text.startswith("ACK "):
+                if not text.startswith(("ACK ", "SIP/2.0 ")):
                     conn.sendall(answer(text))
+                # The offer of a call to the phone, made once it has registered.
+                if text.startswith("REGISTER ") and os.path.exists("offer.sdp"):
+                    with open("offer.sdp", "rb") as offer:
+                        conn.sendall(invite(text, offer.read()))
+                    os.remove("offer.sdp")
     except Exception:
         pass
     finally:

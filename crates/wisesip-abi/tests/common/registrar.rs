@@ -1,5 +1,6 @@
 //! A TLS registrar made on the spot: a test CA and server certificate from `openssl`, and a
-//! registrar that is a few lines of `python3`. It answers every request with 200 and keeps it.
+//! registrar that is a few lines of `python3`. It answers every request with 200, keeps what it
+//! is sent, and can call the phone once.
 
 use std::{
     io::{BufRead, BufReader},
@@ -141,19 +142,36 @@ impl Registrar {
     pub fn first_offer(&self) -> String {
         let deadline = Instant::now() + super::WAIT;
         loop {
-            let log = std::fs::read(self.directory.join("requests.log")).unwrap_or_default();
-            let log = String::from_utf8(log).expect("the requests are text");
-            if let Some((invite, _)) = log
-                .split_inclusive('\0')
-                .filter_map(|request| request.split_once('\0'))
-                .find(|(request, _)| request.starts_with("INVITE "))
-            {
-                let (_, offer) = invite.split_once("\r\n\r\n").expect("a whole request");
-                return offer.to_string();
+            if let Some((_, offer)) = self.find(|message| message.starts_with("INVITE ")) {
+                return offer;
             }
-            assert!(Instant::now() < deadline, "no INVITE; got: {log}");
+            assert!(Instant::now() < deadline, "no INVITE came");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Call the phone with this offer as soon as it has registered: to be said before it starts.
+    pub fn will_call(&self, offer: &str) {
+        std::fs::write(self.directory.join("offer.sdp"), offer).unwrap();
+    }
+
+    /// The phone's final response to that call, when it has come: the status and the session description.
+    pub fn answer(&self) -> Option<(u16, String)> {
+        let status = |message: &str| message.strip_prefix("SIP/2.0 ")?.get(..3)?.parse().ok();
+        let (head, body) = self.find(|message| status(message).is_some_and(|s: u16| s >= 200))?;
+        Some((status(&head)?, body))
+    }
+
+    /// The first message it was sent that is `wanted`, as its head and its body.
+    fn find(&self, wanted: impl Fn(&str) -> bool) -> Option<(String, String)> {
+        let log = std::fs::read(self.directory.join("requests.log")).unwrap_or_default();
+        let log = String::from_utf8(log).expect("the messages are text");
+        let (message, _) = log
+            .split_inclusive('\0')
+            .filter_map(|message| message.split_once('\0'))
+            .find(|(message, _)| wanted(message))?;
+        let (head, body) = message.split_once("\r\n\r\n").expect("a whole message");
+        Some((head.to_string(), body.to_string()))
     }
 }
 

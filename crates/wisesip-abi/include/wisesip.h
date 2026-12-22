@@ -381,7 +381,8 @@ typedef struct {
    * without SRTP (or, for WS_KEY_EXCHANGE_DTLS, without DTLS), the phone starts, connects to
    * nothing and tells a WS_REG_FAILED whose reason says which it is; WS_EVENT_STOPPED follows.
    * key_exchange is for the offers the phone makes: an offer it gets is answered with the keys
-   * it asks for, if the library has both. With Off it is ignored. */
+   * it asks for, if the library has both. With Off it has no effect, but must be a
+   * known value. */
   int32_t media_encryption;
   int32_t key_exchange;
 } WsPhoneConfig;

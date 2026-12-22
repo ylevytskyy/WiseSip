@@ -160,6 +160,89 @@ fn an_encrypted_phone_with_dtls_offers_a_fingerprint_for_each_stream() {
     );
 }
 
+/// What a phone with `settings` answers a call with one audio line of `profile` and `lines`.
+#[cfg(all(feature = "tls", feature = "srtp"))]
+fn answer(settings: (i32, i32), profile: &str, lines: &str) -> (u16, String) {
+    let registrar = Registrar::start("answer");
+    registrar.will_call(&format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+         m=audio 40000 {profile} 0\r\na=rtpmap:0 PCMU/8000\r\n{lines}"
+    ));
+    let (status, side) = start(
+        WS_TRANSPORT_TLS,
+        registrar.port,
+        &registrar.ca_file(),
+        settings,
+        WHOLE,
+    );
+    assert_eq!(status, WS_OK);
+    let side = side.unwrap();
+    side.wait_registered();
+    // A refused call is never told of; a good one waits to be answered.
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut answered = false;
+    loop {
+        if let Some(answer) = registrar.answer() {
+            return answer;
+        }
+        if let Some(call) = side.call_events().first().and_then(|e| e.call.clone())
+            && !answered
+        {
+            let status = unsafe { ws_call_answer(side.phone, call.id, false) };
+            assert_eq!(status, WS_OK);
+            answered = true;
+        }
+        assert!(std::time::Instant::now() < deadline, "no final response");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "srtp"))]
+const SDES_KEY: &str =
+    "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz\r\n";
+
+#[cfg(all(feature = "tls", feature = "srtp"))]
+#[test]
+fn an_offer_with_sdes_keys_is_answered_with_a_key_whatever_our_own_offers_have() {
+    let exchanges: &[i32] = if cfg!(feature = "dtls") {
+        &[SDES, DTLS]
+    } else {
+        &[SDES]
+    };
+    for &key_exchange in exchanges {
+        for encryption in [OPTIONAL, REQUIRED] {
+            let (status, sdp) = answer((encryption, key_exchange), "RTP/SAVP", SDES_KEY);
+            assert_eq!(status, 200, "{encryption} {key_exchange}");
+            assert_eq!(lines(&sdp), [("RTP/SAVP".to_string(), true, false)]);
+        }
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "dtls"))]
+#[test]
+fn an_offer_with_a_dtls_fingerprint_is_answered_with_one_whatever_our_own_offers_have() {
+    let fingerprint = ["AB"; 32].join(":");
+    let dtls = format!("a=fingerprint:sha-256 {fingerprint}\r\na=setup:actpass\r\na=rtcp-mux\r\n");
+    for key_exchange in [SDES, DTLS] {
+        for encryption in [OPTIONAL, REQUIRED] {
+            let (status, sdp) = answer((encryption, key_exchange), "UDP/TLS/RTP/SAVP", &dtls);
+            assert_eq!(status, 200, "{encryption} {key_exchange}");
+            assert_eq!(lines(&sdp), [("UDP/TLS/RTP/SAVP".to_string(), false, true)]);
+        }
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "srtp"))]
+#[test]
+fn a_plain_call_is_refused_only_by_a_phone_that_requires_encryption() {
+    assert_eq!(answer((REQUIRED, SDES), "RTP/AVP", "").0, 488);
+    let (status, sdp) = answer((OPTIONAL, SDES), "RTP/AVP", "");
+    assert_eq!(status, 200);
+    assert_eq!(lines(&sdp), [("RTP/AVP".to_string(), false, false)]);
+    // And a call with encrypted media only, by one that has none.
+    assert_eq!(answer((OFF, SDES), "RTP/SAVP", SDES_KEY).0, 488);
+}
+
 #[test]
 fn a_struct_that_ends_before_the_encryption_is_off_whatever_lies_behind_it() {
     // Were it read, the phone would be refused: this is not TLS.
@@ -193,7 +276,7 @@ fn an_unknown_value_is_unsupported() {
     }
 }
 
-#[cfg(feature = "dtls")]
+#[cfg(feature = "srtp")]
 #[test]
 fn encryption_without_tls_fails_the_registration_before_anything_is_sent() {
     // Were it to connect, the TCP connection would be there to accept.
