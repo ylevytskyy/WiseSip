@@ -370,3 +370,27 @@ fn a_packet_under_the_old_keys_is_refused_by_the_session_that_follows() {
         assert_eq!(packet, old);
     }
 }
+
+/// The packet numbers wrap as the keys change, and again between two changes.
+#[test]
+fn the_rollover_counter_is_right_across_a_wrap_at_or_between_changes_of_keys() {
+    for suite in SUITES {
+        let (mut tx, mut rx) = pair(suite);
+        for seq in [65534, 65535] {
+            rx.unprotect_rtp(&mut protected_rtp(&mut tx, seq)).unwrap();
+        }
+        // The first packet under the new keys is the first after the wrap.
+        let keys = other_keys(suite);
+        let (mut tx, mut rx) = (tx.rekeyed(&keys), rx.rekeyed(&keys));
+        for seq in [0, 30000, 60000, 65535, 0, 1] {
+            let mut packet = protected_rtp(&mut tx, seq);
+            rx.unprotect_rtp(&mut packet).unwrap();
+            assert_eq!(packet, rtp(seq));
+        }
+        let keys = self::keys(suite);
+        let (mut tx, mut rx) = (tx.rekeyed(&keys), rx.rekeyed(&keys));
+        let mut packet = protected_rtp(&mut tx, 2);
+        rx.unprotect_rtp(&mut packet).unwrap();
+        assert_eq!(packet, rtp(2));
+    }
+}

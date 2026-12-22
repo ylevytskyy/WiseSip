@@ -270,6 +270,8 @@ impl Protection {
             let new = next(theirs.as_ref(), &new.remote);
             let old = std::mem::replace(theirs, new);
             *previous = (!moved).then_some(old);
+        } else if moved {
+            *previous = None;
         }
         *agreed = new.clone();
     }

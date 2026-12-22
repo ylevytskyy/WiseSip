@@ -535,3 +535,113 @@ async fn srtp_reinvite_that_encrypts_the_audio_alone_ends_plain_video() {
     let report = listen_with(&server, client, progress, script).await;
     assert_eq!(report.video.unwrap().stats.frames_decoded, 2);
 }
+
+/// A far end that moves with the keys it had goes on where it was, and so do we: a new session
+/// under an old key would use its keystream again. What was left of an older key ends there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srtp_reinvite_from_another_address_with_the_same_keys_keeps_every_session() {
+    let video = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let video_port = video.local_addr().unwrap().port();
+    let server = incoming((21, 22), &video).await;
+    let (client, srtp) = server.client_with(MediaEncryption::Required).await;
+    let (progress, events) = mpsc::unbounded_channel();
+    let script = async {
+        let call = Answered::new(&server).await;
+        send_audio(&server.media, call.audio, 0..5, 21).await;
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = second.local_addr().unwrap().port();
+        let same = lines(SAVP, (21, 22), video_port);
+        assert_eq!(call.reinvite(2, port, &same).await.0, 200);
+        send_audio(&second, call.audio, 5..10, 21).await;
+        tokio::time::sleep(call.pause).await;
+        assert_eq!(sessions(&srtp), [1, 2, 21, 22]);
+        assert!(followers(&srtp).is_empty());
+
+        // A new key, under which nothing comes before the far end moves again.
+        let new = lines(SAVP, (31, 22), video_port);
+        assert_eq!(call.reinvite(3, port, &new).await.0, 200);
+        let third = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = third.local_addr().unwrap().port();
+        assert_eq!(call.reinvite(4, port, &new).await.0, 200);
+        send_audio(&second, call.audio, 10..15, 21).await;
+        send_audio(&third, call.audio, 15..25, 31).await;
+        call.hang_up().await;
+        report_of(events).await
+    };
+    let report = listen_with(&server, client, progress, script).await;
+    assert_eq!((report.stats.received, report.rtp_foreign), (20, 0));
+    assert_eq!(sessions(&srtp), [1, 2, 21, 22]);
+    assert_eq!(followers(&srtp), ["1>3", "21>31"]);
+}
+
+/// Video that was declined for a while comes back with another key: its old one is not forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srtp_reinvite_brings_declined_video_back_with_a_new_key() {
+    let video = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = incoming((21, 22), &video).await;
+    let port = server.media.local_addr().unwrap().port();
+    let (client, srtp) = server.client_with(MediaEncryption::Required).await;
+    let (progress, events) = mpsc::unbounded_channel();
+    let script = async {
+        let call = Answered::new(&server).await;
+        let mut pictures = Pictures::new();
+        pictures.send(2, 22, &video, call.video).await;
+        let without = lines(SAVP, (21, 22), 0);
+        assert_eq!(call.reinvite(2, port, &without).await.0, 200);
+        let back = lines(SAVP, (21, 32), video.local_addr().unwrap().port());
+        let (status, answer) = call.reinvite(3, port, &back).await;
+        assert_eq!(status, 200);
+        // A fresh key for the video alone.
+        assert!(answer.contains(&our_key(1)) && answer.contains(&our_key(3)));
+        pictures.send(3, 32, &video, call.video).await;
+        call.hang_up().await;
+        report_of(events).await
+    };
+    let report = listen_with(&server, client, progress, script).await;
+    assert_eq!(report.video.unwrap().stats.frames_decoded, 5);
+    assert_eq!(followers(&srtp), ["22>32", "2>3"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srtp_reinvite_with_a_new_key_is_heard_after_it_in_a_call_we_placed() {
+    let offer = |key| [format!("m=audio PORT {SAVP} 0"), crypto(key)];
+    let answer = Box::new(move |_: &str| (200, offer(21).to_vec()));
+    let server = server_that(Some(answer), None).await;
+    let port = server.media.local_addr().unwrap().port();
+    let (client, srtp) = server.client_with(MediaEncryption::Required).await;
+    let (progress, _kept) = mpsc::unbounded_channel();
+    let options = CallOptions {
+        duration: Duration::from_millis(1500),
+        ..call_options()
+    };
+    let call = client.call(server.account(), options, progress);
+    let far = async {
+        let mut buf = [0u8; 2048];
+        let (_, to) = server.media.recv_from(&mut buf).await.unwrap();
+        send_audio(&server.media, to, 0..5, 21).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Our ACK has both ends of the call, as the far end has them the other way round.
+        let ack = server.requests(Method::Ack).remove(0);
+        let of = |name| ack.headers.get(name).unwrap().to_string();
+        let send = |method, body: &str| {
+            let bytes = request(server.port, method, 7, &of("From"), body);
+            let bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("<sip:1003@example.com>;tag=abc", &of("To"))
+                .replace("invite-1@test", &of("Call-ID"));
+            server.send.send(bytes.into_bytes()).unwrap();
+        };
+        send(Method::Invite, &text(port, &offer(31)));
+        let response = server.final_response_to(7).await;
+        assert_eq!(response.status, 200);
+        let body = String::from_utf8(response.body.to_vec()).unwrap();
+        assert!(body.contains(&our_key(2)), "{body}");
+        send(Method::Ack, "");
+        send_audio(&server.media, to, 5..15, 31).await;
+        tags_heard(&server.media, Duration::from_millis(400)).await
+    };
+    let (report, heard) = tokio::join!(call, far);
+    assert_eq!(report.unwrap().stats.received, 15);
+    assert_eq!(heard, [1, 2]);
+    assert_eq!(followers(&srtp), ["1>2", "21>31"]);
+}
