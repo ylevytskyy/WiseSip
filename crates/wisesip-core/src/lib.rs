@@ -8,6 +8,7 @@ pub mod cipher;
 pub mod client;
 pub mod control;
 pub mod driver;
+pub mod dtls;
 pub mod e2e;
 mod gate;
 mod hold;
@@ -34,6 +35,7 @@ pub use cipher::{CipherError, Decrypted, IdentityKey, KeyBundle, MessageCipher};
 pub use client::{Account, Client, RegisterError, Registered, RegistrationHandle, Transport};
 pub use control::{CallCommand, CallSnapshot, LiveMedia};
 pub use driver::{Driver, Incoming, SentInvite, ServerTx, TxError};
+pub use dtls::{DtlsError, DtlsHandshake, DtlsKeys, DtlsProvider, DtlsRole, DtlsStep, Fingerprint};
 pub use e2e::{
     E2E_KEY_TIMEOUT, E2E_PENDING_MAX, E2E_TEXT_MAX, E2E_TEXT_MAX_UDP, E2E_WIRE_MAX, E2eEngine,
     E2eError, E2eEvent, E2eMessageId, E2eOutput, KEYS_CONTENT_TYPE, OLM_CONTENT_TYPE, WireId,

@@ -27,8 +27,10 @@ deny = [
   { crate = "rustls-webpki", wrappers = ["rustls"] },
   { crate = "rustls-native-certs", wrappers = ["wisesip-tls-rustls"] },
   { crate = "rcgen", wrappers = ["wisesip-tls-rustls"] },
-  { crate = "openssl" },
-  { crate = "openssl-sys" },
+  # DTLS is allowed only through wisesip-dtls (ADR 0011): OpenSSL, built from source by openssl-src. No TLS connection uses it.
+  { crate = "openssl", wrappers = ["wisesip-dtls"] },
+  { crate = "openssl-sys", wrappers = ["openssl"] },
+  { crate = "openssl-src", wrappers = ["openssl-sys"] },
   { crate = "native-tls" },
   # End-to-end crypto is allowed only through wisesip-e2e-vodozemac (spec swift-messenger-sample, M2): vodozemac and the primitives it pulls in; wrappers name the direct parents.
   # Trait-only and shared helper crates (aead, cipher, digest, signature, subtle) are left out: they hold interfaces or the rand generator, no cipher of their own.
