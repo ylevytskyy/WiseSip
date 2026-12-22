@@ -33,8 +33,8 @@ SCHEME=wisesip-messenger
 JNI_LIBS=platforms/android/wisesip/src/main/jniLibs
 # The crates libwisesip_jni.so is built from (cargo tree -p wisesip-jni -e normal), and the lock file.
 CORE_SOURCES=(Cargo.lock crates/wisesip-jni crates/wisesip-abi crates/wisesip-core crates/wisesip-audio crates/wisesip-crypto
-  crates/wisesip-e2e-vodozemac crates/wisesip-h264 crates/wisesip-rtp crates/wisesip-sdp crates/wisesip-sip
-  crates/wisesip-tls-rustls crates/wisesip-video)
+  crates/wisesip-dtls crates/wisesip-e2e-vodozemac crates/wisesip-h264 crates/wisesip-rtp crates/wisesip-sdp crates/wisesip-sip
+  crates/wisesip-srtp-rustcrypto crates/wisesip-tls-rustls crates/wisesip-video)
 WS_SIM="${WS_SIM:-$(command -v ws-sim || echo "$HOME/Documents/Projects/.workspace/bin/ws-sim")}"
 WS_SIM_ID="${WS_SIM_ID:-wise-sip}"
 WEB_PORT="${WISESIP_WEB_PORT:-8098}"

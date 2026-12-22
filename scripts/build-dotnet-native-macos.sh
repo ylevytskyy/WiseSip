@@ -31,7 +31,9 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 mkdir -p .logs "$OUT_DIR"
 log=".logs/dotnet-native-macos-build.log"
 {
+  # Without DTLS, as in scripts/dotnet.sh.
   cargo build -p wisesip-abi --release --target "$TARGET" \
+    --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp \
     && cp "target/$TARGET/release/libwisesip.dylib" "$OUT"
 } >"$log" 2>&1 || {
   tail -n 40 "$log" >&2

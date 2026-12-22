@@ -440,6 +440,8 @@ fn a_start_or_a_dial_with_a_bad_argument_is_refused_and_leaves_its_output_empty(
         e2e_key: std::ptr::null(),
         e2e_state: std::ptr::null(),
         e2e_state_len: 0,
+        media_encryption: 0,
+        key_exchange: 0,
     };
     let good_callbacks = WsCallbacks {
         struct_size: size_of::<WsCallbacks>() as u32,
@@ -706,6 +708,8 @@ fn over_tcp_the_phone_connects_to_the_outbound_proxy_and_names_the_domain() {
             transport: WS_TRANSPORT_TCP,
             outbound_proxy: Some(&proxy),
             ca_file: None,
+            media_encryption: WS_MEDIA_ENCRYPTION_OFF,
+            key_exchange: WS_KEY_EXCHANGE_SDES,
         });
         phone.wait_for(&format!("a registration over TCP at {proxy}"), |log| {
             log.iter()

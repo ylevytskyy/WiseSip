@@ -36,7 +36,9 @@ if [[ "${WISESIP_IN_DOTNET_CONTAINER:-}" == 1 ]]; then
   mkdir -p .logs
   native_log=".logs/dotnet-native-build.log"
   {
+    # Without DTLS, whose OpenSSL is built from source: .NET has no TLS transport, so it cannot use it.
     cargo build -p wisesip-abi -p wisesip-testproxy --release \
+      --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp \
       && scripts/abi-layout.sh \
       && mkdir -p "platforms/dotnet/artifacts/native/$RID" \
       && cp target/release/libwisesip.so "platforms/dotnet/artifacts/native/$RID/libwisesip_native.so"

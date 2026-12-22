@@ -15,17 +15,23 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sy
 tracing = "0.1"
 wisesip-audio = { path = "../wisesip-audio" }
 wisesip-core = { path = "../wisesip-core" }
+wisesip-dtls = { path = "../wisesip-dtls", optional = true }
 wisesip-e2e-vodozemac = { path = "../wisesip-e2e-vodozemac", optional = true }
 wisesip-h264 = { path = "../wisesip-h264" }
+wisesip-srtp-rustcrypto = { path = "../wisesip-srtp-rustcrypto", optional = true }
 wisesip-tls-rustls = { path = "../wisesip-tls-rustls", optional = true }
 wisesip-video = { path = "../wisesip-video" }
 
 [features]
 # SIP over TLS through the rustls plugin (spec tls-transport); off: TLS reports "no TLS provider in this build".
-default = ["tls", "e2e"]
+default = ["tls", "e2e", "srtp", "dtls"]
 tls = ["dep:wisesip-tls-rustls"]
 # End-to-end text (spec swift-messenger-sample, M2) through the vodozemac plugin; off: a non-NULL e2e_key is WS_ERR_UNSUPPORTED.
 e2e = ["dep:wisesip-e2e-vodozemac"]
+# Encrypted media (media_encryption) through the RustCrypto plugin (ADR 0011); off: an encrypted phone reports "no SRTP provider in this build".
+srtp = ["dep:wisesip-srtp-rustcrypto"]
+# DTLS-SRTP (key_exchange) through the OpenSSL plugin (ADR 0011), which is built from source; off: a DTLS phone reports "no DTLS provider for DTLS-SRTP".
+dtls = ["srtp", "dep:wisesip-dtls"]
 
 [dev-dependencies]
 wisesip-testproxy = { path = "../wisesip-testproxy" }

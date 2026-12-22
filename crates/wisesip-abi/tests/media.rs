@@ -254,6 +254,8 @@ impl Side {
             e2e_key: std::ptr::null(),
             e2e_state: std::ptr::null(),
             e2e_state_len: 0,
+            media_encryption: 0,
+            key_exchange: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,
@@ -834,6 +836,8 @@ fn what_the_media_functions_cannot_take_is_refused_with_the_status_the_header_na
             e2e_key: std::ptr::null(),
             e2e_state: std::ptr::null(),
             e2e_state_len: 0,
+            media_encryption: 0,
+            key_exchange: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,

@@ -47,7 +47,7 @@ internal object Native {
         val none = ByteBuffer.allocateDirect(1)
         return mapOf(
             "abiVersion" to { abiVersion() },
-            "phoneStart" to { phoneStart("", "", "", -1, 0, 0, null, 0, 0L, null, null, null, null, Nobody) },
+            "phoneStart" to { phoneStart("", "", "", -1, 0, 0, null, 0, 0L, null, null, null, null, 0, 0, Nobody) },
             "phoneStop" to { phoneStop(0L) },
             "bridgeStart" to { bridgeStart(-1, 0, Nobody) },
             "bridgeStop" to { bridgeStop(0L) },
@@ -109,6 +109,8 @@ internal object Native {
      * [e2eKey]: 32 bytes for end-to-end text, null for none (then [e2eState] is ignored); [e2eState]: a blob [e2eExport]
      * or an `E2E_STATE_CHANGED` event gave, null for a new identity. Another key length, or an empty state, is refused
      * with `WS_ERR_INVALID_ARGUMENT`, as is a state the Core cannot open with the key.
+     * [mediaEncryption]: 0 off, 1 optional, 2 required; [keyExchange]: 0 SDES, 1 DTLS. Any other value is refused with
+     * `WS_ERR_UNSUPPORTED`; encryption without TLS fails the registration.
      */
     @Suppress("LongParameterList")
     external fun phoneStart(
@@ -125,8 +127,32 @@ internal object Native {
         caFile: String?,
         e2eKey: ByteArray?,
         e2eState: ByteArray?,
+        mediaEncryption: Int,
+        keyExchange: Int,
         listener: NativeListener,
     ): Long
+
+    /** A phone without media encryption. */
+    @Suppress("LongParameterList")
+    fun phoneStart(
+        user: String,
+        password: String,
+        domain: String,
+        port: Int,
+        transport: Int,
+        playbackRate: Int,
+        outboundProxy: String?,
+        toneHz: Int,
+        bridge: Long,
+        messageTypes: String?,
+        caFile: String?,
+        e2eKey: ByteArray?,
+        e2eState: ByteArray?,
+        listener: NativeListener,
+    ): Long = phoneStart(
+        user, password, domain, port, transport, playbackRate, outboundProxy, toneHz, bridge, messageTypes, caFile,
+        e2eKey, e2eState, 0, 0, listener,
+    )
 
     /** A phone without end-to-end text. */
     @Suppress("LongParameterList")

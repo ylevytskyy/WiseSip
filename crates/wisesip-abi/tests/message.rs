@@ -117,6 +117,8 @@ impl Side {
             e2e_key: ptr::null(),
             e2e_state: ptr::null(),
             e2e_state_len: 0,
+            media_encryption: 0,
+            key_exchange: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,
@@ -334,9 +336,16 @@ fn the_appended_fields_sit_where_the_header_puts_them() {
         offset_of!(WsEvent, message_reason),
         size_of::<WsEvent>(),
         offset_of!(WsPhoneConfig, message_types),
+        offset_of!(WsPhoneConfig, media_encryption),
+        offset_of!(WsPhoneConfig, key_exchange),
         size_of::<WsPhoneConfig>(),
     ];
-    assert_eq!(rust, [32, 40, 48, 56, 64, 72, 80, 88, 92, 96, 112, 72, 104]);
+    assert_eq!(
+        rust,
+        [
+            32, 40, 48, 56, 64, 72, 80, 88, 92, 96, 112, 72, 104, 108, 112
+        ]
+    );
     assert_eq!(
         [
             WS_EVENT_MESSAGE_SENT,

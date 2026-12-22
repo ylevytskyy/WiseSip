@@ -57,7 +57,8 @@ jobs:
         timeout-minutes: 25
         run: |
           mkdir -p .logs
-          cargo test -p wisesip-abi --release -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
+          # Without DTLS, as in scripts/dotnet.sh.
+          cargo test -p wisesip-abi --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
           grep -q 'CONFORMANCE TOTAL pass=15 skip=0 fail=0' .logs/windows-abi-test.log
 
       - name: Core tests, test proxy
@@ -66,7 +67,7 @@ jobs:
 
       - name: Build wisesip.dll and the test proxy
         run: |
-          cargo build -p wisesip-abi -p wisesip-testproxy --release
+          cargo build -p wisesip-abi -p wisesip-testproxy --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp
           test -f target/release/wisesip.dll
           mkdir -p platforms/dotnet/artifacts/native/win-x64
           cp target/release/wisesip.dll platforms/dotnet/artifacts/native/win-x64/wisesip_native.dll
@@ -158,7 +159,7 @@ jobs:
 
       - name: Build wisesip.dll
         run: |
-          cargo build -p wisesip-abi --release
+          cargo build -p wisesip-abi --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp
           test -f target/release/wisesip.dll
           mkdir -p platforms/dotnet/artifacts/native/win-x64 .logs
           cp target/release/wisesip.dll platforms/dotnet/artifacts/native/win-x64/wisesip_native.dll

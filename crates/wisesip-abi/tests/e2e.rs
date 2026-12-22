@@ -235,6 +235,8 @@ impl Side {
             e2e_key: key.map_or(ptr::null(), |k| k.as_ptr()),
             e2e_state: state.map_or(ptr::null(), |s| s.as_ptr()),
             e2e_state_len: state.map_or(0, <[u8]>::len),
+            media_encryption: 0,
+            key_exchange: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,
@@ -694,7 +696,7 @@ fn a_caller_of_an_older_header_has_no_e2e_and_a_prefix_of_the_event_it_knows() {
             offset_of!(WsPhoneConfig, e2e_key),
             offset_of!(WsPhoneConfig, e2e_state),
             offset_of!(WsPhoneConfig, e2e_state_len),
-            size_of::<WsPhoneConfig>(),
+            offset_of!(WsPhoneConfig, media_encryption),
         ],
         [32, 96, 104, 112, 72, 80, 88, 96, 104]
     );

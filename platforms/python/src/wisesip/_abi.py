@@ -46,6 +46,11 @@ WS_ERR_NOT_MERGED = 10
 WS_TRANSPORT_UDP = 0
 WS_TRANSPORT_TCP = 1
 WS_TRANSPORT_TLS = 2
+WS_MEDIA_ENCRYPTION_OFF = 0
+WS_MEDIA_ENCRYPTION_OPTIONAL = 1
+WS_MEDIA_ENCRYPTION_REQUIRED = 2
+WS_KEY_EXCHANGE_SDES = 0
+WS_KEY_EXCHANGE_DTLS = 1
 
 # WsBridgeCallbacks.on_mode
 WS_LEG_IDLE = 0
@@ -223,6 +228,9 @@ class WsPhoneConfig(Structure):
         ("e2e_key", c_void_p),
         ("e2e_state", c_void_p),
         ("e2e_state_len", c_size_t),
+        # appended for encrypted media; 0 is off, SDES
+        ("media_encryption", c_int32),
+        ("key_exchange", c_int32),
     ]
 
 

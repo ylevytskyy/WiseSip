@@ -4,6 +4,7 @@
 mod bridge;
 mod callbacks;
 mod e2e;
+mod encryption;
 mod event;
 mod frame;
 mod media;

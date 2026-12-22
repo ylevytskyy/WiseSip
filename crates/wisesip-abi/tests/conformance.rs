@@ -1062,6 +1062,8 @@ fn start_phone(
         e2e_key: e2e_key.map_or(ptr::null(), |key| key.as_ptr()),
         e2e_state: ptr::null(),
         e2e_state_len: 0,
+        media_encryption: 0,
+        key_exchange: 0,
     };
     let callbacks = WsCallbacks {
         struct_size: size_of::<WsCallbacks>() as u32,
@@ -1321,6 +1323,8 @@ fn run_step(
                         transport: WS_TRANSPORT_UDP,
                         outbound_proxy: None,
                         ca_file: None,
+                        media_encryption: WS_MEDIA_ENCRYPTION_OFF,
+                        key_exchange: WS_KEY_EXCHANGE_SDES,
                     };
                     // A phone of the Bridge has no inputs of its own: the Bridge's microphone is its.
                     let bridged = bridge

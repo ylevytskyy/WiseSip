@@ -113,6 +113,9 @@ namespace WiseSip.Native
         public byte* e2e_key;
         public byte* e2e_state;
         public nuint e2e_state_len;
+        // appended for encrypted media; 0: off, SDES
+        public int media_encryption;
+        public int key_exchange;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -193,6 +196,11 @@ namespace WiseSip.Native
         public const int WS_TRANSPORT_UDP = 0;
         public const int WS_TRANSPORT_TCP = 1;
         public const int WS_TRANSPORT_TLS = 2;
+        public const int WS_MEDIA_ENCRYPTION_OFF = 0;
+        public const int WS_MEDIA_ENCRYPTION_OPTIONAL = 1;
+        public const int WS_MEDIA_ENCRYPTION_REQUIRED = 2;
+        public const int WS_KEY_EXCHANGE_SDES = 0;
+        public const int WS_KEY_EXCHANGE_DTLS = 1;
 
         // WsRegistration.state
         public const int WS_REG_REGISTERING = 1;

@@ -148,6 +148,20 @@ enum {
   WS_TRANSPORT_TLS = 2 /* SIP over TLS (default port 5061); the registrar's certificate is verified */
 };
 
+/* WsPhoneConfig.media_encryption */
+enum {
+  WS_MEDIA_ENCRYPTION_OFF = 0,      /* plain RTP; a call that offers only SRTP is refused */
+  WS_MEDIA_ENCRYPTION_OPTIONAL = 1, /* SRTP with a far end that can, else plain RTP. Who controls
+                                       a SIP server on the way can make a new call plain */
+  WS_MEDIA_ENCRYPTION_REQUIRED = 2  /* SRTP, or no call */
+};
+
+/* WsPhoneConfig.key_exchange: how the phone's own offers ask to agree on the SRTP keys */
+enum {
+  WS_KEY_EXCHANGE_SDES = 0, /* in the session description (RFC 4568): the SIP servers see them */
+  WS_KEY_EXCHANGE_DTLS = 1  /* by a DTLS handshake on the media path (RFC 5763) */
+};
+
 /* WsRegistration.state */
 enum {
   WS_REG_REGISTERING = 1,
@@ -361,6 +375,15 @@ typedef struct {
   const uint8_t *e2e_key;
   const uint8_t *e2e_state;
   size_t e2e_state_len;
+  /* Encrypted media, chosen when the phone starts; a struct_size that ends before a field reads
+   * it as 0: Off, SDES. An unknown value makes ws_phone_start answer WS_ERR_UNSUPPORTED.
+   * Anything but Off needs WS_TRANSPORT_TLS. Over another transport, or in a library built
+   * without SRTP (or, for WS_KEY_EXCHANGE_DTLS, without DTLS), the phone starts, connects to
+   * nothing and tells a WS_REG_FAILED whose reason says which it is; WS_EVENT_STOPPED follows.
+   * key_exchange is for the offers the phone makes: an offer it gets is answered with the keys
+   * it asks for, if the library has both. With Off it is ignored. */
+  int32_t media_encryption;
+  int32_t key_exchange;
 } WsPhoneConfig;
 
 /* WsPicture.format */

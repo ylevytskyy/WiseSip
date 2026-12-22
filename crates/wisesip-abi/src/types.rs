@@ -33,6 +33,11 @@ pub const WS_LEG_MERGED: i32 = 3;
 pub const WS_TRANSPORT_UDP: i32 = 0;
 pub const WS_TRANSPORT_TCP: i32 = 1;
 pub const WS_TRANSPORT_TLS: i32 = 2;
+pub const WS_MEDIA_ENCRYPTION_OFF: i32 = 0;
+pub const WS_MEDIA_ENCRYPTION_OPTIONAL: i32 = 1;
+pub const WS_MEDIA_ENCRYPTION_REQUIRED: i32 = 2;
+pub const WS_KEY_EXCHANGE_SDES: i32 = 0;
+pub const WS_KEY_EXCHANGE_DTLS: i32 = 1;
 pub const WS_REG_REGISTERING: i32 = 1;
 pub const WS_REG_REGISTERED: i32 = 2;
 pub const WS_REG_FAILED: i32 = 3;
@@ -182,6 +187,8 @@ pub struct WsPhoneConfig {
     pub e2e_key: *const u8,
     pub e2e_state: *const u8,
     pub e2e_state_len: usize,
+    pub media_encryption: i32,
+    pub key_exchange: i32,
 }
 
 #[repr(C)]
