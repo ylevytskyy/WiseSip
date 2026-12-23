@@ -13,6 +13,7 @@
 # Inside, it builds libwisesip.so, wisesip-testproxy and target/abi-layout.txt (scripts/abi-layout.sh, under gcc),
 # copies the library to platforms/dotnet/artifacts/native/linux-arm64/, sets WISESIP_ABI_LAYOUT to the layout file and
 # runs `dotnet <arguments>` in platforms/dotnet. WISESIP_TEST_* of the environment are passed through.
+# WISESIP_DOTNET_NETWORK: the Docker network the container joins (default: Docker's own), to call from the PBX's.
 # --with-testproxy runs that dotnet command under scripts/with-testproxy.sh, which starts the proxy inside the
 # container and sets WISESIP_TEST_SERVER, WISESIP_TEST_SERVER_KIND and WISESIP_TEST_USERS.
 # Exit codes: dotnet's; 2 a setup error or a failed native build.
@@ -36,7 +37,7 @@ if [[ "${WISESIP_IN_DOTNET_CONTAINER:-}" == 1 ]]; then
   mkdir -p .logs
   native_log=".logs/dotnet-native-build.log"
   {
-    # Without DTLS, whose OpenSSL is built from source: .NET has no TLS transport, so it cannot use it.
+    # Without DTLS, whose OpenSSL is built from source: encrypted media in .NET is SDES only.
     cargo build -p wisesip-abi -p wisesip-testproxy --release \
       --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp \
       && scripts/abi-layout.sh \
@@ -98,6 +99,7 @@ done < <(env | sed -n 's/^\(WISESIP_TEST_[A-Z_]*\)=.*/\1/p')
 
 args=(scripts/dotnet.sh)
 if [[ $with_testproxy -eq 1 ]]; then args+=(--with-testproxy); fi
+[[ -z "${WISESIP_DOTNET_NETWORK:-}" ]] || env_args+=(--network "$WISESIP_DOTNET_NETWORK")
 
 exec docker run --rm --init --platform "$PLATFORM" \
   --user "$(id -u):$(id -g)" \

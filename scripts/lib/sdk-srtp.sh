@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# The encrypted calls of the SDKs: what the four srtp-* stages of scripts/verify-sdks.sh share. Sourced by them.
+# The encrypted calls of the SDKs: what the srtp-* stages of scripts/verify-sdks.sh share. Sourced by them.
 #
 # Each stage makes two calls from a sample app, with media encryption Required over TLS, through the docker Asterisk:
 #   SDES  the app is 1231 and calls 1232
@@ -9,6 +9,7 @@
 # pictures of the other's camera, and the far end must hear SRTP_MIN_AUDIO packets of the app's microphone tone.
 # For the DTLS call scripts/lib/dtls-reflector.py runs beside Asterisk: a simulator and an emulator are behind Docker's port
 # forwarding, where Asterisk's side of a handshake does not get by itself.
+# A stage may set SRTP_CALLS (the calls it makes, default "sdes dtls") and SRTP_FAR_SINK (the CLI's --audio-sink, default null).
 # Logs: .logs/verify-sdks-<stage>-<sdes|dtls>-<app|run|far|reflector>.log.
 # shellcheck disable=SC2034  # STAGE_REASON is read by scripts/verify-sdks.sh
 # shellcheck source=scripts/lib/linux-cli.sh
@@ -101,7 +102,7 @@ srtp_call() {
     || { STAGE_REASON="cannot start the far end's container"; return 1; }
   docker exec "$SRTP_FAR" "$LINUX_BIN" listen --user "$far" --password "test$far" --domain "$PBX_CONTAINER" --port "$SRTP_TLS_PORT" \
     --transport tls --ca-file "$SRTP_CA" --media-encryption required --key-exchange "$keys" --auto-answer --max-calls 1 \
-    --audio-source tone:880 --video-source camera >"$prefix-far.log" 2>&1 &
+    --audio-source tone:880 --audio-sink "${SRTP_FAR_SINK:-null}" --video-source camera >"$prefix-far.log" 2>&1 &
   srtp_wait "$prefix-far.log" '^LISTENING' 15 || { STAGE_REASON="$keys: the far end did not register (log: $prefix-far.log)"; return 1; }
   "$launch" "$keys" "$me" "$far" "$SRTP_APP_LOG" || return 1
   if ! srtp_wait "$prefix-far.log" '^ENDED ' "${SRTP_CALL_SECONDS:-90}" "$SRTP_APP_PID"; then
@@ -140,7 +141,10 @@ srtp_stage_body() {
   SRTP_DIR="$(mktemp -d /tmp/wisesip-sdk-srtp.XXXXXX)"
   cp "$SRTP_CA" "$SRTP_DIR/ca.pem" || { STAGE_REASON="no CA at $SRTP_CA (scripts/run-pbx.sh makes it)"; return 1; }
   "$1" || return 1
-  srtp_call sdes "$2" && srtp_call dtls "$2"
+  local keys
+  for keys in ${SRTP_CALLS:-sdes dtls}; do
+    srtp_call "$keys" "$2" || return 1
+  done
 }
 
 # srtp_simulator: SRTP_UDID, the simulator of $WS_SIM_UDID when set, else this project's own (ws-sim wise-sip).

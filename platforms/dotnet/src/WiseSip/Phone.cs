@@ -36,7 +36,7 @@ namespace WiseSip
         private readonly Action<AccountEventKind, Call?, Registration?, LegMode?>? _tap;
 
         /// <summary>Starts a phone on <paramref name="account"/> and returns at once: <see cref="Registration"/> says how the registration goes. <paramref name="toneHz"/> above 0 makes the microphone a tone of that frequency.</summary>
-        /// <exception cref="PhoneException">The Core would not start (for example, an unknown transport), or the account asks for encrypted media, which needs TLS (<see cref="PhoneError.Unsupported"/>).</exception>
+        /// <exception cref="PhoneException">The Core would not start (for example, an unknown transport), or the account asks for encrypted media without <see cref="Transport.Tls"/> (<see cref="PhoneError.Unsupported"/>).</exception>
         /// <exception cref="PlatformNotSupportedException"><paramref name="media"/> is <see cref="MediaOptions.Automatic"/>: this package has no devices.</exception>
         public Phone(Account account, MediaOptions media = MediaOptions.Custom, int toneHz = 0) : this(StartCore(account, media, toneHz), media, account)
         {
