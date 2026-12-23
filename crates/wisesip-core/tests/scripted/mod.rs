@@ -241,8 +241,19 @@ pub async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Optio
 
 /// The call and its far end, both to their end.
 pub async fn both<A, B>(call: impl Future<Output = A>, far: impl Future<Output = B>) -> (A, B) {
-    let both = within(Duration::from_secs(20), async { tokio::join!(call, far) });
-    both.await.expect("the call has no end")
+    to_its_end(async { tokio::join!(call, far) }).await
+}
+
+/// What `call` gives at its end, which must come.
+pub async fn to_its_end<T>(call: impl Future<Output = T>) -> T {
+    let ended = within(Duration::from_secs(20), call).await;
+    ended.expect("the call has no end")
+}
+
+/// Where the client says in the offer of `invite` that it receives `kind`.
+fn receives(invite: &Request, kind: &str) -> SocketAddr {
+    let offer = String::from_utf8(invite.body.to_vec()).unwrap();
+    SocketAddr::from(([127, 0, 0, 1], port_of(&offer, kind)))
 }
 
 /// The next datagram on `socket`, within a second.
@@ -542,9 +553,15 @@ impl Server {
         while self.requests(Method::Ack).is_empty() || !self.is_settled() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let offer = self.requests(Method::Invite).pop().unwrap();
-        let offer = String::from_utf8(offer.body.to_vec()).unwrap();
-        SocketAddr::from(([127, 0, 0, 1], port_of(&offer, kind)))
+        receives(&self.requests(Method::Invite).pop().unwrap(), kind)
+    }
+
+    /// The same for the first offer, though the client may have made another since.
+    pub async fn first_answered_offer(&self, kind: &str) -> SocketAddr {
+        while self.requests(Method::Ack).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        receives(&self.requests(Method::Invite)[0], kind)
     }
 
     /// Whether the last INVITE has its ACK.

@@ -258,7 +258,7 @@ macro_rules! incoming {
             $script
             $call.hang_up(events).await
         };
-        listen_with(&$server, client, progress, script).await
+        to_its_end(listen_with(&$server, client, progress, script)).await
     }};
 }
 
@@ -544,7 +544,7 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_hold_is_answered_at_the_resume
     let far = async {
         let socket = &server.media;
         server.waits.store(2, Ordering::Relaxed);
-        let to = server.answered_offer("audio").await;
+        let to = server.first_answered_offer("audio").await;
         shake_as_client(socket, to, 9).await;
         // The first comes before the answer to the hold, the second before that to the resume.
         for (method, count) in [(Method::Invite, 2), (Method::Ack, 2)] {
@@ -603,7 +603,7 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_a_refused_hold_is_answered() {
     let far = async {
         let socket = &server.media;
         server.waits.store(2, Ordering::Relaxed);
-        let to = server.answered_offer("audio").await;
+        let to = server.first_answered_offer("audio").await;
         shake_as_client(socket, to, 9).await;
         let hold = async {
             while server.requests(Method::Invite).len() < 2 {
