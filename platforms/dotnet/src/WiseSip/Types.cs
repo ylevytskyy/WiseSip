@@ -26,8 +26,8 @@ namespace WiseSip
         /// <summary>In the call's signalling (RFC 4568): the servers it passes can read them.</summary>
         Sdes = 0,
         /// <summary>
-        /// By a DTLS handshake between the two ends of the media (RFC 5764). This package is built without DTLS: the registration of an
-        /// account that asks for encrypted media with it fails, and says so.
+        /// By a DTLS handshake between the two ends of the media (RFC 5764). This SDK has no ICE, so a server that sends its
+        /// side of the handshake only to the address in the call's description, as Asterisk does, does not reach a phone behind NAT.
         /// </summary>
         Dtls = 1,
     }

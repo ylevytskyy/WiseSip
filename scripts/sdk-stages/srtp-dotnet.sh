@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Stage srtp-dotnet: platforms/dotnet/tests/EncryptedCall makes an SDES call over TLS (scripts/lib/sdk-srtp.sh), from a
-# container on the PBX's network. It checks the tone it hears; the far end's recording is checked here. No DTLS call: the
-# .NET package is built without DTLS.
+# Stage srtp-dotnet: platforms/dotnet/tests/EncryptedCall makes an SDES and a DTLS call (scripts/lib/sdk-srtp.sh) from a
+# container on the PBX's network. It checks the tone it hears; the far end's recordings are checked here.
 # shellcheck disable=SC2034,SC2329  # variables and functions are read by scripts/verify-sdks.sh and scripts/lib/sdk-srtp.sh
 STAGE_ORDER_srtp_dotnet=85
 STAGE_NEEDS_PBX_srtp_dotnet=1
 STAGE_PBX_IN_NETWORK_srtp_dotnet=1
 # shellcheck disable=SC1091  # sourced by path at run time
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/sdk-srtp.sh"
-STAGE_ACCOUNTS_srtp_dotnet="1231 1232"
+STAGE_ACCOUNTS_srtp_dotnet="$SRTP_ACCOUNTS"
 
 srtp_dotnet_build() {
   run_logged build scripts/dotnet.sh build tests/EncryptedCall -c Release
@@ -24,16 +23,17 @@ srtp_dotnet_launch() {
 }
 
 stage_srtp_dotnet() {
-  local SRTP_CALLS=sdes wav=.logs/verify-sdks-srtp-dotnet-far.wav log=.logs/verify-sdks-srtp-dotnet-sdes-app.log
-  local SRTP_FAR_SINK="file:$wav" share
-  rm -f "$wav"
+  local SRTP_FAR_WAV=1 keys log wav share
   srtp_stage srtp_dotnet_build srtp_dotnet_launch || return 1
-  if ! grep -q '^UNTRUSTED refused' "$log" || ! grep -q '^PLAIN refused' "$log" || grep -q '^FAILED' "$log" \
-    || ! grep -q '^HEARD ' "$log"; then
-    STAGE_REASON="the app did not refuse the untrusted server, was given a plain call or did not hear the far end (log: $log)"
-    return 1
-  fi
-  share="$(python3 -I scripts/lib/tone-share.py "$wav" 440)" || { STAGE_REASON="cannot read the far end's recording $wav"; return 1; }
-  echo "NOTE srtp-dotnet: $(grep '^HEARD ' "$log"); 440 Hz in $share% of what the far end heard"
-  (( share >= 80 )) || { STAGE_REASON="the far end did not hear the app's 440 Hz tone: $share% (recording: $wav)"; return 1; }
+  for keys in sdes dtls; do
+    log=".logs/verify-sdks-srtp-dotnet-$keys-app.log" wav=".logs/verify-sdks-srtp-dotnet-$keys-far.wav"
+    if ! grep -q '^UNTRUSTED refused' "$log" || ! grep -q '^PLAIN refused' "$log" || grep -q '^FAILED' "$log" \
+      || ! grep -q '^HEARD ' "$log"; then
+      STAGE_REASON="$keys: the app did not refuse the untrusted server, was given a plain call or did not hear the far end (log: $log)"
+      return 1
+    fi
+    share="$(python3 -I scripts/lib/tone-share.py "$wav" 440)" || { STAGE_REASON="cannot read the far end's recording $wav"; return 1; }
+    echo "NOTE srtp-dotnet: $keys: $(grep '^HEARD ' "$log"); 440 Hz in $share% of what the far end heard"
+    (( share >= 80 )) || { STAGE_REASON="$keys: the far end did not hear the app's 440 Hz tone: $share% (recording: $wav)"; return 1; }
+  done
 }

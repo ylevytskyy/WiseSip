@@ -128,22 +128,23 @@ public sealed class MediaEncryptionTests
         Assert.DoesNotContain("a=crypto:", offer);
     }
 
-    [Theory]
-    [InlineData(MediaEncryption.Optional)]
-    [InlineData(MediaEncryption.Required)]
-    public async Task This_package_is_built_without_DTLS_so_a_phone_that_asks_for_it_fails_and_sends_nothing(MediaEncryption encryption)
+    [Fact]
+    public async Task A_Required_phone_that_names_Dtls_offers_a_handshake_and_no_keys()
     {
-        using var server = new TlsRegistrar();
-        var account = new Account("1001", "pw", "127.0.0.1", server.Port, Transport.Tls)
-        {
-            CaFile = server.CaFile, MediaEncryption = encryption, KeyExchange = KeyExchange.Dtls,
-        };
+        string offer = await OfferAsync(MediaEncryption.Required, KeyExchange.Dtls);
 
-        var refusal = await Assert.ThrowsAsync<RegistrationException>(() => Phone.RegisterAsync(account).WaitAsync(Patience));
+        Assert.All(offer.Split("\r\n").Where(l => l.StartsWith("m=")), m => Assert.Contains(" UDP/TLS/RTP/SAVP ", m));
+        Assert.Contains("a=fingerprint:sha-256 ", offer);
+        Assert.DoesNotContain("a=crypto:", offer);
+    }
 
-        Assert.Equal(RegistrationState.Failed, refusal.Registration.State);
-        Assert.Contains("DTLS", refusal.Registration.Reason);
-        Assert.Empty(server.Requests);
+    [Fact]
+    public async Task An_Optional_phone_that_names_Dtls_offers_a_handshake()
+    {
+        string offer = await OfferAsync(MediaEncryption.Optional, KeyExchange.Dtls);
+
+        Assert.Contains("a=fingerprint:sha-256 ", offer);
+        Assert.DoesNotContain("a=crypto:", offer);
     }
 
     [Theory]

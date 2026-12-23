@@ -57,8 +57,8 @@ registration, and the reason says why.
   makes an encrypted call or none. The SDK does not say whether an `Optional` call is encrypted.
 - `Optional` and `Required` need `Transport.Tls`. Without it the phone does not start: `RegisterAsync`, `new Phone(…)` and
   `Accounts.Add` throw `PhoneException` with `PhoneError.Unsupported`.
-- `KeyExchange`: use `Sdes`, the default: the keys go in the signalling, so the SIP servers can read them. This package is built
-  without DTLS, so an encrypted account with `KeyExchange.Dtls` fails its registration with "no DTLS provider for DTLS-SRTP".
+- `KeyExchange`: with `Sdes`, the default, the keys go in the signalling, so the SIP servers can read them. `Dtls` agrees them by a
+  handshake between the two ends of the media; there is no ICE, so through Asterisk it does not work from behind NAT: use `Sdes` there.
 
 ## Several accounts
 
