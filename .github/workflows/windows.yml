@@ -1,5 +1,5 @@
 # The Core and the C# SDK on Windows (plan M8.5 and M8.6, decision D1 option a).
-# Written on a Mac and never run: no Windows machine was in reach. Its first run is its proof.
+# Written on a Mac, with no Windows machine in reach: a run on GitHub is its only proof.
 name: windows
 
 on:
@@ -74,7 +74,7 @@ jobs:
         run: |
           mkdir -p .logs
           cargo test -p wisesip-abi --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
-          grep -q 'CONFORMANCE TOTAL pass=15 skip=0 fail=0' .logs/windows-abi-test.log
+          grep -q 'CONFORMANCE TOTAL pass=17 skip=0 fail=0' .logs/windows-abi-test.log
 
       - name: Core tests, test proxy
         run: |

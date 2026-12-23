@@ -1017,11 +1017,8 @@ unsafe extern "C" fn hear_video(context: *mut c_void, _call: WsCallId, _frame: *
 
 /// A fresh key of 32 bytes, from the system's random source.
 fn fresh_key() -> [u8; 32] {
-    use std::io::Read;
     let mut key = [0u8; 32];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut key))
-        .expect("the system's random source gives a key");
+    getrandom::fill(&mut key).expect("the system's random source gives a key");
     key
 }
 

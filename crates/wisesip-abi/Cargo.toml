@@ -34,4 +34,5 @@ srtp = ["dep:wisesip-srtp-rustcrypto"]
 dtls = ["srtp", "dep:wisesip-dtls"]
 
 [dev-dependencies]
+getrandom = "0.4"
 wisesip-testproxy = { path = "../wisesip-testproxy" }
