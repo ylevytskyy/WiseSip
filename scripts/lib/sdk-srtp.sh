@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# The encrypted calls of the SDKs: what the four srtp-* stages of scripts/verify-sdks.sh share. Sourced by them.
+# The encrypted calls of the SDKs: what the srtp-* stages of scripts/verify-sdks.sh share. Sourced by them.
 #
-# Each stage makes two calls from a sample app, with media encryption Required over TLS, through the docker Asterisk:
+# Each stage makes two calls from an app (a sample, or a small Python program), with media encryption Required over TLS, through the docker Asterisk:
 #   SDES  the app is 1231 and calls 1232
 #   DTLS  the app is 1243 and calls 1242
 # These extensions take encrypted media only, so an app that lost the setting gets no call. The far end is the CLI, also

@@ -52,6 +52,25 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## TLS and encrypted media
+
+```python
+Phone("1001", "secret", "pbx.example.com", transport="tls", media_encryption="required")
+```
+
+- `transport="tls"` is SIP over TLS. `port` left out is then 5061 (5060 for `"udp"` and `"tcp"`). An
+  `Account` keeps its port in `dataclasses.replace(account, transport=...)`, so give the new port there too. The server's certificate must name `domain` (or the host of `outbound_proxy`, when there is
+  one) and be trusted by the system; otherwise the registration fails.
+- For a private CA, set the environment variable `SSL_CERT_FILE` to its PEM file before the phone starts: the library then trusts that
+  file (and the folders of `SSL_CERT_DIR`, if that is set) **instead of** the system's certificates. It counts for the whole process: Python's own
+  `ssl` reads it too, so other TLS connections of your program may then fail.
+- `media_encryption` (SRTP) is `"off"` (the default: plain RTP), `"optional"` (encrypted when the far end can, else plain: the server, or a
+  proxy on the way, can make a call plain) or `"required"` (encrypted, or no call). All but `"off"` raise `ValueError` without `transport="tls"`.
+- `key_exchange` is what the calls you make ask for: `"sdes"` (the default: the keys travel in the signalling, where the servers it passes can
+  read them) or `"dtls"` (the two ends of the media agree on them). A call that comes in is answered with the keys **it** asks for, so `"dtls"`
+  does not keep an incoming call from using SDES. There is no ICE, so through Asterisk `"dtls"` does not work from behind NAT: use `"sdes"` there.
+- `Account` takes the same settings for a phone of an `Accounts`. The package does not say whether an `"optional"` call is encrypted.
+
 ## Several accounts
 
 `Accounts` holds one `Phone` for each account and one audio Bridge under them. What call waiting, focus, merge and split do, what

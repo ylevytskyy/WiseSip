@@ -96,6 +96,8 @@ class CoreConfig:
     media: str = "feed"
     tone_hz: int = 0
     bridge: int | None = None  # the handle of a started BridgeCore: the phone's audio goes there
+    media_encryption: str = "off"
+    key_exchange: str = "sdes"
 
 
 class CoreLike(Protocol):
@@ -189,6 +191,12 @@ _TRANSPORT = {
     "tcp": _abi.WS_TRANSPORT_TCP,
     "tls": _abi.WS_TRANSPORT_TLS,
 }
+_MEDIA_ENCRYPTION = {
+    "off": _abi.WS_MEDIA_ENCRYPTION_OFF,
+    "optional": _abi.WS_MEDIA_ENCRYPTION_OPTIONAL,
+    "required": _abi.WS_MEDIA_ENCRYPTION_REQUIRED,
+}
+_KEY_EXCHANGE = {"sdes": _abi.WS_KEY_EXCHANGE_SDES, "dtls": _abi.WS_KEY_EXCHANGE_DTLS}
 # what `media` sets the Core's inputs to: (audio, video) of ws_phone_set_inputs
 _INPUTS = {"feed": (0, 0), "synthetic": (1, 1), "silence": (2, 0)}
 
@@ -534,6 +542,8 @@ class Core(NativeHandle):
             ca_file=None,
             bridge=config.bridge,
             tone_hz=config.tone_hz,
+            media_encryption=_MEDIA_ENCRYPTION[config.media_encryption],
+            key_exchange=_KEY_EXCHANGE[config.key_exchange],
         )
         _check(
             _abi.lib.ws_phone_start(

@@ -156,6 +156,8 @@ class Accounts:
             media=self._media,
             playback_rate=self._playback_rate,
             outbound_proxy=account.outbound_proxy,
+            media_encryption=account.media_encryption,
+            key_exchange=account.key_exchange,
             _bridge=bridge.handle,
             _core_factory=self._core_factory,
         )
