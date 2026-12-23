@@ -25,8 +25,8 @@ pub(crate) const VIDEO_LOST_AFTER: Duration = Duration::from_millis(200);
 /// For how long after a re-INVITE that is looked for.
 const LOST_WITHIN: Duration = Duration::from_secs(5);
 
-/// How often [`Protection::handshake`] is to be called.
-const LOOK_EVERY: Duration = Duration::from_millis(20);
+/// How many packets or pictures those are.
+const LOST: u32 = 3;
 
 /// An SRTP crypto suite (RFC 4568 §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -287,16 +287,17 @@ impl DtlsPath {
     /// ICE, forgets the association with each re-INVITE, though it says `connection:existing`; as
     /// the server it then waits for a hello, and can send nothing.
     ///
-    /// A look that comes late says that we stood still, not that the far end was silent. Whoever
-    /// calls this reads first what waits in the socket, but may not know yet of what came just now.
-    /// So one look counts for no more than one that is on time.
+    /// To be called when what waits in the socket has been read. Even so a look that comes late says
+    /// that we stood still, not that the far end was silent: we may not know yet of what came just
+    /// now. So the time before it counts for no more than one packet that is missing.
     fn look_for_loss(&mut self, dtls: &dyn DtlsProvider, now: Instant) {
-        self.silence += now.saturating_duration_since(self.looked).min(LOOK_EVERY);
+        let since = now.saturating_duration_since(self.looked);
         self.looked = now;
-        let lost = self.watched_until.is_some_and(|until| now < until)
-            && self
-                .patience
-                .is_some_and(|patience| self.silence > patience);
+        let Some(patience) = self.patience else {
+            return;
+        };
+        self.silence += since.min(patience / LOST);
+        let lost = self.silence > patience && self.watched_until.is_some_and(|until| now < until);
         if lost && self.peer.active && self.sessions.is_some() && self.renewal.is_none() {
             self.watched_until = None;
             self.renewal = dtls
@@ -457,7 +458,8 @@ impl Protection {
     }
 
     /// Go on with the handshake, with a datagram and where it came from, or without one: to be
-    /// called every [`LOOK_EVERY`]. Returns what to send now, and where to.
+    /// called every 20 ms or so, once what waits in the socket has been read. Returns what to send
+    /// now, and where to.
     pub(crate) fn handshake(
         &mut self,
         arrived: Option<(&[u8], SocketAddr)>,
@@ -484,7 +486,9 @@ impl Protection {
         let datagram = datagram.or(kept.as_deref());
         let remote = path.remote;
         let to_remote = |out: Vec<Vec<u8>>| out.into_iter().map(|d| (d, remote)).collect();
-        if let Some(dtls) = &srtp.dtls {
+        if arrived.is_none()
+            && let Some(dtls) = &srtp.dtls
+        {
             path.look_for_loss(dtls.as_ref(), now);
         }
         if let Some((renewal, deadline)) = &mut path.renewal {
@@ -840,18 +844,29 @@ mod tests {
     }
 
     /// A far end that is silent while we listen has lost the association, though we stood still
-    /// before or listen with interruptions.
+    /// before or look seldom, as the video does while it is busy with a picture.
     #[test]
     fn silence_while_we_listen_begins_a_handshake() {
-        for (first, step) in [(20, 20), (1000, 20), (90, 90)] {
+        let (audio, video) = (AUDIO_LOST_AFTER, VIDEO_LOST_AFTER);
+        for (patience, first, step, looks) in [
+            (audio, 20, 20, 3),
+            (audio, 1000, 20, 3),
+            (audio, 90, 90, 3),
+            (video, 30, 30, 6),
+            (video, 1000, 30, 5),
+            (video, 460, 460, 3),
+        ] {
             let mut protection = reinvited(true);
+            if let State::Dtls(path) = &mut protection.state {
+                path.patience = Some(patience);
+            }
             let begin = Instant::now();
-            let looks = (0..10).map(|n| begin + Duration::from_millis(first + n * step));
-            let quiet = looks.take_while(|now| protection.handshake(None, *now).is_empty());
+            let times = (0..20).map(|n| begin + Duration::from_millis(first + n * step));
+            let quiet = times.take_while(|now| protection.handshake(None, *now).is_empty());
             assert_eq!(
                 quiet.count(),
-                3,
-                "first after {first} ms, then every {step} ms"
+                looks,
+                "{patience:?}: {first} ms, then every {step} ms"
             );
         }
     }

@@ -406,9 +406,11 @@ fn branch(r: &Request) -> String {
     r.headers.via().unwrap()[0].branch().unwrap().to_string()
 }
 
-/// Over UDP a request is sent again, on its own branch, until an answer is there.
-fn without_repeats(mut requests: Vec<Request>) -> Vec<Request> {
-    requests.dedup_by_key(|request| branch(request));
+/// Over UDP a request is sent again, on its own branch, until an answer is there. Over TCP never.
+fn without_repeats(wire: Wire, mut requests: Vec<Request>) -> Vec<Request> {
+    if wire == Wire::Udp {
+        requests.dedup_by_key(|request| branch(request));
+    }
     requests
 }
 
@@ -443,7 +445,7 @@ async fn a_caller_that_cancels_after_the_180_sends_its_cancel_on_the_invites_bra
     assert!(steps.contains(&CallProgress::Ringing), "{steps:?}");
 
     let invite = far.wait_for(Method::Invite, 1).await.remove(0);
-    let cancels = without_repeats(far.wait_for(Method::Cancel, 1).await);
+    let cancels = without_repeats(wire, far.wait_for(Method::Cancel, 1).await);
     assert_eq!(cancels.len(), 1);
     let cancel = &cancels[0];
     assert_eq!(branch(cancel), branch(&invite));
@@ -593,7 +595,7 @@ async fn an_invite_sent_again_with_credentials_is_cancelled_by_its_second_branch
         )
         .await;
         assert!(matches!(result, Err(CallError::Cancelled)), "{result:?}");
-        let invites = without_repeats(far.wait_for(Method::Invite, 2).await);
+        let invites = without_repeats(Wire::Udp, far.wait_for(Method::Invite, 2).await);
         let cancels = far.wait_for(Method::Cancel, 1).await;
         let [without, with] = &invites[..] else {
             panic!("{:?}", far.trace().await);
@@ -707,7 +709,7 @@ impl Far {
 
     /// The statuses the far end has received for the `method` of `call`, in order. Over UDP a final
     /// one is sent again until the ACK is there; that counts once.
-    async fn statuses(&self, call: &str, method: Method) -> Vec<u16> {
+    async fn statuses(&self, wire: Wire, call: &str, method: Method) -> Vec<u16> {
         let mut statuses: Vec<u16> = self
             .events
             .lock()
@@ -723,7 +725,7 @@ impl Far {
                 _ => None,
             })
             .collect();
-        statuses.dedup();
+        statuses.dedup_by(|a, b| wire == Wire::Udp && *a >= 200 && a == b);
         statuses
     }
 }
@@ -817,7 +819,10 @@ async fn a_listener_cancelled_while_it_rings_ends_the_call_and_takes_the_next_on
 
     // Well past the ringing period: the cancelled INVITE is not answered after all.
     tokio::time::sleep(RING + Duration::from_millis(300)).await;
-    assert_eq!(far.statuses("c1", Method::Invite).await, [100, 180, 487]);
+    assert_eq!(
+        far.statuses(wire, "c1", Method::Invite).await,
+        [100, 180, 487]
+    );
 
     // The listener goes on: the next call rings, is answered, and ends with the caller's BYE.
     far.send(&far.request(wire, Method::Invite, "c2", "inv2", 1, None))
@@ -875,7 +880,10 @@ async fn a_cancel_for_an_invite_that_was_answered_gets_200_and_the_call_goes_on(
         .await;
     far.response("c1", 481, Method::Cancel).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(far.statuses("c1", Method::Invite).await, [100, 180, 200]);
+    assert_eq!(
+        far.statuses(wire, "c1", Method::Invite).await,
+        [100, 180, 200]
+    );
     assert!(!listener.task.is_finished());
 
     far.send(&far.request(wire, Method::Bye, "c1", "bye1", 2, Some(&tag)))

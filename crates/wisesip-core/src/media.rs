@@ -831,7 +831,8 @@ impl Run {
                     }
                 },
                 _ = tick.tick() => {
-                    // Packets that wait, because we are late, are no silence of the far end.
+                    // Before the look at the handshake: packets that wait, because we are late, are
+                    // no silence of the far end.
                     for _ in 0..READS_PER_TICK {
                         let Ok((n, from)) = self.session.rtp.try_recv_from(&mut rtp) else {
                             break;

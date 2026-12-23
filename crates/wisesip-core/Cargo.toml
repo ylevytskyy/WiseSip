@@ -18,4 +18,4 @@ wisesip-video = { path = "../wisesip-video" }
 [dev-dependencies]
 bytes = "1"
 wisesip-testproxy = { path = "../wisesip-testproxy" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "test-util"] }

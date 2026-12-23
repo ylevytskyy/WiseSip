@@ -4,6 +4,7 @@
 
 use bytes::Bytes;
 use std::{
+    cell::RefCell,
     future::Future,
     io,
     net::SocketAddr,
@@ -31,6 +32,12 @@ use wisesip_sip::{
 };
 
 pub const PEER_KEY: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+";
+
+thread_local! {
+    /// What the client asked of the doubles on this thread, in order: to `open` a packet that came,
+    /// or to `look` at a handshake for which nothing came.
+    pub static ASKED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
 
 pub struct Passthrough;
 impl TlsProvider for Passthrough {
@@ -71,6 +78,7 @@ impl Tagging {
         if packet[end..] != self.0 {
             return Err(SrtpError::AuthFailed);
         }
+        ASKED.with_borrow_mut(|asked| asked.push("open"));
         packet.truncate(end);
         Ok(())
     }
@@ -166,6 +174,9 @@ impl DtlsHandshake for FakeHandshake {
     }
 
     fn step(&mut self, datagram: Option<&[u8]>) -> DtlsStep {
+        if datagram.is_none() {
+            ASKED.with_borrow_mut(|asked| asked.push("look"));
+        }
         let mut step = DtlsStep::default();
         let (ours, theirs) = match self.role {
             DtlsRole::Client => (b'C', b'S'),
