@@ -691,6 +691,7 @@ async fn srtp_reinvite_dtls_of_ours_answered_with_a_change_brings_a_new_handshak
             }
         });
         let server = server_that(Some(answer), None).await;
+        server.waits.store(2, Ordering::Relaxed);
         let (client, _) = server
             .dtls_client(MediaEncryption::Required, KeyExchange::Dtls)
             .await;
@@ -704,7 +705,9 @@ async fn srtp_reinvite_dtls_of_ours_answered_with_a_change_brings_a_new_handshak
         let call = client.call(server.account(), options, progress);
         let far = async {
             let (n, to) = shake_as_server(&server.media).await;
-            // The client goes by the answer to its hold from then on.
+            // The hold is answered after the first handshake, however late that came. The client
+            // goes by the answer from then on.
+            server.waits.store(usize::MAX, Ordering::Relaxed);
             while events.recv().await.expect("no hold") != CallProgress::Held {}
             let keys = if setup == "active" {
                 let old = came(&server.media, MOMENT).await;
