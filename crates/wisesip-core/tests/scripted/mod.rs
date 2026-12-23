@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use std::{
-    cell::RefCell,
+    cell::Cell,
     future::Future,
     io,
     net::SocketAddr,
@@ -34,9 +34,8 @@ use wisesip_sip::{
 pub const PEER_KEY: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+";
 
 thread_local! {
-    /// What the client asked of the doubles on this thread, in order: to `open` a packet that came,
-    /// or to `look` at a handshake for which nothing came.
-    pub static ASKED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    /// How many of the next packets that the client seals on this thread take it 25 ms each.
+    pub static SLOW: Cell<u32> = const { Cell::new(0) };
 }
 
 pub struct Passthrough;
@@ -70,6 +69,10 @@ pub struct Tagging([u8; TAG], Arc<Mutex<Vec<String>>>);
 pub const TAG: usize = 10;
 impl Tagging {
     fn seal(&self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        if let Some(left) = SLOW.get().checked_sub(1) {
+            SLOW.set(left);
+            std::thread::sleep(Duration::from_millis(25));
+        }
         packet.extend(self.0);
         Ok(())
     }
@@ -78,7 +81,6 @@ impl Tagging {
         if packet[end..] != self.0 {
             return Err(SrtpError::AuthFailed);
         }
-        ASKED.with_borrow_mut(|asked| asked.push("open"));
         packet.truncate(end);
         Ok(())
     }
@@ -174,9 +176,6 @@ impl DtlsHandshake for FakeHandshake {
     }
 
     fn step(&mut self, datagram: Option<&[u8]>) -> DtlsStep {
-        if datagram.is_none() {
-            ASKED.with_borrow_mut(|asked| asked.push("look"));
-        }
         let mut step = DtlsStep::default();
         let (ours, theirs) = match self.role {
             DtlsRole::Client => (b'C', b'S'),

@@ -832,7 +832,9 @@ impl Run {
                 },
                 _ = tick.tick() => {
                     // Before the look at the handshake: packets that wait, because we are late, are
-                    // no silence of the far end.
+                    // no silence of the far end. The runtime must see them first, and it does not
+                    // look between ticks that are overdue.
+                    tokio::task::yield_now().await;
                     for _ in 0..READS_PER_TICK {
                         let Ok((n, from)) = self.session.rtp.try_recv_from(&mut rtp) else {
                             break;

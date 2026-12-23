@@ -843,6 +843,20 @@ mod tests {
         assert_eq!(protection.handshake(None, at(220)), []);
     }
 
+    /// Its packets may wait behind a datagram of the handshake: only the next look tells.
+    #[test]
+    fn a_datagram_of_the_handshake_is_no_silence() {
+        let remote = "127.0.0.1:5000".parse().unwrap();
+        let mut protection = reinvited(true);
+        let begin = Instant::now();
+        let at = |ms| begin + Duration::from_millis(ms);
+        for look in 1..=3 {
+            assert_eq!(protection.handshake(None, at(20 * look)), []);
+        }
+        assert_eq!(protection.handshake(Some((&[22], remote)), at(80)), []);
+        assert_eq!(protection.handshake(None, at(80)), [(vec![22], remote)]);
+    }
+
     /// A far end that is silent while we listen has lost the association, though we stood still
     /// before or look seldom, as the video does while it is busy with a picture.
     #[test]
