@@ -420,6 +420,11 @@ impl MediaSession {
         Protection::new(agreed, self.srtp.as_ref(), remote)
     }
 
+    /// The next datagram that waits in the RTP socket now, though the runtime may not have seen it.
+    fn next_waiting(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        self.waiting.recv_from(buf).ok()
+    }
+
     /// The RTP port, for the session description.
     pub fn local_port(&self) -> u16 {
         self.rtp.local_addr().map_or(0, |a| a.port())
@@ -841,7 +846,7 @@ impl Run {
                     // Before the look at the handshake: packets that wait, because we are late, are
                     // no silence of the far end.
                     for _ in 0..READS_PER_TICK {
-                        let Ok((n, from)) = self.session.waiting.recv_from(&mut rtp) else {
+                        let Some((n, from)) = self.session.next_waiting(&mut rtp) else {
                             break;
                         };
                         self.take(&rtp[..n], from).await;
@@ -895,6 +900,21 @@ mod tests {
     fn a_stream_starts_in_the_lower_half_of_the_sequence_numbers() {
         assert_eq!(first_sequence(u64::MAX), 0x7FFF);
         assert_eq!(first_sequence(0x1_0002), 1);
+    }
+
+    #[tokio::test]
+    async fn what_waits_is_read_before_the_runtime_has_seen_it() {
+        let session = MediaSession::bind("127.0.0.1".parse().unwrap());
+        let session = session.await.unwrap();
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        far.send_to(b"now", ("127.0.0.1", session.local_port()))
+            .unwrap();
+        // It may be on its way for a moment. Without an `await` the runtime does not look.
+        let read = (0..1000).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            session.next_waiting(&mut [0; 8])
+        });
+        assert_eq!(read, Some((3, far.local_addr().unwrap())));
     }
 
     #[tokio::test]
