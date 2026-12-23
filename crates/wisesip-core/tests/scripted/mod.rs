@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -226,10 +226,23 @@ pub fn dtls_lines(setup: &str, print: Fingerprint) -> Vec<String> {
     ]
 }
 
+/// What `future` gives while this process runs for `time`. A while in which it stood still counts for
+/// one step only: the client under test, which is in it too, could do nothing then either.
+pub async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Option<T> {
+    const STEP: Duration = Duration::from_millis(10);
+    let mut future = std::pin::pin!(future);
+    for _ in 0..time.div_duration_f32(STEP) as u32 {
+        if let Ok(given) = tokio::time::timeout(STEP, &mut future).await {
+            return Some(given);
+        }
+    }
+    None
+}
+
 /// The next datagram on `socket`, within a second.
 pub async fn next_on(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     let mut buf = [0u8; 2048];
-    let read = tokio::time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf));
+    let read = within(Duration::from_secs(1), socket.recv_from(&mut buf));
     let (n, from) = read.await.expect("nothing came").unwrap();
     (buf[..n].to_vec(), from)
 }
@@ -245,7 +258,7 @@ pub async fn shake_as_server(socket: &UdpSocket) -> (u8, SocketAddr) {
     socket.send_to(&answer, from).await.unwrap();
     let mut next = [0u8; 2048];
     loop {
-        let read = tokio::time::timeout(Duration::from_secs(1), socket.peek_from(&mut next));
+        let read = within(Duration::from_secs(1), socket.peek_from(&mut next));
         let (n, _) = read.await.expect("nothing after the handshake").unwrap();
         if next[..n] != datagram {
             return (datagram[2], from);
@@ -294,6 +307,8 @@ pub struct Server {
     pub port: u16,
     pub seen: Arc<Mutex<Vec<SipMessage>>>,
     /// Where the descriptions of the server say that it receives RTP.
+    /// The answer to an INVITE waits as long as this is set.
+    pub waits: Arc<AtomicBool>,
     pub media: Arc<UdpSocket>,
     /// The port above that one, where the client's reports go unless both share a port. If it were
     /// free, it could be the `media` of another test.
@@ -341,6 +356,8 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
     let log = seen.clone();
     let thinks = Arc::new(AtomicU64::new(0));
     let thinking = thinks.clone();
+    let waits = Arc::new(AtomicBool::new(false));
+    let waiting = waits.clone();
     let (send, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -364,6 +381,9 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
                         let (status, lines) = answer(&offer);
                         let time = thinking.load(Ordering::Relaxed);
                         tokio::time::sleep(Duration::from_millis(time)).await;
+                        while waiting.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
                         if status != 200 {
                             ok = Response::for_request(&request, status, "No");
                         }
@@ -416,6 +436,7 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
         port,
         seen,
         thinks,
+        waits,
         media: Arc::new(media),
         reports,
         send,

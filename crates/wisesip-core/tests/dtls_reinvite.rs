@@ -64,7 +64,7 @@ async fn came(socket: &UdpSocket, time: Duration) -> Vec<Came> {
 /// is on it too, may have sent none yet.
 async fn came_at_last(socket: &UdpSocket, time: Duration) -> Vec<Came> {
     let mut first = [0u8; 2048];
-    let first = tokio::time::timeout(Duration::from_secs(3), socket.peek_from(&mut first)).await;
+    let first = within(Duration::from_secs(3), socket.peek_from(&mut first)).await;
     first.expect("nothing came").unwrap();
     came(socket, time).await
 }
@@ -92,8 +92,8 @@ async fn before(socket: &UdpSocket, awaited: Came) -> Vec<Came> {
             }
         }
     };
-    let before = tokio::time::timeout(Duration::from_secs(3), wait).await;
-    before.unwrap_or_else(|_| panic!("no {awaited:?}"))
+    let before = within(Duration::from_secs(3), wait).await;
+    before.unwrap_or_else(|| panic!("no {awaited:?}"))
 }
 
 /// Wait for our answer, as the server, to hello `n`.
@@ -106,7 +106,7 @@ async fn answered_by_server(socket: &UdpSocket, n: u8) {
             }
         }
     };
-    let answer = tokio::time::timeout(Duration::from_secs(3), answer).await;
+    let answer = within(Duration::from_secs(3), answer).await;
     assert_eq!(answer.expect("no answer"), hello(b'S', n, OUR_PRINT));
 }
 
@@ -159,7 +159,11 @@ async fn talk_and_hang_up(
     let along = Along::start(&server.media, to, theirs);
     let mut heard = Vec::new();
     let mut after = 0;
-    while after < 32 {
+    for _ in 0..1000 {
+        if after == 32 {
+            along.stop(&server.media).await;
+            return server.hang_up();
+        }
         after += u16::from(server.requests(Method::Ack).len() >= acks);
         heard.extend(next(&server.media, 1).await);
         heard.dedup();
@@ -168,8 +172,7 @@ async fn talk_and_hang_up(
         }
         assert!(heard.is_empty() || heard == [Under(ours)], "{heard:?}");
     }
-    along.stop(&server.media).await;
-    server.hang_up();
+    panic!("the call did not go on: {heard:?}");
 }
 
 /// An incoming call with DTLS, answered and acknowledged; its handshake is still to come.
@@ -532,7 +535,7 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_hold_is_answered_at_the_resume
         .await;
     let (progress, _kept) = mpsc::unbounded_channel();
     let options = CallOptions {
-        duration: Duration::from_secs(30),
+        duration: Duration::from_secs(3600),
         hold_at: Some(Duration::from_millis(300)),
         hold_for: Duration::from_millis(700),
         ..call_options()
@@ -593,7 +596,7 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_a_refused_hold_is_answered() {
         .await;
     let (progress, _kept) = mpsc::unbounded_channel();
     let options = CallOptions {
-        duration: Duration::from_secs(30),
+        duration: Duration::from_secs(3600),
         hold_at: Some(Duration::from_millis(300)),
         ..call_options()
     };
@@ -602,14 +605,18 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_a_refused_hold_is_answered() {
         let socket = &server.media;
         let to = server.answered_offer("audio").await;
         shake_as_client(socket, to, 9).await;
-        server.thinks.store(200, Ordering::Relaxed);
-        while server.requests(Method::Invite).len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        server.waits.store(true, Ordering::Relaxed);
+        let hold = async {
+            while server.requests(Method::Invite).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        within(Duration::from_secs(3), hold).await.expect("no hold");
         let ours = hello(b'C', 10, THEIR_PRINT);
         socket.send_to(&ours, to).await.unwrap();
         let before = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(before, [Under(server_key(9))]);
+        server.waits.store(false, Ordering::Relaxed);
         answered_by_server(socket, 10).await;
         let after = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(after, [Under(server_key(10))]);
@@ -635,7 +642,7 @@ async fn srtp_reinvite_dtls_of_ours_keeps_the_association() {
             .await;
         let (progress, _kept) = mpsc::unbounded_channel();
         let options = CallOptions {
-            duration: Duration::from_secs(30),
+            duration: Duration::from_secs(3600),
             hold_at: (!timer).then_some(Duration::from_millis(400)),
             hold_for: Duration::from_millis(300),
             session_expires: timer.then_some(SessionTimerConfig {
@@ -690,7 +697,7 @@ async fn srtp_reinvite_dtls_of_ours_answered_with_a_change_brings_a_new_handshak
             .await;
         let (progress, mut events) = mpsc::unbounded_channel();
         let options = CallOptions {
-            duration: Duration::from_secs(30),
+            duration: Duration::from_secs(3600),
             hold_at: Some(Duration::from_millis(300)),
             hold_for: Duration::from_millis(300),
             ..call_options()
