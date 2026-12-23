@@ -4,7 +4,7 @@
 
 use bytes::Bytes;
 use std::{
-    cell::Cell,
+    cell::RefCell,
     future::Future,
     io,
     net::SocketAddr,
@@ -34,8 +34,8 @@ use wisesip_sip::{
 pub const PEER_KEY: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+";
 
 thread_local! {
-    /// How many of the next packets that the client seals on this thread take it 25 ms each.
-    pub static SLOW: Cell<u32> = const { Cell::new(0) };
+    /// What goes on while the client, on this thread, seals a packet.
+    pub static MEANWHILE: RefCell<Box<dyn FnMut()>> = RefCell::new(Box::new(|| ()));
 }
 
 pub struct Passthrough;
@@ -69,10 +69,7 @@ pub struct Tagging([u8; TAG], Arc<Mutex<Vec<String>>>);
 pub const TAG: usize = 10;
 impl Tagging {
     fn seal(&self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
-        if let Some(left) = SLOW.get().checked_sub(1) {
-            SLOW.set(left);
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        MEANWHILE.with_borrow_mut(|meanwhile| meanwhile());
         packet.extend(self.0);
         Ok(())
     }
@@ -297,7 +294,7 @@ pub struct Server {
     pub port: u16,
     pub seen: Arc<Mutex<Vec<SipMessage>>>,
     /// Where the descriptions of the server say that it receives RTP.
-    pub media: UdpSocket,
+    pub media: Arc<UdpSocket>,
     /// The port above that one, where the client's reports go unless both share a port. If it were
     /// free, it could be the `media` of another test.
     pub reports: UdpSocket,
@@ -419,7 +416,7 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
         port,
         seen,
         thinks,
-        media,
+        media: Arc::new(media),
         reports,
         send,
     }

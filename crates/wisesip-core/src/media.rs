@@ -366,6 +366,9 @@ pub(crate) fn first_sequence(random: u64) -> u16 {
 #[derive(Debug)]
 pub struct MediaSession {
     rtp: UdpSocket,
+    /// The socket of `rtp` once more, to read what is there now. The runtime only knows what was
+    /// there when it looked last, and that is long ago when this process stood still since.
+    waiting: std::net::UdpSocket,
     rtcp: UdpSocket,
     srtp: Option<Srtp>,
 }
@@ -375,15 +378,19 @@ impl MediaSession {
     pub async fn bind(local: IpAddr) -> io::Result<MediaSession> {
         let mut last = io::Error::other("no free RTP port pair");
         for _ in 0..BIND_ATTEMPTS {
-            let rtp = UdpSocket::bind(SocketAddr::new(local, 0)).await?;
+            let rtp = std::net::UdpSocket::bind(SocketAddr::new(local, 0))?;
             let port = rtp.local_addr()?.port();
             if port % 2 != 0 || port == u16::MAX {
                 continue;
             }
+            let waiting = rtp.try_clone()?;
+            rtp.set_nonblocking(true)?;
+            waiting.set_nonblocking(true)?;
             match UdpSocket::bind(SocketAddr::new(local, port + 1)).await {
                 Ok(rtcp) => {
                     return Ok(MediaSession {
-                        rtp,
+                        rtp: UdpSocket::from_std(rtp)?,
+                        waiting,
                         rtcp,
                         srtp: None,
                     });
@@ -832,11 +839,9 @@ impl Run {
                 },
                 _ = tick.tick() => {
                     // Before the look at the handshake: packets that wait, because we are late, are
-                    // no silence of the far end. The runtime must see them first, and it does not
-                    // look between ticks that are overdue.
-                    tokio::task::yield_now().await;
+                    // no silence of the far end.
                     for _ in 0..READS_PER_TICK {
-                        let Ok((n, from)) = self.session.rtp.try_recv_from(&mut rtp) else {
+                        let Ok((n, from)) = self.session.waiting.recv_from(&mut rtp) else {
                             break;
                         };
                         self.take(&rtp[..n], from).await;
