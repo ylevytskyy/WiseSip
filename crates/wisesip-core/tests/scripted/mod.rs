@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -239,6 +239,12 @@ pub async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Optio
     None
 }
 
+/// The call and its far end, both to their end.
+pub async fn both<A, B>(call: impl Future<Output = A>, far: impl Future<Output = B>) -> (A, B) {
+    let both = within(Duration::from_secs(20), async { tokio::join!(call, far) });
+    both.await.expect("the call has no end")
+}
+
 /// The next datagram on `socket`, within a second.
 pub async fn next_on(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     let mut buf = [0u8; 2048];
@@ -306,9 +312,9 @@ pub type Answer = Box<dyn FnMut(&str) -> (u16, Vec<String>) + Send>;
 pub struct Server {
     pub port: u16,
     pub seen: Arc<Mutex<Vec<SipMessage>>>,
+    /// The client's INVITE of this number, and those after it, get no answer as long as this stands.
+    pub waits: Arc<AtomicUsize>,
     /// Where the descriptions of the server say that it receives RTP.
-    /// The answer to an INVITE waits as long as this is set.
-    pub waits: Arc<AtomicBool>,
     pub media: Arc<UdpSocket>,
     /// The port above that one, where the client's reports go unless both share a port. If it were
     /// free, it could be the `media` of another test.
@@ -356,13 +362,14 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
     let log = seen.clone();
     let thinks = Arc::new(AtomicU64::new(0));
     let thinking = thinks.clone();
-    let waits = Arc::new(AtomicBool::new(false));
+    let waits = Arc::new(AtomicUsize::new(usize::MAX));
     let waiting = waits.clone();
     let (send, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut framer = StreamFramer::new(1 << 20);
         let mut buf = [0u8; 4096];
+        let mut invites = 0;
         loop {
             while let Some(message) = framer.next_message() {
                 let message = parse(&message.unwrap()).unwrap();
@@ -381,7 +388,8 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
                         let (status, lines) = answer(&offer);
                         let time = thinking.load(Ordering::Relaxed);
                         tokio::time::sleep(Duration::from_millis(time)).await;
-                        while waiting.load(Ordering::Relaxed) {
+                        invites += 1;
+                        while waiting.load(Ordering::Relaxed) <= invites {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         if status != 200 {

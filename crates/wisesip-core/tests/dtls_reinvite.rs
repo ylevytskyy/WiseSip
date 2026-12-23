@@ -543,22 +543,21 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_hold_is_answered_at_the_resume
     let call = client.call(server.account(), options, progress);
     let far = async {
         let socket = &server.media;
+        server.waits.store(2, Ordering::Relaxed);
         let to = server.answered_offer("audio").await;
         shake_as_client(socket, to, 9).await;
-        // The first comes before the answer to our hold, the second after it.
-        server.thinks.store(100, Ordering::Relaxed);
-        while server.requests(Method::Invite).len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        came(socket, Duration::from_millis(5)).await;
-        for _ in 0..2 {
+        // The first comes before the answer to the hold, the second before that to the resume.
+        for (method, count) in [(Method::Invite, 2), (Method::Ack, 2)] {
+            while server.requests(method.clone()).len() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            came(socket, Duration::from_millis(5)).await;
             let ours = hello(b'C', 10, THEIR_PRINT);
             socket.send_to(&ours, to).await.unwrap();
             let on_hold = came(socket, Duration::from_millis(150)).await;
             assert!(!on_hold.contains(&Under(server_key(10))));
+            server.waits.fetch_add(1, Ordering::Relaxed);
         }
-        let invites = server.requests(Method::Invite).len();
-        assert_eq!(invites, 2, "resumed already");
         answered_by_server(socket, 10).await;
         assert_eq!(server.requests(Method::Invite).len(), 3);
         let after = came_at_last(socket, Duration::from_millis(100)).await;
@@ -575,7 +574,7 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_hold_is_answered_at_the_resume
         assert_eq!(after, [Under(server_key(11))]);
         server.hang_up();
     };
-    let (report, ()) = tokio::join!(call, far);
+    let (report, ()) = both(call, far).await;
     assert_eq!(report.unwrap().holds, 1);
 }
 
@@ -603,9 +602,9 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_a_refused_hold_is_answered() {
     let call = client.call(server.account(), options, progress);
     let far = async {
         let socket = &server.media;
+        server.waits.store(2, Ordering::Relaxed);
         let to = server.answered_offer("audio").await;
         shake_as_client(socket, to, 9).await;
-        server.waits.store(true, Ordering::Relaxed);
         let hold = async {
             while server.requests(Method::Invite).len() < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -616,13 +615,13 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_a_refused_hold_is_answered() {
         socket.send_to(&ours, to).await.unwrap();
         let before = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(before, [Under(server_key(9))]);
-        server.waits.store(false, Ordering::Relaxed);
+        server.waits.store(3, Ordering::Relaxed);
         answered_by_server(socket, 10).await;
         let after = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(after, [Under(server_key(10))]);
         server.hang_up();
     };
-    let (report, ()) = tokio::join!(call, far);
+    let (report, ()) = both(call, far).await;
     assert_eq!(report.unwrap().holds, 0);
 }
 
@@ -665,7 +664,7 @@ async fn srtp_reinvite_dtls_of_ours_keeps_the_association() {
             let acks = if timer { 2 } else { 3 };
             talk_and_hang_up(&server, to, (ours, theirs), None, acks).await;
         };
-        let (report, ()) = tokio::join!(call, far);
+        let (report, ()) = both(call, far).await;
         let report = report.unwrap();
         assert_eq!(report.reason, EndReason::RemoteBye);
         assert_eq!(report.holds, u32::from(!timer));
@@ -722,7 +721,7 @@ async fn srtp_reinvite_dtls_of_ours_answered_with_a_change_brings_a_new_handshak
             // The ACKs are of the call, the hold and the resume, which changes nothing more.
             talk_and_hang_up(&server, to, keys, Some(n + 1), 3).await;
         };
-        let (report, ()) = tokio::join!(call, far);
+        let (report, ()) = both(call, far).await;
         let report = report.unwrap();
         assert_eq!((report.reason, report.holds), (EndReason::RemoteBye, 1));
     }
