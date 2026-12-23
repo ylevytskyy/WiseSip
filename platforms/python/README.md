@@ -67,9 +67,11 @@ Phone("1001", "secret", "pbx.example.com", transport="tls", media_encryption="re
 - `media_encryption` (SRTP) is `"off"` (the default: plain RTP), `"optional"` (encrypted when the far end can, else plain: the server, or a
   proxy on the way, can make a call plain) or `"required"` (encrypted, or no call). All but `"off"` raise `ValueError` without `transport="tls"`.
 - `key_exchange` is what the calls you make ask for: `"sdes"` (the default: the keys travel in the signalling, where the servers it passes can
-  read them) or `"dtls"` (the two ends of the media agree on them). A call that comes in is answered with the keys **it** asks for, so `"dtls"`
+  read them) or `"dtls"` (the two ends of the media agree on them). They ask for that one way only, so an `"optional"` call to a far end that
+  knows only the other is plain or refused. A call that comes in is answered with the keys **it** asks for, so `"dtls"`
   does not keep an incoming call from using SDES. There is no ICE, so through Asterisk `"dtls"` does not work from behind NAT: use `"sdes"` there.
 - `Account` takes the same settings for a phone of an `Accounts`. The package does not say whether an `"optional"` call is encrypted.
+  More in [Encrypted media](../../docs/srtp.md).
 
 ## Several accounts
 

@@ -160,5 +160,6 @@ func texting(key: Data, savedState: Data?, stateFile: URL) async throws {
 - **Encrypted media:** `Account(…, transport: .tls, mediaEncryption: .required, keyExchange: .sdes)`. `.optional` encrypts when the far
   end can and is plain otherwise; `.off` is the default. Without `.tls` the registration fails with "media encryption needs SIP over
   TLS". `.dtls` agrees the keys between the two ends; there is no ICE, so through Asterisk it does not work from behind NAT: use `.sdes`
-  there. The SDK does not say whether an `.optional` call is encrypted.
+  there. The SDK does not say whether an `.optional` call is encrypted. `keyExchange` is for the calls you make: they ask for that one way
+  only, so an `.optional` call to a far end that knows only the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](srtp.md).
 - Printing an `Account`, an `EndToEnd` or a message shows no password, key, state or body.

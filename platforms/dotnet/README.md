@@ -59,6 +59,8 @@ registration, and the reason says why.
   `Accounts.Add` throw `PhoneException` with `PhoneError.Unsupported`.
 - `KeyExchange`: with `Sdes`, the default, the keys go in the signalling, so the SIP servers can read them. `Dtls` agrees them by a
   handshake between the two ends of the media; there is no ICE, so through Asterisk it does not work from behind NAT: use `Sdes` there.
+  `KeyExchange` is for the calls you make: they ask for that one way only, so an `Optional` call to a far end that knows only
+  the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](../../docs/srtp.md).
 
 ## Several accounts
 

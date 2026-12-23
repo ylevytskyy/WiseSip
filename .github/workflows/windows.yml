@@ -46,7 +46,6 @@ jobs:
 
       # DTLS links OpenSSL, which openssl-src builds from source: Configure needs a native Windows Perl (the first perl on Git
       # Bash's PATH is an MSYS one), and NASM for the assembly code; with OPENSSL_RUST_USE_NASM=1 a build without NASM fails.
-      # Written on a Mac and never run, as the rest of this file.
       - name: Tools of the OpenSSL build (native Perl, NASM)
         run: |
           perl=""
@@ -174,7 +173,6 @@ jobs:
 
       # DTLS links OpenSSL, which openssl-src builds from source: Configure needs a native Windows Perl (the first perl on Git
       # Bash's PATH is an MSYS one), and NASM for the assembly code; with OPENSSL_RUST_USE_NASM=1 a build without NASM fails.
-      # Written on a Mac and never run, as the rest of this file.
       - name: Tools of the OpenSSL build (native Perl, NASM)
         run: |
           perl=""

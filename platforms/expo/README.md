@@ -6,7 +6,7 @@
 | --- | --- |
 | `wise_sip_demo/` | The softphone: looks and behaves like the macOS demo (`platforms/swift/Examples/WiseSipDemo`). Expo SDK 58, TypeScript, one screen with overlays. Runs on iOS, Android and the web. This README is mostly about it. |
 | `messenger/` | The messenger: a port of the Swift Messenger (`platforms/swift/Examples/Messenger`), with chats with end-to-end encrypted text over TLS, calls, history and settings. See [messenger/README.md](messenger/README.md). |
-| `wisesip-expo/` | The Expo Module: Swift over the `WiseSip` SDK on iOS, Kotlin over `:wisesip` on Android, one JavaScript API, native video views. Transports UDP, TCP and TLS (with a CA file); messaging and end-to-end text (`WiseSipMessaging`: `addWithEndToEnd`, `sendText`, `acceptIdentity`, `rejectIdentity`, `safetyNumber`, `forgetEndToEnd`; events `{ type: 'message' }`). The end-to-end key and state are kept natively: the Keychain on iOS, a Keystore-wrapped file on Android. `WiseSipVideoView` takes `scaling`: `fill` (default) or `fit`. |
+| `wisesip-expo/` | The Expo Module: Swift over the `WiseSip` SDK on iOS, Kotlin over `:wisesip` on Android, one JavaScript API, native video views. Transports UDP, TCP and TLS (with a CA file); encrypted media over TLS (`mediaEncryption`, `keyExchange`: [Encrypted media](../../docs/srtp.md)); messaging and end-to-end text (`WiseSipMessaging`: `addWithEndToEnd`, `sendText`, `acceptIdentity`, `rejectIdentity`, `safetyNumber`, `forgetEndToEnd`; events `{ type: 'message' }`). The end-to-end key and state are kept natively: the Keychain on iOS, a Keystore-wrapped file on Android. `WiseSipVideoView` takes `scaling`: `fill` (default) or `fit`. |
 
 Spec and plan: `specs/expo-sample/spec.md`, `specs/expo-sample/plan.md`.
 

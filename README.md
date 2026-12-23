@@ -15,15 +15,16 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 </div>
 
 > **Status: pre-1.0.** Voice and video calls, several accounts and encrypted chat work today, tested against
-> Asterisk. Media is still plain RTP (no SRTP) and there is no STUN, TURN or ICE yet, and the SDKs are built from
-> this checkout rather than installed from a registry. See the [roadmap](#roadmap).
+> Asterisk. Calls can be encrypted ([SRTP](docs/srtp.md), off by default). There is no STUN, TURN or ICE yet, and the
+> SDKs are built from this checkout rather than installed from a registry. See the [roadmap](#roadmap).
 
 ## Why WiseSip
 
 - **The call stack is ours.** SIP parser, transactions, dialogs, digest auth, SDP offer/answer, RTP/RTCP, the jitter
   buffer and an H.264 encoder and decoder are written in Rust in this repository. No legacy C SIP stack to patch,
-  audit or license around. The only third-party crypto sits behind plugin traits: rustls for TLS and vodozemac for
-  end-to-end encrypted chat. The rest are general-purpose runtime crates such as tokio.
+  audit or license around. The only third-party crypto sits behind plugin traits: rustls for TLS, RustCrypto
+  and OpenSSL for encrypted media, and vodozemac for end-to-end encrypted chat. The rest are general-purpose runtime
+  crates such as tokio.
 - **One Core, every platform.** The same Core runs behind one C ABI ([`wisesip.h`](crates/wisesip-abi/include/wisesip.h)),
   so iOS, macOS, Android, .NET and Python apps get the same calls, the same events and the same fixes.
 - **Native, idiomatic SDKs.** `async`/`await` and SwiftUI views on Apple platforms, coroutines and Compose on Android,
@@ -36,6 +37,8 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 - **Signalling:** SIP over UDP, TCP and TLS, digest authentication, registration, session timers.
 - **Video:** our own H.264 Constrained Baseline encoder and decoder, RTCP PLI/FIR picture-loss recovery, camera on/off.
 - **Voice:** G.711, DTMF (RFC 4733 telephone events), mute, hold and resume, call statistics.
+- **Encrypted media:** SRTP for audio and video, with keys from SDES or DTLS, over TLS signalling; off, optional or
+  required for each account ([details](docs/srtp.md)).
 - **Chat:** text over SIP MESSAGE, with optional end-to-end encryption (Olm), in the Swift, Kotlin and Expo SDKs
   ([ADR 0010](docs/adr/0010-sip-messaging-and-e2e.md)).
 - **Several accounts at once:** one `Phone` per account under an `Accounts` type, call waiting, and a Core audio
@@ -188,6 +191,7 @@ are in [conformance/](conformance/README.md) (its chat scenarios run on Swift an
 - [Several accounts, in every SDK](docs/multi-account.md): accounts, the Bridge, hold, what is sent, devices, errors, limits
 - [Upgrading](docs/upgrading.md)
 - [SIP over TLS](docs/tls.md)
+- [Encrypted media](docs/srtp.md): the settings, what they protect, limits, live checks
 - [Demo apps](docs/macos-demo.md): the macOS demo, the .NET demo, the Expo sample on small screens
 - [Demo runbook](docs/demo-runbook.md): a live call between the macOS demo and the Expo sample
 - [Expo messenger](platforms/expo/messenger/README.md): end-to-end encrypted chats and calls on iOS, Android and the web
@@ -199,7 +203,6 @@ are in [conformance/](conformance/README.md) (its chat scenarios run on Swift an
 
 Not in the Core yet, planned for v1:
 
-- **Encrypted media:** SRTP and DTLS-SRTP (today only the signalling is encrypted, over TLS; media is plain RTP).
 - **NAT traversal:** STUN, TURN and ICE.
 - **More codecs:** Opus; VP8 and H.265 later; hardware codecs (VideoToolbox, MediaCodec, Media Foundation, VA-API).
 - **Call transfer:** blind and attended (REFER).
