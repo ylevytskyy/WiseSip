@@ -5,6 +5,8 @@ namespace WiseSip
     {
         Udp = 0,
         Tcp = 1,
+        /// <summary>SIP over TLS (port 5061 when none is named). The server's certificate and its name are always verified.</summary>
+        Tls = 2,
     }
 
     /// <summary>Whether calls carry encrypted media (SRTP).</summary>
@@ -23,7 +25,10 @@ namespace WiseSip
     {
         /// <summary>In the call's signalling (RFC 4568): the servers it passes can read them.</summary>
         Sdes = 0,
-        /// <summary>By a DTLS handshake between the two ends of the media (RFC 5764).</summary>
+        /// <summary>
+        /// By a DTLS handshake between the two ends of the media (RFC 5764). This SDK has no ICE, so a server that sends its
+        /// side of the handshake only to the address in the call's description, as Asterisk does, does not reach a phone behind NAT.
+        /// </summary>
         Dtls = 1,
     }
 
@@ -105,19 +110,34 @@ namespace WiseSip
         Stopped = 5,
     }
 
-    /// <summary>The account a phone registers.</summary>
+    /// <summary>
+    /// The account a phone registers. <c>Port</c>: 0, the default, takes that of the transport given with it, 5061 for
+    /// <see cref="Transport.Tls"/> and 5060 for the others.
+    /// </summary>
     public sealed record Account(
         string User,
         string Password,
         string Domain,
-        int Port = 5060,
+        int Port = 0,
         Transport Transport = Transport.Udp,
         string? OutboundProxy = null)
     {
         // Properties, not parameters: an app built against the constructor above keeps working.
 
         /// <summary>
-        /// Whether calls carry encrypted media. That needs SIP over TLS, which this SDK does not have yet: a phone on an account that
+        /// The registrar's port. It stays as it is when a copy (<c>with</c>) or an object initializer names another transport: name the
+        /// port there too, or 0, with which the Core takes the default of the transport.
+        /// </summary>
+        public int Port { get; init; } = Port != 0 ? Port : Transport == Transport.Tls ? 5061 : 5060;
+
+        /// <summary>
+        /// <see cref="Transport.Tls"/> only: the path of a PEM file with the certificate(s) of a CA to trust besides the system's roots (a
+        /// private CA); null or empty: the system's roots alone. A file that cannot be read fails the registration.
+        /// </summary>
+        public string? CaFile { get; init; }
+
+        /// <summary>
+        /// Whether calls carry encrypted media. That needs <see cref="Transport.Tls"/>: over another transport a phone on an account that
         /// asks for anything but <see cref="MediaEncryption.Off"/> does not start (<see cref="PhoneError.Unsupported"/>).
         /// </summary>
         public MediaEncryption MediaEncryption { get; init; } = MediaEncryption.Off;

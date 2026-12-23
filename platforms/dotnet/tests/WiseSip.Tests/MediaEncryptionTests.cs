@@ -6,8 +6,8 @@ using Xunit;
 namespace WiseSip.Tests;
 
 /// <summary>
-/// The encryption of an account. This SDK has no TLS, and encrypted media needs it: a phone that asks for encryption does not start,
-/// and says why. It must never start with plain media instead.
+/// The encryption of an account. It needs SIP over TLS: over another transport a phone that asks for it does not start, and says why.
+/// It must never start with plain media instead.
 /// </summary>
 public sealed class MediaEncryptionTests
 {
@@ -84,6 +84,85 @@ public sealed class MediaEncryptionTests
             Assert.Contains("TLS", refusal.Message);
         });
         Assert.False(await server.HeardAsync(), "the refused phone reached the server");
+    }
+
+    /// <summary>The INVITE a phone of <paramref name="encryption"/> over TLS sends for an audio call.</summary>
+    private static async Task<string> OfferAsync(MediaEncryption encryption, KeyExchange keys)
+    {
+        using var server = new TlsRegistrar();
+        var account = new Account("1001", "pw", "127.0.0.1", server.Port, Transport.Tls)
+        {
+            CaFile = server.CaFile, MediaEncryption = encryption, KeyExchange = keys,
+        };
+        await using Phone phone = await Phone.RegisterAsync(account, MediaOptions.Synthetic).WaitAsync(Patience);
+
+        await Assert.ThrowsAsync<CallFailedException>(() => phone.DialAsync("1002", video: false).WaitAsync(Patience)); // the server refuses it
+
+        return server.Requests.First(r => r.StartsWith("INVITE "));
+    }
+
+    [Fact]
+    public async Task A_Required_phone_over_TLS_offers_encrypted_media_only()
+    {
+        string offer = await OfferAsync(MediaEncryption.Required, KeyExchange.Sdes);
+
+        Assert.All(offer.Split("\r\n").Where(l => l.StartsWith("m=")), m => Assert.Contains(" RTP/SAVP ", m));
+        Assert.Contains("a=crypto:", offer);
+    }
+
+    [Fact]
+    public async Task An_Optional_phone_over_TLS_offers_keys()
+    {
+        string offer = await OfferAsync(MediaEncryption.Optional, KeyExchange.Sdes);
+
+        Assert.Contains("a=crypto:", offer);
+        Assert.DoesNotContain(" RTP/SAVP ", offer); // a far end that cannot encrypt may answer
+    }
+
+    [Fact]
+    public async Task An_Off_phone_over_TLS_offers_plain_media()
+    {
+        string offer = await OfferAsync(MediaEncryption.Off, KeyExchange.Sdes);
+
+        Assert.Contains(" RTP/AVP ", offer);
+        Assert.DoesNotContain("a=crypto:", offer);
+    }
+
+    [Fact]
+    public async Task A_Required_phone_that_names_Dtls_offers_a_handshake_and_no_keys()
+    {
+        string offer = await OfferAsync(MediaEncryption.Required, KeyExchange.Dtls);
+
+        Assert.All(offer.Split("\r\n").Where(l => l.StartsWith("m=")), m => Assert.Contains(" UDP/TLS/RTP/SAVP ", m));
+        Assert.Contains("a=fingerprint:sha-256 ", offer);
+        Assert.DoesNotContain("a=crypto:", offer);
+    }
+
+    [Fact]
+    public async Task An_Optional_phone_that_names_Dtls_offers_a_handshake()
+    {
+        string offer = await OfferAsync(MediaEncryption.Optional, KeyExchange.Dtls);
+
+        Assert.Contains("a=fingerprint:sha-256 ", offer);
+        Assert.DoesNotContain("a=crypto:", offer);
+    }
+
+    [Theory]
+    [InlineData((MediaEncryption)9, KeyExchange.Sdes)]
+    [InlineData((MediaEncryption)(-1), KeyExchange.Sdes)]
+    [InlineData(MediaEncryption.Required, (KeyExchange)9)]
+    public void An_unknown_value_is_refused_at_start_over_TLS_too(MediaEncryption encryption, KeyExchange keys)
+    {
+        using var server = new TlsRegistrar();
+        var account = new Account("1001", "pw", "127.0.0.1", server.Port, Transport.Tls)
+        {
+            CaFile = server.CaFile, MediaEncryption = encryption, KeyExchange = keys,
+        };
+
+        var refusal = Assert.Throws<PhoneException>(() => new Phone(account));
+
+        Assert.Equal(PhoneError.Unsupported, refusal.Error);
+        Assert.Empty(server.Requests);
     }
 
     [Fact]

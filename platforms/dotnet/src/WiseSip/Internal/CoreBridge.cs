@@ -31,17 +31,17 @@ namespace WiseSip.Internal
         }
 
         /// <summary>Starts the Core's phone; it registers in the background and the first events follow.</summary>
-        /// <exception cref="PhoneException">The Core refused the configuration, or the account asks for encrypted media (<see cref="PhoneError.Unsupported"/>).</exception>
+        /// <exception cref="PhoneException">The Core refused the configuration, or the account asks for encrypted media without TLS (<see cref="PhoneError.Unsupported"/>).</exception>
         public static CoreBridge Start(Account account, nint bridge = 0, uint toneHz = 0)
         {
             if (account.Port is < 0 or > ushort.MaxValue)
             {
                 throw new ArgumentOutOfRangeException(nameof(account), account.Port, "The port is 0 to 65535.");
             }
-            if (account.MediaEncryption != MediaEncryption.Off)
+            if (account.MediaEncryption != MediaEncryption.Off && account.Transport != Transport.Tls)
             {
-                // The Core would start the phone and fail its registration; with no TLS here it can never work, so it is refused at once.
-                throw new PhoneException(PhoneError.Unsupported, "media encryption needs SIP over TLS, and WiseSip for .NET has no TLS yet");
+                // The Core would start the phone and fail its registration; it can never work, so it is refused at once.
+                throw new PhoneException(PhoneError.Unsupported, "media encryption needs SIP over TLS: set the account's Transport to Transport.Tls");
             }
             var self = new CoreBridge();
             self._self = GCHandle.Alloc(self);
@@ -49,6 +49,7 @@ namespace WiseSip.Internal
             nint password = Marshal.StringToCoTaskMemUTF8(account.Password);
             nint domain = Marshal.StringToCoTaskMemUTF8(account.Domain);
             nint proxy = Marshal.StringToCoTaskMemUTF8(account.OutboundProxy);
+            nint caFile = Marshal.StringToCoTaskMemUTF8(account.CaFile);
             try
             {
                 var config = new WsPhoneConfig
@@ -61,6 +62,7 @@ namespace WiseSip.Internal
                     port = (ushort)account.Port,
                     playback_rate = PlaybackRate,
                     outbound_proxy = (byte*)proxy,
+                    ca_file = (byte*)caFile,
                     bridge = (void*)bridge,
                     tone_hz = toneHz,
                     media_encryption = (int)account.MediaEncryption,
@@ -94,6 +96,7 @@ namespace WiseSip.Internal
                 Marshal.FreeCoTaskMem(password);
                 Marshal.FreeCoTaskMem(domain);
                 Marshal.FreeCoTaskMem(proxy);
+                Marshal.FreeCoTaskMem(caFile);
             }
         }
 

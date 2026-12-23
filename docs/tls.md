@@ -17,7 +17,8 @@ Both need the `tls` Cargo feature of `wisesip-cli` and `wisesip-abi`, which is o
 without it fails to connect with "no TLS provider in this build".
 
 The SDKs: Swift `Phone.Transport.tls` with `Phone.Account.caFile`; Kotlin `Transport.Tls` with `Account.caFile`
-([Android](../platforms/android/README.md#tls-and-messages)); the Expo module `transport: 'tls'` with `caFile`.
+([Android](../platforms/android/README.md#tls-and-messages)); the Expo module `transport: 'tls'` with `caFile`;
+.NET `Transport.Tls` with `Account.CaFile` ([.NET](../platforms/dotnet/README.md#tls-and-encrypted-media)).
 Each account also has `mediaEncryption` and `keyExchange`, for encrypted media over TLS. The test
 PBX's certificate names `localhost`, `127.0.0.1` and `10.0.2.2`, so an Android emulator reaches it over TLS too.
 

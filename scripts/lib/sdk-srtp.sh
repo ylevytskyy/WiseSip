@@ -9,6 +9,7 @@
 # pictures of the other's camera, and the far end must hear SRTP_MIN_AUDIO packets of the app's microphone tone.
 # For the DTLS call scripts/lib/dtls-reflector.py runs beside Asterisk: a simulator and an emulator are behind Docker's port
 # forwarding, where Asterisk's side of a handshake does not get by itself.
+# A stage may set SRTP_FAR_WAV=1: what the far end hears is kept in .logs/verify-sdks-<stage>-<sdes|dtls>-far.wav.
 # Logs: .logs/verify-sdks-<stage>-<sdes|dtls>-<app|run|far|reflector>.log.
 # shellcheck disable=SC2034  # STAGE_REASON is read by scripts/verify-sdks.sh
 # shellcheck source=scripts/lib/linux-cli.sh
@@ -85,11 +86,12 @@ srtp_cleanup() {
 # srtp_call <sdes|dtls> <launch function>: one call. The function starts the app in the background, given the exchange, the app's
 # extension, the number to call and the file for the app's lines: it sets SRTP_APP_PID, or fails with a STAGE_REASON.
 srtp_call() {
-  local keys="$1" launch="$2" me=1231 far=1232 network prefix ended pictures heard shown
+  local keys="$1" launch="$2" me=1231 far=1232 sink=null network prefix ended pictures heard shown
   [[ "$keys" == sdes ]] || { me=1243; far=1242; }
   prefix=".logs/verify-sdks-$CURRENT_STAGE-$keys"
   SRTP_APP_LOG="$prefix-app.log"
-  rm -f "$prefix"-*.log
+  rm -f "$prefix"-*.log "$prefix-far.wav"
+  [[ "${SRTP_FAR_WAV:-0}" == 0 ]] || sink="file:$prefix-far.wav"
   network="$(docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}}{{"\n"}}{{end}}' "$PBX_CONTAINER" | head -n 1)"
   docker rm -f "$SRTP_FAR" "$SRTP_REFLECTOR" >/dev/null 2>&1 || true
   if [[ "$keys" == dtls ]]; then
@@ -101,7 +103,7 @@ srtp_call() {
     || { STAGE_REASON="cannot start the far end's container"; return 1; }
   docker exec "$SRTP_FAR" "$LINUX_BIN" listen --user "$far" --password "test$far" --domain "$PBX_CONTAINER" --port "$SRTP_TLS_PORT" \
     --transport tls --ca-file "$SRTP_CA" --media-encryption required --key-exchange "$keys" --auto-answer --max-calls 1 \
-    --audio-source tone:880 --video-source camera >"$prefix-far.log" 2>&1 &
+    --audio-source tone:880 --audio-sink "$sink" --video-source camera >"$prefix-far.log" 2>&1 &
   srtp_wait "$prefix-far.log" '^LISTENING' 15 || { STAGE_REASON="$keys: the far end did not register (log: $prefix-far.log)"; return 1; }
   "$launch" "$keys" "$me" "$far" "$SRTP_APP_LOG" || return 1
   if ! srtp_wait "$prefix-far.log" '^ENDED ' "${SRTP_CALL_SECONDS:-90}" "$SRTP_APP_PID"; then

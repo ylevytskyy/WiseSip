@@ -2037,6 +2037,7 @@ dependencies = [
 name = "wisesip-abi"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.3",
  "tokio",
  "tracing",
  "wisesip-audio",
