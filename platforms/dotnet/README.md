@@ -31,6 +31,11 @@ Console.WriteLine($"ended: {end.Kind}");
 `RegisterAsync` throws `RegistrationException` when the registrar refuses; a call that fails makes
 `WaitConnectedAsync` throw `CallFailedException`; a refused command throws `PhoneException`.
 
+**Encrypted media is not available yet.** `Account` has `MediaEncryption` (`Off`, `Optional`, `Required`) and `KeyExchange`
+(`Sdes`, `Dtls`), as in the other SDKs, but encrypted media needs SIP over TLS and this package has only UDP and TCP. So a phone on
+an account that asks for `Optional` or `Required` does not start: `RegisterAsync`, `new Phone(…)` and `Accounts.Add` throw
+`PhoneException` with `PhoneError.Unsupported`. `Off` is the default: calls carry plain RTP.
+
 **Changed: waits can fail with `PhoneError.Stopped`.** When the phone is over and the Core never told how a call ended
 (its stop or its events failed, or it stopped without the end), `WaitEndedAsync` throws `PhoneException` with
 `PhoneError.Stopped`; before, it waited for ever. `WaitConnectedAsync` and `DialAsync` do the same for a call that had

@@ -31,12 +31,17 @@ namespace WiseSip.Internal
         }
 
         /// <summary>Starts the Core's phone; it registers in the background and the first events follow.</summary>
-        /// <exception cref="PhoneException">The Core refused the configuration.</exception>
+        /// <exception cref="PhoneException">The Core refused the configuration, or the account asks for encrypted media (<see cref="PhoneError.Unsupported"/>).</exception>
         public static CoreBridge Start(Account account, nint bridge = 0, uint toneHz = 0)
         {
             if (account.Port is < 0 or > ushort.MaxValue)
             {
                 throw new ArgumentOutOfRangeException(nameof(account), account.Port, "The port is 0 to 65535.");
+            }
+            if (account.MediaEncryption != MediaEncryption.Off)
+            {
+                // The Core would start the phone and fail its registration; with no TLS here it can never work, so it is refused at once.
+                throw new PhoneException(PhoneError.Unsupported, "media encryption needs SIP over TLS, and WiseSip for .NET has no TLS yet");
             }
             var self = new CoreBridge();
             self._self = GCHandle.Alloc(self);
@@ -58,6 +63,8 @@ namespace WiseSip.Internal
                     outbound_proxy = (byte*)proxy,
                     bridge = (void*)bridge,
                     tone_hz = toneHz,
+                    media_encryption = (int)account.MediaEncryption,
+                    key_exchange = (int)account.KeyExchange,
                 };
                 var callbacks = new WsCallbacks
                 {

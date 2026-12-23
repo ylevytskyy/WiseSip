@@ -94,7 +94,7 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
 
     /// Whether calls carry encrypted media (SRTP).
     public enum MediaEncryption: String, Sendable, Codable, Equatable, CaseIterable {
-        /// Plain RTP; a call that asks for encryption is refused.
+        /// Plain RTP; a call that takes only encrypted media is refused.
         case off
         /// Encrypted when the far end can, else plain. The server, or a proxy on the way, can make a call plain.
         case optional

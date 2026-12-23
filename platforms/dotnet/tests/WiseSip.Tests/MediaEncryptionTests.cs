@@ -1,0 +1,128 @@
+using System.Net;
+using System.Net.Sockets;
+using WiseSip.Native;
+using Xunit;
+
+namespace WiseSip.Tests;
+
+/// <summary>
+/// The encryption of an account. This SDK has no TLS, and encrypted media needs it: a phone that asks for encryption does not start,
+/// and says why. It must never start with plain media instead.
+/// </summary>
+public sealed class MediaEncryptionTests
+{
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(15);
+
+    /// <summary>A server that only listens: what reaches it was sent.</summary>
+    private sealed class Silent : IDisposable
+    {
+        private readonly UdpClient _udp = new(new IPEndPoint(IPAddress.Loopback, 0));
+        private readonly TcpListener _tcp;
+
+        public Silent()
+        {
+            Port = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
+            _tcp = new TcpListener(IPAddress.Loopback, Port);
+            _tcp.Start();
+        }
+
+        public int Port { get; }
+
+        public async Task<bool> HeardAsync()
+        {
+            for (int n = 0; n < 25; n++)
+            {
+                if (_udp.Available > 0 || _tcp.Pending()) return true;
+                await Task.Delay(20);
+            }
+            return false;
+        }
+
+        public void Dispose()
+        {
+            _udp.Dispose();
+            _tcp.Dispose();
+        }
+    }
+
+    [Fact]
+    public void An_account_that_names_neither_setting_is_Off_and_Sdes()
+    {
+        var account = new Account("1001", "pw", "pbx.test");
+
+        Assert.Equal(MediaEncryption.Off, account.MediaEncryption);
+        Assert.Equal(KeyExchange.Sdes, account.KeyExchange);
+    }
+
+    [Fact]
+    public void The_settings_have_the_numbers_of_the_header()
+    {
+        Assert.Equal(NativeConstants.WS_MEDIA_ENCRYPTION_OFF, (int)MediaEncryption.Off);
+        Assert.Equal(NativeConstants.WS_MEDIA_ENCRYPTION_OPTIONAL, (int)MediaEncryption.Optional);
+        Assert.Equal(NativeConstants.WS_MEDIA_ENCRYPTION_REQUIRED, (int)MediaEncryption.Required);
+        Assert.Equal(NativeConstants.WS_KEY_EXCHANGE_SDES, (int)KeyExchange.Sdes);
+        Assert.Equal(NativeConstants.WS_KEY_EXCHANGE_DTLS, (int)KeyExchange.Dtls);
+    }
+
+    [Theory]
+    [InlineData(MediaEncryption.Optional, KeyExchange.Sdes, Transport.Udp)]
+    [InlineData(MediaEncryption.Optional, KeyExchange.Dtls, Transport.Tcp)]
+    [InlineData(MediaEncryption.Required, KeyExchange.Sdes, Transport.Tcp)]
+    [InlineData(MediaEncryption.Required, KeyExchange.Dtls, Transport.Udp)]
+    [InlineData((MediaEncryption)9, KeyExchange.Sdes, Transport.Udp)]
+    public async Task Encryption_is_refused_at_start_naming_TLS_and_nothing_is_sent(MediaEncryption encryption, KeyExchange keys, Transport transport)
+    {
+        using var server = new Silent();
+        var account = new Account("1001", "pw", "127.0.0.1", server.Port, transport) { MediaEncryption = encryption, KeyExchange = keys };
+
+        var made = Assert.Throws<PhoneException>(() => new Phone(account));
+        var registered = await Assert.ThrowsAsync<PhoneException>(() => Phone.RegisterAsync(account).WaitAsync(Patience));
+
+        Assert.All([made, registered], refusal =>
+        {
+            Assert.Equal(PhoneError.Unsupported, refusal.Error);
+            Assert.Contains("TLS", refusal.Message);
+        });
+        Assert.False(await server.HeardAsync(), "the refused phone reached the server");
+    }
+
+    [Fact]
+    public async Task Accounts_refuses_encryption_and_takes_the_same_account_with_Off()
+    {
+        TestServer server = TestServer.FromEnvironment();
+        var account = new Account(server.Users[0].User, server.Users[0].Password, server.Host, server.Port) { MediaEncryption = MediaEncryption.Required };
+        await using var accounts = new Accounts(MediaOptions.Synthetic);
+
+        var refusal = Assert.Throws<PhoneException>(() => accounts.Add(account));
+
+        Assert.Equal(PhoneError.Unsupported, refusal.Error);
+        Assert.Contains("TLS", refusal.Message);
+        Assert.Empty(accounts.Phones);
+        Phone phone = accounts.Add(account with { MediaEncryption = MediaEncryption.Off });
+        Assert.Equal(RegistrationState.Registered, (await phone.Settled.WaitAsync(Patience)).State);
+    }
+
+    [Fact]
+    public async Task An_Off_account_that_names_Dtls_registers()
+    {
+        TestServer server = TestServer.FromEnvironment();
+        using var limit = new CancellationTokenSource(Patience);
+        var account = new Account(server.Users[0].User, server.Users[0].Password, server.Host, server.Port) { KeyExchange = KeyExchange.Dtls };
+
+        await using Phone phone = await Phone.RegisterAsync(account, MediaOptions.Synthetic, limit.Token);
+
+        Assert.Equal(RegistrationState.Registered, phone.Registration.State);
+    }
+
+    [Fact]
+    public async Task An_unknown_key_exchange_is_refused()
+    {
+        using var server = new Silent();
+        var account = new Account("1001", "pw", "127.0.0.1", server.Port) { KeyExchange = (KeyExchange)9 };
+
+        var refusal = Assert.Throws<PhoneException>(() => new Phone(account));
+
+        Assert.Equal(PhoneError.Unsupported, refusal.Error);
+        Assert.False(await server.HeardAsync(), "the refused phone reached the server");
+    }
+}

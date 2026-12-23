@@ -7,6 +7,26 @@ namespace WiseSip
         Tcp = 1,
     }
 
+    /// <summary>Whether calls carry encrypted media (SRTP).</summary>
+    public enum MediaEncryption
+    {
+        /// <summary>Plain RTP; a call that takes only encrypted media is refused.</summary>
+        Off = 0,
+        /// <summary>Encrypted when the far end can, else plain. The server, or a proxy on the way, can make a call plain.</summary>
+        Optional = 1,
+        /// <summary>Encrypted, or no call.</summary>
+        Required = 2,
+    }
+
+    /// <summary>How the keys of encrypted media are agreed.</summary>
+    public enum KeyExchange
+    {
+        /// <summary>In the call's signalling (RFC 4568): the servers it passes can read them.</summary>
+        Sdes = 0,
+        /// <summary>By a DTLS handshake between the two ends of the media (RFC 5764).</summary>
+        Dtls = 1,
+    }
+
     /// <summary>Who started a call.</summary>
     public enum CallDirection
     {
@@ -92,7 +112,19 @@ namespace WiseSip
         string Domain,
         int Port = 5060,
         Transport Transport = Transport.Udp,
-        string? OutboundProxy = null);
+        string? OutboundProxy = null)
+    {
+        // Properties, not parameters: an app built against the constructor above keeps working.
+
+        /// <summary>
+        /// Whether calls carry encrypted media. That needs SIP over TLS, which this SDK does not have yet: a phone on an account that
+        /// asks for anything but <see cref="MediaEncryption.Off"/> does not start (<see cref="PhoneError.Unsupported"/>).
+        /// </summary>
+        public MediaEncryption MediaEncryption { get; init; } = MediaEncryption.Off;
+
+        /// <summary>How the media keys are agreed; it counts only when the media is encrypted.</summary>
+        public KeyExchange KeyExchange { get; init; } = KeyExchange.Sdes;
+    }
 
     /// <summary>The registration as it is now. <see cref="SipStatus"/> is the registrar's refusal, null when there is none.</summary>
     public sealed record Registration(

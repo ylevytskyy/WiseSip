@@ -157,7 +157,7 @@ namespace WiseSip
         private static string Key(Account a) => $"{a.User}@{a.Domain}";
 
         /// <summary>Starts a phone on the account in the Bridge and returns at once; the registration is told by <see cref="Events"/>.</summary>
-        /// <exception cref="PhoneException"><see cref="PhoneError.InvalidArgument"/> when the user and domain are added already, or their phone is still being removed (await <see cref="RemoveAsync"/> first; this does not wait for it); <see cref="PhoneError.Stopped"/> after <see cref="StopAsync"/>; or the Core's refusal.</exception>
+        /// <exception cref="PhoneException"><see cref="PhoneError.InvalidArgument"/> when the user and domain are added already, or their phone is still being removed (await <see cref="RemoveAsync"/> first; this does not wait for it); <see cref="PhoneError.Stopped"/> after <see cref="StopAsync"/>; <see cref="PhoneError.Unsupported"/> when the account asks for encrypted media, which needs TLS; or the Core's refusal.</exception>
         public Phone Add(Account account)
         {
             ArgumentNullException.ThrowIfNull(account);

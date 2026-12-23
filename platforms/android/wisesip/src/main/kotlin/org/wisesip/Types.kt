@@ -13,7 +13,7 @@ enum class Transport(internal val code: Int) {
 
 /** Whether calls carry encrypted media (SRTP); [code] is the C ABI's `WS_MEDIA_ENCRYPTION_*`. */
 enum class MediaEncryption(internal val code: Int) {
-    /** Plain RTP; a call that asks for encryption is refused. */
+    /** Plain RTP; a call that takes only encrypted media is refused. */
     Off(0),
 
     /** Encrypted when the far end can, else plain. The server, or a proxy on the way, can make a call plain. */
