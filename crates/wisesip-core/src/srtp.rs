@@ -25,6 +25,9 @@ pub(crate) const VIDEO_LOST_AFTER: Duration = Duration::from_millis(200);
 /// For how long after a re-INVITE that is looked for.
 const LOST_WITHIN: Duration = Duration::from_secs(5);
 
+/// How often [`Protection::handshake`] is to be called.
+const LOOK_EVERY: Duration = Duration::from_millis(20);
+
 /// An SRTP crypto suite (RFC 4568 §6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SrtpSuite {
@@ -248,8 +251,11 @@ struct DtlsPath {
     deadline: Instant,
     /// Ours and theirs. Nothing passes before they are there.
     sessions: Option<[Box<dyn SrtpSession>; 2]>,
-    /// When the far end last sent, or was told by a re-INVITE that it is to send.
-    heard: Instant,
+    /// For how long we have listened, and heard nothing, since the far end last sent, was told by a
+    /// re-INVITE that it is to send, or got the keys for it.
+    silence: Duration,
+    /// When that was last counted, or began.
+    looked: Instant,
     /// As in [`StreamKeys`].
     patience: Option<Duration>,
     /// We hold the call, or are about to.
@@ -280,11 +286,17 @@ impl DtlsPath {
     /// Begin anew if the far end is silent since a re-INVITE that has it send. Asterisk, without
     /// ICE, forgets the association with each re-INVITE, though it says `connection:existing`; as
     /// the server it then waits for a hello, and can send nothing.
+    ///
+    /// A look that comes late says that we stood still, not that the far end was silent. Whoever
+    /// calls this reads first what waits in the socket, but may not know yet of what came just now.
+    /// So one look counts for no more than one that is on time.
     fn look_for_loss(&mut self, dtls: &dyn DtlsProvider, now: Instant) {
+        self.silence += now.saturating_duration_since(self.looked).min(LOOK_EVERY);
+        self.looked = now;
         let lost = self.watched_until.is_some_and(|until| now < until)
             && self
                 .patience
-                .is_some_and(|patience| now.duration_since(self.heard) > patience);
+                .is_some_and(|patience| self.silence > patience);
         if lost && self.peer.active && self.sessions.is_some() && self.renewal.is_none() {
             self.watched_until = None;
             self.renewal = dtls
@@ -292,6 +304,12 @@ impl DtlsPath {
                 .ok()
                 .map(|handshake| (handshake, now + HANDSHAKE_LIMIT));
         }
+    }
+
+    /// The far end has sent something now, or is to send, and can, from now on.
+    fn heard(&mut self) {
+        self.silence = Duration::ZERO;
+        self.looked = Instant::now();
     }
 }
 
@@ -350,12 +368,12 @@ impl Protection {
             if !std::mem::take(&mut path.hold_is_out) && kept {
                 path.handshake.may_begin_anew();
             }
-            path.heard = Instant::now();
+            path.heard();
             path.patience = new.patience;
             path.held = new.held;
             // It may have forgotten a hello of ours that it has not answered yet.
             path.renewal = None;
-            path.watched_until = Some(path.heard + LOST_WITHIN);
+            path.watched_until = Some(path.looked + LOST_WITHIN);
         }
     }
 
@@ -391,7 +409,8 @@ impl Protection {
                 handshake,
                 deadline: Instant::now() + HANDSHAKE_LIMIT,
                 sessions: None,
-                heard: Instant::now(),
+                silence: Duration::ZERO,
+                looked: Instant::now(),
                 patience: None,
                 held: false,
                 hold_is_out: false,
@@ -438,7 +457,7 @@ impl Protection {
     }
 
     /// Go on with the handshake, with a datagram and where it came from, or without one: to be
-    /// called every 20 ms or so. Returns what to send now, and where to.
+    /// called every [`LOOK_EVERY`]. Returns what to send now, and where to.
     pub(crate) fn handshake(
         &mut self,
         arrived: Option<(&[u8], SocketAddr)>,
@@ -488,6 +507,8 @@ impl Protection {
         let failure = match step.outcome {
             Some(Ok(DtlsKeys { ours, theirs })) => {
                 path.sessions = Some([srtp.srtp.session(&ours), srtp.srtp.session(&theirs)]);
+                // It could not send before.
+                path.heard();
                 self.new_keys = true;
                 None
             }
@@ -580,7 +601,7 @@ impl Protection {
             session.unprotect_rtp(packet)
         })?;
         if let State::Dtls(path) = &mut self.state {
-            path.heard = Instant::now();
+            path.heard();
         }
         Some(packet)
     }
@@ -631,6 +652,7 @@ impl Protection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtls::DtlsStep;
 
     #[test]
     fn srtp_keys_debug_prints_no_key_bytes() {
@@ -697,6 +719,141 @@ mod tests {
         let mut plain = Protection::new(None, None, remote);
         assert_eq!(plain.seal_rtp(vec![7; 9]), Some(vec![7; 9]));
         assert_eq!(plain.open_rtcp(&[7; 9]), Some(vec![7; 9]));
+    }
+
+    /// A session that takes everything, and a DTLS client whose hello any datagram answers.
+    struct Agreeing;
+    impl SrtpProvider for Agreeing {
+        fn session(&self, _: &SrtpKeys) -> Box<dyn SrtpSession> {
+            Box::new(Agreeing)
+        }
+        fn generate_keys(&self, _: SrtpSuite) -> io::Result<SrtpKeys> {
+            Err(io::Error::other("no randomness"))
+        }
+    }
+    impl SrtpSession for Agreeing {
+        fn protect_rtp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
+            Ok(())
+        }
+        fn unprotect_rtp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
+            Ok(())
+        }
+        fn protect_rtcp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
+            Ok(())
+        }
+        fn unprotect_rtcp(&mut self, _: &mut Vec<u8>) -> Result<(), SrtpError> {
+            Ok(())
+        }
+        fn rekeyed(&self, _: &SrtpKeys) -> Box<dyn SrtpSession> {
+            Box::new(Agreeing)
+        }
+    }
+    impl DtlsProvider for Agreeing {
+        fn fingerprint(&self) -> [u8; 32] {
+            [1; 32]
+        }
+        fn handshake(&self, _: DtlsRole, _: &[u8; 32]) -> io::Result<Box<dyn DtlsHandshake>> {
+            Ok(Box::new(Hello { answered: false }))
+        }
+    }
+    struct Hello {
+        answered: bool,
+    }
+    impl DtlsHandshake for Hello {
+        fn step(&mut self, datagram: Option<&[u8]>) -> DtlsStep {
+            let keys = || SrtpKeys {
+                suite: SrtpSuite::AesCm128HmacSha1_80,
+                master_key: [1; 16],
+                master_salt: [2; 14],
+            };
+            let outcome = datagram.filter(|_| !self.answered).map(|_| {
+                Ok(DtlsKeys {
+                    ours: keys(),
+                    theirs: keys(),
+                })
+            });
+            self.answered |= outcome.is_some();
+            DtlsStep {
+                outgoing: if self.answered {
+                    vec![]
+                } else {
+                    vec![vec![22]]
+                },
+                outcome,
+            }
+        }
+        fn may_begin_anew(&mut self) {}
+    }
+
+    /// A stream just after a re-INVITE that has the far end send, with or without its first keys.
+    fn reinvited(has_keys: bool) -> Protection {
+        let agreed = AgreedKeys::Dtls(DtlsPeer {
+            fingerprint: [2; 32],
+            active: true,
+        });
+        let remote = "127.0.0.1:5000".parse().unwrap();
+        let srtp = Srtp {
+            srtp: Arc::new(Agreeing),
+            dtls: Some(Arc::new(Agreeing)),
+        };
+        let mut protection = Protection::new(Some(&agreed), Some(&srtp), remote);
+        if has_keys {
+            protection.handshake(Some((&[22], remote)), Instant::now());
+        }
+        assert_eq!(protection.is_ready(), has_keys);
+        let keys = StreamKeys {
+            agreed,
+            patience: Some(AUDIO_LOST_AFTER),
+            held: false,
+        };
+        protection.reinvited(&keys, false, remote);
+        protection
+    }
+
+    /// The looks at the handshake come late when the process stood still. What the far end sent
+    /// meanwhile is in the socket, and nobody says that it is read before the look.
+    #[test]
+    fn packets_that_waited_while_we_stood_still_are_no_silence() {
+        let mut protection = reinvited(true);
+        let begin = Instant::now();
+        for second in 1..5 {
+            let late = begin + Duration::from_secs(1) * second;
+            assert_eq!(protection.handshake(None, late), [], "second {second}");
+            assert!(protection.open_rtp(&[0x80; 172]).is_some());
+        }
+    }
+
+    /// A far end cannot send before there are keys, however long the handshake takes.
+    #[test]
+    fn a_long_handshake_is_no_silence() {
+        let remote = "127.0.0.1:5000".parse().unwrap();
+        let mut protection = reinvited(false);
+        let begin = Instant::now();
+        let at = |ms| begin + Duration::from_millis(ms);
+        for look in 1..=10 {
+            let hello = protection.handshake(None, at(20 * look));
+            assert_eq!(hello, [(vec![22], remote)]);
+        }
+        assert_eq!(protection.handshake(Some((&[22], remote)), at(205)), []);
+        assert!(protection.is_ready());
+        assert_eq!(protection.handshake(None, at(220)), []);
+    }
+
+    /// A far end that is silent while we listen has lost the association, though we stood still
+    /// before or listen with interruptions.
+    #[test]
+    fn silence_while_we_listen_begins_a_handshake() {
+        for (first, step) in [(20, 20), (1000, 20), (90, 90)] {
+            let mut protection = reinvited(true);
+            let begin = Instant::now();
+            let looks = (0..10).map(|n| begin + Duration::from_millis(first + n * step));
+            let quiet = looks.take_while(|now| protection.handshake(None, *now).is_empty());
+            assert_eq!(
+                quiet.count(),
+                3,
+                "first after {first} ms, then every {step} ms"
+            );
+        }
     }
 
     #[test]

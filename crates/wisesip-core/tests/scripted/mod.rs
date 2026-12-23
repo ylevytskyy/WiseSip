@@ -228,14 +228,23 @@ pub async fn next_on(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
 }
 
 /// Be the server of the handshake that the client begins on `socket`; whatever comes before it
-/// must be a hello. Returns its number and where the client is.
+/// must be a hello. Returns its number and where the client is, once something else came: until
+/// our answer is there, the client says its hello again.
 pub async fn shake_as_server(socket: &UdpSocket) -> (u8, SocketAddr) {
     let (datagram, from) = next_on(socket).await;
     assert_eq!(datagram[..2], [22, b'C'], "not a hello: {datagram:?}");
     assert_eq!(datagram[3..], OUR_PRINT);
     let answer = hello(b'S', datagram[2], THEIR_PRINT);
     socket.send_to(&answer, from).await.unwrap();
-    (datagram[2], from)
+    let mut next = [0u8; 2048];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(1), socket.peek_from(&mut next));
+        let (n, _) = read.await.expect("nothing after the handshake").unwrap();
+        if next[..n] != datagram {
+            return (datagram[2], from);
+        }
+        next_on(socket).await;
+    }
 }
 
 /// Be the client of handshake `n` with the client under test, which is at `to`. Skips media that
@@ -279,6 +288,9 @@ pub struct Server {
     pub seen: Arc<Mutex<Vec<SipMessage>>>,
     /// Where the descriptions of the server say that it receives RTP.
     pub media: UdpSocket,
+    /// The port above that one, where the client's reports go unless both share a port. If it were
+    /// free, it could be the `media` of another test.
+    pub reports: UdpSocket,
     /// What is put in here goes to the client.
     pub send: mpsc::UnboundedSender<Vec<u8>>,
     /// How many milliseconds the server takes to answer an INVITE.
@@ -295,6 +307,17 @@ pub fn description(port: u16, media: &[&str]) -> String {
     text
 }
 
+/// Two sockets of the far end for one stream, the second on the port above the first.
+pub async fn pair() -> (UdpSocket, UdpSocket) {
+    loop {
+        let rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = rtp.local_addr().unwrap().port();
+        if let Ok(rtcp) = UdpSocket::bind(("127.0.0.1", port.wrapping_add(1))).await {
+            return (rtp, rtcp);
+        }
+    }
+}
+
 pub async fn server(answer: Option<&[&str]>, offer: Option<&[&str]>) -> Server {
     let lines = answer.map(|lines| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
     let answer = lines.map(|lines| Box::new(move |_: &str| (200u16, lines.clone())) as Answer);
@@ -302,7 +325,7 @@ pub async fn server(answer: Option<&[&str]>, offer: Option<&[&str]>) -> Server {
 }
 
 pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> Server {
-    let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (media, reports) = pair().await;
     let media_port = media.local_addr().unwrap().port();
     let offer = offer.map(|lines| description(media_port, lines));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -387,6 +410,7 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
         seen,
         thinks,
         media,
+        reports,
         send,
     }
 }
@@ -519,6 +543,18 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no final response");
+    }
+
+    /// End the call that the client made.
+    pub fn hang_up(&self) {
+        let ack = self.requests(Method::Ack).pop().expect("a call");
+        let ours = |name: &str| ack.headers.get(name).unwrap().to_string();
+        let bye = request(self.port, Method::Bye, 1, &ours("From"), "");
+        let bye = String::from_utf8(bye).unwrap();
+        let bye = bye
+            .replace("<sip:1003@example.com>;tag=abc", &ours("To"))
+            .replace("invite-1@test", &ours("Call-ID"));
+        self.send.send(bye.into_bytes()).unwrap();
     }
 
     pub async fn heard_media(&self) -> bool {

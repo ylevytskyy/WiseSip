@@ -5,14 +5,11 @@
 mod scripted;
 
 use scripted::*;
-use std::{
-    net::SocketAddr,
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
 use tokio::{net::UdpSocket, sync::mpsc};
 use wisesip_core::{
-    CallOptions, CallReport, EndReason, Fingerprint, KeyExchange, ListenProgress, MediaEncryption,
+    CallOptions, CallProgress, CallReport, EndReason, Fingerprint, KeyExchange, ListenProgress,
+    MediaEncryption,
 };
 use wisesip_sip::{Method, session_timer::SessionTimerConfig};
 
@@ -37,22 +34,12 @@ enum Came {
 use Came::{Hello, Under};
 
 async fn came(socket: &UdpSocket, time: Duration) -> Vec<Came> {
-    came_but(socket, time, false).await
-}
-
-/// The same, passing over answers of ours as the server.
-async fn came_with_answers(socket: &UdpSocket, time: Duration) -> Vec<Came> {
-    came_but(socket, time, true).await
-}
-
-async fn came_but(socket: &UdpSocket, time: Duration, answers: bool) -> Vec<Came> {
     let mut buf = [0u8; 2048];
     let mut all = Vec::new();
     let until = tokio::time::Instant::now() + time;
     while let Ok(Ok((n, _))) = tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
         all.push(match buf[..n] {
             [22, b'C', number, ..] => Hello(number),
-            [22, b'S', ..] if answers => continue,
             [22, ..] => panic!("another handshake packet"),
             _ => {
                 assert_eq!(buf[n - TAG..n], [buf[n - 1]; TAG], "plain media");
@@ -64,8 +51,34 @@ async fn came_but(socket: &UdpSocket, time: Duration, answers: bool) -> Vec<Came
     all
 }
 
-/// Wait for our answer, as the server, to hello 10.
-async fn answered_by_server(socket: &UdpSocket) {
+/// What comes in `time` from the first datagram on: if this thread stood still, the client, which
+/// is on it too, may have sent none yet.
+async fn came_at_last(socket: &UdpSocket, time: Duration) -> Vec<Came> {
+    let mut first = [0u8; 2048];
+    let first = tokio::time::timeout(Duration::from_secs(3), socket.peek_from(&mut first)).await;
+    first.expect("nothing came").unwrap();
+    came(socket, time).await
+}
+
+/// Wait for hello `n` of the client, and return what came before it.
+async fn before_hello(socket: &UdpSocket, n: u8) -> Vec<Came> {
+    let wait = async {
+        let mut all = Vec::new();
+        loop {
+            all.extend(came(socket, Duration::from_millis(20)).await);
+            all.dedup();
+            if let Some(at) = all.iter().position(|came| *came == Hello(n)) {
+                all.truncate(at);
+                return all;
+            }
+        }
+    };
+    let before = tokio::time::timeout(Duration::from_secs(3), wait).await;
+    before.expect("no hello")
+}
+
+/// Wait for our answer, as the server, to hello `n`.
+async fn answered_by_server(socket: &UdpSocket, n: u8) {
     let answer = async {
         loop {
             let (datagram, _) = next_on(socket).await;
@@ -75,7 +88,7 @@ async fn answered_by_server(socket: &UdpSocket) {
         }
     };
     let answer = tokio::time::timeout(Duration::from_secs(3), answer).await;
-    assert_eq!(answer.expect("no answer"), hello(b'S', 10, OUR_PRINT));
+    assert_eq!(answer.expect("no answer"), hello(b'S', n, OUR_PRINT));
 }
 
 const MOMENT: Duration = Duration::from_millis(80);
@@ -86,8 +99,6 @@ struct Answered<'a> {
     to: String,
     at: SocketAddr,
     seq: std::cell::Cell<u16>,
-    /// When the far end last sent a packet or a re-INVITE.
-    last: std::cell::Cell<Instant>,
 }
 
 impl<'a> Answered<'a> {
@@ -100,7 +111,6 @@ impl<'a> Answered<'a> {
             to: answered.headers.get("To").unwrap().to_string(),
             at: SocketAddr::from(([127, 0, 0, 1], port_of(&answer, "audio"))),
             seq: Default::default(),
-            last: Instant::now().into(),
         };
         call.send(Method::Ack, 1, "");
         call
@@ -113,7 +123,6 @@ impl<'a> Answered<'a> {
 
     /// The client's answer to a re-INVITE that must be taken.
     async fn reinvite(&self, cseq: u32, body: &str) -> String {
-        self.last.set(Instant::now());
         self.send(Method::Invite, cseq, body);
         let response = self.server.final_response_to(cseq).await;
         self.send(Method::Ack, cseq, "");
@@ -124,17 +133,11 @@ impl<'a> Answered<'a> {
     /// Send `count` packets of audio at their pace, and return what came meanwhile.
     async fn talk(&self, socket: &UdpSocket, key: u8, count: u16) -> Vec<Came> {
         let mut heard = Vec::new();
-        let mut late = false;
         for _ in 0..count {
-            late |= self.last.replace(Instant::now()).elapsed() > Duration::from_millis(50);
             let seq = self.seq.replace(self.seq.get() + 1);
             let packet = audio_packet(seq, Some(key));
             socket.send_to(&packet, self.at).await.unwrap();
             heard.extend(came(socket, Duration::from_millis(20)).await);
-        }
-        // On a machine too busy to keep the pace we were silent, and a hello is right.
-        if late {
-            heard.retain(|came| matches!(came, Under(_)));
         }
         heard.dedup();
         heard
@@ -261,12 +264,16 @@ async fn srtp_reinvite_dtls_with_a_change_brings_a_new_handshake() {
                     assert_eq!(hello_to[..3], [22, b'C', n + 1]);
                     let answer = hello(b'S', n + 1, print);
                     socket.send_to(&answer, call.at).await.unwrap();
+                    // Its first packet is some way behind.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
                     (client_key(n + 1), server_key(n + 1))
                 }
             };
             let after = call.talk(socket, keys.1, 5).await;
             assert_eq!(after.last(), Some(&Under(keys.0)), "{after:?}");
             assert!(!after.contains(&Under(client_key(n))), "{after:?}");
+            // The handshake was long, but that was no silence, and there is no other.
+            assert!(!after.contains(&Hello(n + 2)), "{after:?}");
         });
         assert_eq!(report.stats.received, 10);
     }
@@ -316,12 +323,11 @@ async fn srtp_reinvite_dtls_after_which_the_far_end_is_silent_brings_a_new_hands
 
         let same = text(socket, &audio("actpass", THEIR_PRINT, &[]));
         call.reinvite(3, &same).await;
-        let silent = came(socket, Duration::from_millis(300)).await;
-        assert!(silent.starts_with(&[Under(client_key(n)), Hello(n + 1)]));
+        let silent = before_hello(socket, n + 1).await;
+        assert_eq!(silent, [Under(client_key(n))]);
         // Another re-INVITE meanwhile has it forget that hello too.
         call.reinvite(4, &same).await;
-        let silent = came(socket, Duration::from_millis(300)).await;
-        assert!(silent.contains(&Hello(n + 2)), "{silent:?}");
+        before_hello(socket, n + 2).await;
         // Until it answers, the old keys are good both ways; a stranger's answer changes nothing.
         let old = call.talk(socket, server_key(n), 3).await;
         assert!(old.contains(&Under(client_key(n))), "{old:?}");
@@ -330,12 +336,13 @@ async fn srtp_reinvite_dtls_after_which_the_far_end_is_silent_brings_a_new_hands
         tokio::time::sleep(MOMENT).await;
         let old = call.talk(socket, server_key(n), 3).await;
         // Our hello may be repeated meanwhile.
-        let media = old.iter().filter(|came| matches!(came, Under(_)));
-        assert!(media.eq(&[Under(client_key(n))]), "{old:?}");
+        let mut media = old.clone();
+        media.retain(|came| *came != Hello(n + 2));
+        media.dedup();
+        assert_eq!(media, [Under(client_key(n))], "{old:?}");
 
         call.reinvite(5, &same).await;
-        let silent = came(socket, Duration::from_millis(200)).await;
-        assert!(silent.contains(&Hello(n + 3)), "{silent:?}");
+        before_hello(socket, n + 3).await;
         let answer = hello(b'S', n + 3, THEIR_PRINT);
         socket.send_to(&answer, call.at).await.unwrap();
         tokio::time::sleep(MOMENT).await;
@@ -344,6 +351,26 @@ async fn srtp_reinvite_dtls_after_which_the_far_end_is_silent_brings_a_new_hands
         assert_eq!(new, [Under(client_key(n + 3))]);
     });
     assert_eq!(report.stats.received, 16);
+}
+
+/// When our process stood still, the far end's packets wait in our socket. It was not silent.
+#[tokio::test]
+async fn srtp_reinvite_dtls_a_process_that_stood_still_keeps_the_association() {
+    let report = incoming!("actpass", |server, call| {
+        let socket = &server.media;
+        let (n, _) = shake_as_server(socket).await;
+        let same = text(socket, &audio("actpass", THEIR_PRINT, &[]));
+        for cseq in 2..6 {
+            call.reinvite(cseq, &same).await;
+            let packet = audio_packet(cseq as u16, Some(server_key(n)));
+            socket.send_to(&packet, call.at).await.unwrap();
+            // The client is on this thread too.
+            std::thread::sleep(Duration::from_millis(100));
+            let after = came_at_last(socket, Duration::from_millis(30)).await;
+            assert_eq!(after, [Under(client_key(n))]);
+        }
+    });
+    assert_eq!(report.stats.received, 4);
 }
 
 /// The far end may begin anew once for each re-INVITE, and not without one.
@@ -356,7 +383,7 @@ async fn srtp_reinvite_dtls_a_far_end_begins_anew_once_for_each_reinvite() {
         let refused = async |n: u8, key: u8| {
             let ours = hello(b'C', n, THEIR_PRINT);
             socket.send_to(&ours, call.at).await.unwrap();
-            let heard = came(socket, Duration::from_millis(150)).await;
+            let heard = came_at_last(socket, Duration::from_millis(150)).await;
             assert_eq!(heard, [Under(key)], "hello {n}");
         };
         refused(10, server_key(9)).await;
@@ -364,7 +391,7 @@ async fn srtp_reinvite_dtls_a_far_end_begins_anew_once_for_each_reinvite() {
         call.reinvite(2, &same).await;
         let ours = hello(b'C', 10, THEIR_PRINT);
         socket.send_to(&ours, call.at).await.unwrap();
-        answered_by_server(socket).await;
+        answered_by_server(socket, 10).await;
         came(socket, Duration::from_millis(40)).await;
         refused(11, server_key(10)).await;
         // One that brings another association has its own handshake, and no other.
@@ -378,7 +405,7 @@ async fn srtp_reinvite_dtls_a_far_end_begins_anew_once_for_each_reinvite() {
         came(socket, Duration::from_millis(40)).await;
         let ours = hello(b'C', 13, NEW_PRINT);
         socket.send_to(&ours, call.at).await.unwrap();
-        let heard = came(socket, Duration::from_millis(150)).await;
+        let heard = came_at_last(socket, Duration::from_millis(150)).await;
         assert_eq!(heard, [Under(server_key(12))]);
     });
 }
@@ -393,8 +420,8 @@ async fn srtp_reinvite_dtls_a_far_end_that_only_listens_gets_new_keys() {
         call.reinvite(2, &text(socket, &listens)).await;
         let ours = hello(b'C', 10, THEIR_PRINT);
         socket.send_to(&ours, call.at).await.unwrap();
-        answered_by_server(socket).await;
-        let after = came(socket, Duration::from_millis(100)).await;
+        answered_by_server(socket, 10).await;
+        let after = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(after, [Under(server_key(10))]);
     });
 }
@@ -414,7 +441,7 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_hold_is_answered_at_the_resume
         .await;
     let (progress, _kept) = mpsc::unbounded_channel();
     let options = CallOptions {
-        duration: Duration::from_millis(1800),
+        duration: Duration::from_secs(30),
         hold_at: Some(Duration::from_millis(300)),
         hold_for: Duration::from_millis(700),
         ..call_options()
@@ -438,19 +465,21 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_hold_is_answered_at_the_resume
         }
         let invites = server.requests(Method::Invite).len();
         assert_eq!(invites, 2, "resumed already");
-        answered_by_server(socket).await;
+        answered_by_server(socket, 10).await;
         assert_eq!(server.requests(Method::Invite).len(), 3);
-        let after = came(socket, Duration::from_millis(100)).await;
+        let after = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(after, [Under(server_key(10))]);
         // The hold and the resume allow two new handshakes, not three.
         let ours = hello(b'C', 11, THEIR_PRINT);
         socket.send_to(&ours, to).await.unwrap();
-        let after = came_with_answers(socket, Duration::from_millis(100)).await;
-        assert_eq!(after.last(), Some(&Under(server_key(11))));
+        answered_by_server(socket, 11).await;
+        let after = came_at_last(socket, Duration::from_millis(100)).await;
+        assert_eq!(after, [Under(server_key(11))]);
         let ours = hello(b'C', 12, THEIR_PRINT);
         socket.send_to(&ours, to).await.unwrap();
-        let after = came(socket, Duration::from_millis(100)).await;
+        let after = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(after, [Under(server_key(11))]);
+        server.hang_up();
     };
     let (report, ()) = tokio::join!(call, far);
     assert_eq!(report.unwrap().holds, 1);
@@ -488,10 +517,10 @@ async fn srtp_reinvite_dtls_a_hello_that_comes_on_a_refused_hold_is_answered() {
         }
         let ours = hello(b'C', 10, THEIR_PRINT);
         socket.send_to(&ours, to).await.unwrap();
-        let before = came(socket, Duration::from_millis(100)).await;
+        let before = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(before, [Under(server_key(9))]);
-        answered_by_server(socket).await;
-        let after = came(socket, Duration::from_millis(100)).await;
+        answered_by_server(socket, 10).await;
+        let after = came_at_last(socket, Duration::from_millis(100)).await;
         assert_eq!(after, [Under(server_key(10))]);
     };
     let (report, ()) = tokio::join!(call, far);
@@ -514,7 +543,7 @@ async fn srtp_reinvite_dtls_of_ours_keeps_the_association() {
             .await;
         let (progress, _kept) = mpsc::unbounded_channel();
         let options = CallOptions {
-            duration: Duration::from_millis(1600),
+            duration: Duration::from_secs(30),
             hold_at: (!timer).then_some(Duration::from_millis(400)),
             hold_for: Duration::from_millis(300),
             session_expires: timer.then_some(SessionTimerConfig {
@@ -534,9 +563,12 @@ async fn srtp_reinvite_dtls_of_ours_keeps_the_association() {
                 (client_key(n), server_key(n))
             };
             let mut heard = Vec::new();
+            let mut after = 0;
             for seq in 0.. {
                 let packet = audio_packet(seq, Some(theirs));
                 server.media.send_to(&packet, to).await.unwrap();
+                // The ACKs are of the call and the refresh, or of the call, the hold and the resume.
+                after += u32::from(server.requests(Method::Ack).len() >= if timer { 2 } else { 3 });
                 heard.extend(came(&server.media, Duration::from_millis(20)).await);
                 heard.dedup();
                 // Our first packet may be one tick away.
@@ -544,14 +576,17 @@ async fn srtp_reinvite_dtls_of_ours_keeps_the_association() {
                     heard == [Under(ours)] || heard.is_empty() && seq < 3,
                     "{heard:?}"
                 );
+                if after == 32 {
+                    return server.hang_up();
+                }
             }
         };
-        let report = tokio::select! {
-            report = call => report.unwrap(),
-            () = far => unreachable!(),
-        };
+        let (report, ()) = tokio::join!(call, far);
+        let report = report.unwrap();
+        assert_eq!(report.reason, EndReason::RemoteBye);
         assert_eq!(report.holds, u32::from(!timer));
         assert_eq!(report.session_refreshes_sent > 0, timer);
+        // But for one on its way at the resume, and one at the end.
         assert!(
             timer || report.rtp_received_after_resume >= 30,
             "{report:?}"
@@ -571,7 +606,7 @@ async fn srtp_reinvite_dtls_of_ours_answered_with_a_change_brings_a_new_handshak
         let (client, _) = server
             .dtls_client(MediaEncryption::Required, KeyExchange::Dtls)
             .await;
-        let (progress, _kept) = mpsc::unbounded_channel();
+        let (progress, mut events) = mpsc::unbounded_channel();
         let options = CallOptions {
             duration: Duration::from_millis(1500),
             hold_at: Some(Duration::from_millis(300)),
@@ -581,13 +616,15 @@ async fn srtp_reinvite_dtls_of_ours_answered_with_a_change_brings_a_new_handshak
         let call = client.call(server.account(), options, progress);
         let far = async {
             let (n, to) = shake_as_server(&server.media).await;
-            let before = came(&server.media, Duration::from_millis(500)).await;
-            assert_eq!(before[0], Under(client_key(n)));
+            // The client goes by the answer to its hold from then on.
+            while events.recv().await.expect("no hold") != CallProgress::Held {}
             if setup == "active" {
-                assert_eq!(before.len(), 1);
+                let before = came(&server.media, MOMENT).await;
+                assert_eq!(before, [Under(client_key(n))]);
                 shake_as_client(&server.media, to, 9).await;
             } else {
-                assert_eq!(before[1..], [Hello(n + 1)]);
+                let before = before_hello(&server.media, n + 1).await;
+                assert_eq!(before, [Under(client_key(n))]);
                 let answer = hello(b'S', n + 1, print);
                 server.media.send_to(&answer, to).await.unwrap();
             }

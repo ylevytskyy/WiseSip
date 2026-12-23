@@ -33,6 +33,8 @@ use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, Negotiated};
 /// The only sample rate there is before other codecs arrive.
 const SAMPLE_RATE: u32 = 8000;
 const FRAME: Duration = Duration::from_millis(20);
+/// The most datagrams read at one tick, so that a flood cannot keep the stream from sending.
+const READS_PER_TICK: usize = 32;
 /// The level of a test tone: a quarter of full scale.
 const TONE_AMPLITUDE: i16 = 8000;
 /// How long a call may go without one RTP or RTCP packet from the far end before it is ended.
@@ -730,6 +732,15 @@ impl Run {
         self.flow();
     }
 
+    /// Take what came on the RTP socket.
+    async fn take(&mut self, datagram: &[u8], from: SocketAddr) {
+        match self.protection.kind_of(datagram) {
+            Arrived::Rtp => self.take_rtp(datagram, from),
+            Arrived::Rtcp => self.take_rtcp(datagram, from),
+            Arrived::Dtls => self.handshake(Some((datagram, from))).await,
+        }
+    }
+
     fn take_rtp(&mut self, datagram: &[u8], from: SocketAddr) {
         // What does not decrypt is nobody's: it is not heard and takes no lock.
         if let Some(packet) = self.protection.open_rtp(datagram)
@@ -820,6 +831,13 @@ impl Run {
                     }
                 },
                 _ = tick.tick() => {
+                    // Packets that wait, because we are late, are no silence of the far end.
+                    for _ in 0..READS_PER_TICK {
+                        let Ok((n, from)) = self.session.rtp.try_recv_from(&mut rtp) else {
+                            break;
+                        };
+                        self.take(&rtp[..n], from).await;
+                    }
                     self.handshake(None).await;
                     let now = Instant::now();
                     let frame = self.source.next_frame();
@@ -837,11 +855,7 @@ impl Run {
                     }
                 }
                 Ok((n, from)) = self.session.rtp.recv_from(&mut rtp) => {
-                    match self.protection.kind_of(&rtp[..n]) {
-                        Arrived::Rtp => self.take_rtp(&rtp[..n], from),
-                        Arrived::Rtcp => self.take_rtcp(&rtp[..n], from),
-                        Arrived::Dtls => self.handshake(Some((&rtp[..n], from))).await,
-                    }
+                    self.take(&rtp[..n], from).await;
                 }
                 Ok((n, from)) = self.session.rtcp.recv_from(&mut rtcp) => {
                     // With one port for both, nothing of the call comes here.
