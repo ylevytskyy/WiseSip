@@ -42,21 +42,25 @@ enum Came {
 }
 use Came::{Hello, Under};
 
+/// What waits, and what comes in `time`.
 async fn came(socket: &UdpSocket, time: Duration) -> Vec<Came> {
     let mut buf = [0u8; 2048];
     let mut all = Vec::new();
-    let until = tokio::time::Instant::now() + time;
-    while let Ok(Ok((n, _))) = tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
-        all.push(match buf[..n] {
-            [22, b'C', number, ..] => Hello(number),
-            [22, ..] => panic!("another handshake packet"),
-            _ => {
-                assert_eq!(buf[n - TAG..n], [buf[n - 1]; TAG], "plain media");
-                Under(buf[n - 1])
-            }
-        });
-        all.dedup();
-    }
+    let mut reading = Box::pin(async {
+        while let Ok((n, _)) = socket.recv_from(&mut buf).await {
+            all.push(match buf[..n] {
+                [22, b'C', number, ..] => Hello(number),
+                [22, ..] => panic!("another handshake packet"),
+                _ => {
+                    assert_eq!(buf[n - TAG..n], [buf[n - 1]; TAG], "plain media");
+                    Under(buf[n - 1])
+                }
+            });
+            all.dedup();
+        }
+    });
+    let _ = tokio::time::timeout(Duration::ZERO, &mut reading).await;
+    within(time, reading).await;
     all
 }
 
@@ -430,7 +434,7 @@ async fn srtp_reinvite_dtls_after_which_the_far_end_is_silent_brings_a_new_hands
         assert!(old.contains(&Under(client_key(n))), "{old:?}");
         let wrong = hello(b'S', n + 2, NEW_PRINT);
         socket.send_to(&wrong, call.at).await.unwrap();
-        tokio::time::sleep(MOMENT).await;
+        within(MOMENT, std::future::pending::<()>()).await;
         let old = call.talk(socket, server_key(n), 3).await;
         // Our hello may be repeated meanwhile.
         let mut media = old.clone();
@@ -442,7 +446,7 @@ async fn srtp_reinvite_dtls_after_which_the_far_end_is_silent_brings_a_new_hands
         before(socket, Hello(n + 3)).await;
         let answer = hello(b'S', n + 3, THEIR_PRINT);
         socket.send_to(&answer, call.at).await.unwrap();
-        tokio::time::sleep(MOMENT).await;
+        within(MOMENT, std::future::pending::<()>()).await;
         came(socket, Duration::from_millis(5)).await;
         let new = call.talk(socket, server_key(n + 3), 5).await;
         assert_eq!(new, [Under(client_key(n + 3))]);

@@ -231,7 +231,7 @@ pub fn dtls_lines(setup: &str, print: Fingerprint) -> Vec<String> {
 pub async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Option<T> {
     const STEP: Duration = Duration::from_millis(10);
     let mut future = std::pin::pin!(future);
-    for _ in 0..time.div_duration_f32(STEP) as u32 {
+    for _ in 0..time.div_duration_f32(STEP).ceil() as u32 {
         if let Ok(given) = tokio::time::timeout(STEP, &mut future).await {
             return Some(given);
         }
