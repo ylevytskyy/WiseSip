@@ -26,17 +26,6 @@ fn lines(setup: &str, prints: [Fingerprint; 2], video: u16) -> Vec<String> {
     lines
 }
 
-/// The far end's video socket, and the one above it, where nothing may come.
-async fn pair() -> (UdpSocket, UdpSocket) {
-    loop {
-        let rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = rtp.local_addr().unwrap().port();
-        if let Ok(rtcp) = UdpSocket::bind(("127.0.0.1", port.wrapping_add(1))).await {
-            return (rtp, rtcp);
-        }
-    }
-}
-
 /// What comes in on `socket` in `time`.
 async fn all_on(socket: &UdpSocket, time: Duration) -> Vec<Vec<u8>> {
     let mut buf = [0u8; 2048];

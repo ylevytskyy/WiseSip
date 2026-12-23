@@ -33,6 +33,8 @@ use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, Negotiated};
 /// The only sample rate there is before other codecs arrive.
 const SAMPLE_RATE: u32 = 8000;
 const FRAME: Duration = Duration::from_millis(20);
+/// The most datagrams read at one tick, so that a flood cannot keep the stream from sending.
+const READS_PER_TICK: usize = 32;
 /// The level of a test tone: a quarter of full scale.
 const TONE_AMPLITUDE: i16 = 8000;
 /// How long a call may go without one RTP or RTCP packet from the far end before it is ended.
@@ -364,6 +366,9 @@ pub(crate) fn first_sequence(random: u64) -> u16 {
 #[derive(Debug)]
 pub struct MediaSession {
     rtp: UdpSocket,
+    /// The socket of `rtp` once more, to read what is there now. The runtime only knows what was
+    /// there when it looked last, and that is long ago when this process stood still since.
+    waiting: std::net::UdpSocket,
     rtcp: UdpSocket,
     srtp: Option<Srtp>,
 }
@@ -373,15 +378,19 @@ impl MediaSession {
     pub async fn bind(local: IpAddr) -> io::Result<MediaSession> {
         let mut last = io::Error::other("no free RTP port pair");
         for _ in 0..BIND_ATTEMPTS {
-            let rtp = UdpSocket::bind(SocketAddr::new(local, 0)).await?;
+            let rtp = std::net::UdpSocket::bind(SocketAddr::new(local, 0))?;
             let port = rtp.local_addr()?.port();
             if port % 2 != 0 || port == u16::MAX {
                 continue;
             }
+            let waiting = rtp.try_clone()?;
+            rtp.set_nonblocking(true)?;
+            waiting.set_nonblocking(true)?;
             match UdpSocket::bind(SocketAddr::new(local, port + 1)).await {
                 Ok(rtcp) => {
                     return Ok(MediaSession {
-                        rtp,
+                        rtp: UdpSocket::from_std(rtp)?,
+                        waiting,
                         rtcp,
                         srtp: None,
                     });
@@ -409,6 +418,11 @@ impl MediaSession {
     /// end at `remote`.
     pub(crate) fn protection(&self, agreed: Option<&AgreedKeys>, remote: SocketAddr) -> Protection {
         Protection::new(agreed, self.srtp.as_ref(), remote)
+    }
+
+    /// The next datagram that waits in the RTP socket now, though the runtime may not have seen it.
+    fn next_waiting(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        self.waiting.recv_from(buf).ok()
     }
 
     /// The RTP port, for the session description.
@@ -730,6 +744,15 @@ impl Run {
         self.flow();
     }
 
+    /// Take what came on the RTP socket.
+    async fn take(&mut self, datagram: &[u8], from: SocketAddr) {
+        match self.protection.kind_of(datagram) {
+            Arrived::Rtp => self.take_rtp(datagram, from),
+            Arrived::Rtcp => self.take_rtcp(datagram, from),
+            Arrived::Dtls => self.handshake(Some((datagram, from))).await,
+        }
+    }
+
     fn take_rtp(&mut self, datagram: &[u8], from: SocketAddr) {
         // What does not decrypt is nobody's: it is not heard and takes no lock.
         if let Some(packet) = self.protection.open_rtp(datagram)
@@ -820,6 +843,14 @@ impl Run {
                     }
                 },
                 _ = tick.tick() => {
+                    // Before the look at the handshake: packets that wait, because we are late, are
+                    // no silence of the far end.
+                    for _ in 0..READS_PER_TICK {
+                        let Some((n, from)) = self.session.next_waiting(&mut rtp) else {
+                            break;
+                        };
+                        self.take(&rtp[..n], from).await;
+                    }
                     self.handshake(None).await;
                     let now = Instant::now();
                     let frame = self.source.next_frame();
@@ -837,11 +868,7 @@ impl Run {
                     }
                 }
                 Ok((n, from)) = self.session.rtp.recv_from(&mut rtp) => {
-                    match self.protection.kind_of(&rtp[..n]) {
-                        Arrived::Rtp => self.take_rtp(&rtp[..n], from),
-                        Arrived::Rtcp => self.take_rtcp(&rtp[..n], from),
-                        Arrived::Dtls => self.handshake(Some((&rtp[..n], from))).await,
-                    }
+                    self.take(&rtp[..n], from).await;
                 }
                 Ok((n, from)) = self.session.rtcp.recv_from(&mut rtcp) => {
                     // With one port for both, nothing of the call comes here.
@@ -873,6 +900,21 @@ mod tests {
     fn a_stream_starts_in_the_lower_half_of_the_sequence_numbers() {
         assert_eq!(first_sequence(u64::MAX), 0x7FFF);
         assert_eq!(first_sequence(0x1_0002), 1);
+    }
+
+    #[tokio::test]
+    async fn what_waits_is_read_before_the_runtime_has_seen_it() {
+        let session = MediaSession::bind("127.0.0.1".parse().unwrap());
+        let session = session.await.unwrap();
+        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        far.send_to(b"now", ("127.0.0.1", session.local_port()))
+            .unwrap();
+        // It may be on its way for a moment. Without an `await` the runtime does not look.
+        let read = (0..1000).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            session.next_waiting(&mut [0; 8])
+        });
+        assert_eq!(read, Some((3, far.local_addr().unwrap())));
     }
 
     #[tokio::test]

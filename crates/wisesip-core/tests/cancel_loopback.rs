@@ -57,6 +57,8 @@ enum Script {
     Told,
     /// 401 to the first INVITE, then as `RingUntilCancelled`.
     ChallengeThenRing,
+    /// As `ChallengeThenRing`, but the 401 is late: it comes only when the INVITE is sent again.
+    ChallengeLate,
     /// Nothing at all: the test sends what it wants.
     Silent,
 }
@@ -109,7 +111,11 @@ struct Handler {
     events: Arc<Mutex<Vec<Event>>>,
     sink: Sink,
     invite: Arc<Mutex<Option<Request>>>,
-    invites: u32,
+    /// The branch of the first INVITE.
+    first: Option<String>,
+    /// The method and the branch of every request so far. Over UDP one more with both is a repeat,
+    /// because an answer was late, and gets the same answer.
+    seen: Vec<(Method, String)>,
     answered: Option<Response>,
     contact: String,
 }
@@ -143,6 +149,9 @@ impl Handler {
         let SipMessage::Request(req) = message else {
             return;
         };
+        let id = (req.method.clone(), branch(&req));
+        let is_repeat = self.seen.contains(&id);
+        self.seen.push(id);
         match req.method {
             Method::Register => {
                 let mut ok = Response::for_request(&req, 200, "OK");
@@ -152,10 +161,11 @@ impl Handler {
             }
             Method::Invite if self.script != Script::Silent => {
                 *self.invite.lock().await = Some(req.clone());
-                self.invites += 1;
+                let is_first = *self.first.get_or_insert_with(|| branch(&req)) == branch(&req);
                 match self.script {
                     Script::Told => {}
-                    Script::ChallengeThenRing if self.invites == 1 => {
+                    Script::ChallengeLate if is_first && !is_repeat => {}
+                    Script::ChallengeThenRing | Script::ChallengeLate if is_first => {
                         let mut r = Response::for_request(&req, 401, "Unauthorized");
                         r.headers.push(
                             "WWW-Authenticate",
@@ -172,6 +182,9 @@ impl Handler {
             }
             Method::Cancel if self.script != Script::Silent => {
                 self.say(Response::for_request(&req, 200, "OK")).await;
+                if is_repeat {
+                    return;
+                }
                 let invite = self
                     .invite
                     .lock()
@@ -193,6 +206,7 @@ impl Handler {
             Method::Bye => {
                 self.say(Response::for_request(&req, 200, "OK")).await;
                 if self.script == Script::AnswerWhenCancelledTwice
+                    && !is_repeat
                     && let Some(ok) = self.answered.clone()
                 {
                     self.say(ok).await;
@@ -217,7 +231,8 @@ async fn far(wire: Wire, script: Script) -> Far {
                 events: events.clone(),
                 sink: sink.clone(),
                 invite: invite.clone(),
-                invites: 0,
+                first: None,
+                seen: Vec::new(),
                 answered: None,
                 contact: format!("<sip:peer@{addr}>"),
             };
@@ -251,7 +266,8 @@ async fn far(wire: Wire, script: Script) -> Far {
                 events: events.clone(),
                 sink: sink.clone(),
                 invite: invite.clone(),
-                invites: 0,
+                first: None,
+                seen: Vec::new(),
                 answered: None,
                 contact: format!("<sip:peer@{addr};transport=tcp>"),
             };
@@ -390,6 +406,14 @@ fn branch(r: &Request) -> String {
     r.headers.via().unwrap()[0].branch().unwrap().to_string()
 }
 
+/// Over UDP a request is sent again, on its own branch, until an answer is there. Over TCP never.
+fn without_repeats(wire: Wire, mut requests: Vec<Request>) -> Vec<Request> {
+    if wire == Wire::Udp {
+        requests.dedup_by_key(|request| branch(request));
+    }
+    requests
+}
+
 /// Run a call against `far` until it returns (5 s at most), with its progress.
 async fn call(
     wire: Wire,
@@ -421,7 +445,7 @@ async fn a_caller_that_cancels_after_the_180_sends_its_cancel_on_the_invites_bra
     assert!(steps.contains(&CallProgress::Ringing), "{steps:?}");
 
     let invite = far.wait_for(Method::Invite, 1).await.remove(0);
-    let cancels = far.wait_for(Method::Cancel, 1).await;
+    let cancels = without_repeats(wire, far.wait_for(Method::Cancel, 1).await);
     assert_eq!(cancels.len(), 1);
     let cancel = &cancels[0];
     assert_eq!(branch(cancel), branch(&invite));
@@ -562,19 +586,25 @@ async fn a_cancel_waits_for_a_provisional_response_and_counts_cancel_after_from_
 
 #[tokio::test]
 async fn an_invite_sent_again_with_credentials_is_cancelled_by_its_second_branch() {
-    let far = far(Wire::Udp, Script::ChallengeThenRing).await;
-    let (result, _) = call(
-        Wire::Udp,
-        &far,
-        options(Some(Duration::from_millis(50)), Duration::from_secs(60)),
-    )
-    .await;
-    assert!(matches!(result, Err(CallError::Cancelled)), "{result:?}");
-    let invites = far.wait_for(Method::Invite, 2).await;
-    let cancels = far.wait_for(Method::Cancel, 1).await;
-    assert_ne!(branch(&invites[0]), branch(&invites[1]));
-    assert_eq!(branch(&cancels[0]), branch(&invites[1]));
-    assert_eq!(cancels[0].headers.get("CSeq"), Some("2 CANCEL"));
+    for script in [Script::ChallengeThenRing, Script::ChallengeLate] {
+        let far = far(Wire::Udp, script).await;
+        let (result, _) = call(
+            Wire::Udp,
+            &far,
+            options(Some(Duration::from_millis(50)), Duration::from_secs(60)),
+        )
+        .await;
+        assert!(matches!(result, Err(CallError::Cancelled)), "{result:?}");
+        let invites = without_repeats(Wire::Udp, far.wait_for(Method::Invite, 2).await);
+        let cancels = far.wait_for(Method::Cancel, 1).await;
+        let [without, with] = &invites[..] else {
+            panic!("{:?}", far.trace().await);
+        };
+        assert!(without.headers.get("Authorization").is_none());
+        assert!(with.headers.get("Authorization").is_some());
+        assert_eq!(branch(&cancels[0]), branch(with));
+        assert_eq!(cancels[0].headers.get("CSeq"), Some("2 CANCEL"));
+    }
 }
 
 #[tokio::test]
@@ -677,9 +707,11 @@ impl Far {
         panic!("no {status} to the {method} of {call} within 5 s");
     }
 
-    /// The statuses the far end has received for the `method` of `call`, in order.
-    async fn statuses(&self, call: &str, method: Method) -> Vec<u16> {
-        self.events
+    /// The statuses the far end has received for the `method` of `call`, in order. Over UDP a final
+    /// one is sent again until the ACK is there; that counts once.
+    async fn statuses(&self, wire: Wire, call: &str, method: Method) -> Vec<u16> {
+        let mut statuses: Vec<u16> = self
+            .events
             .lock()
             .await
             .iter()
@@ -692,7 +724,9 @@ impl Far {
                 }
                 _ => None,
             })
-            .collect()
+            .collect();
+        statuses.dedup_by(|a, b| wire == Wire::Udp && *a >= 200 && a == b);
+        statuses
     }
 }
 
@@ -785,7 +819,10 @@ async fn a_listener_cancelled_while_it_rings_ends_the_call_and_takes_the_next_on
 
     // Well past the ringing period: the cancelled INVITE is not answered after all.
     tokio::time::sleep(RING + Duration::from_millis(300)).await;
-    assert_eq!(far.statuses("c1", Method::Invite).await, [100, 180, 487]);
+    assert_eq!(
+        far.statuses(wire, "c1", Method::Invite).await,
+        [100, 180, 487]
+    );
 
     // The listener goes on: the next call rings, is answered, and ends with the caller's BYE.
     far.send(&far.request(wire, Method::Invite, "c2", "inv2", 1, None))
@@ -843,7 +880,10 @@ async fn a_cancel_for_an_invite_that_was_answered_gets_200_and_the_call_goes_on(
         .await;
     far.response("c1", 481, Method::Cancel).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(far.statuses("c1", Method::Invite).await, [100, 180, 200]);
+    assert_eq!(
+        far.statuses(wire, "c1", Method::Invite).await,
+        [100, 180, 200]
+    );
     assert!(!listener.task.is_finished());
 
     far.send(&far.request(wire, Method::Bye, "c1", "bye1", 2, Some(&tag)))

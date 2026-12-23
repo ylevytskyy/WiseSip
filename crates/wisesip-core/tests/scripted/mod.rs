@@ -4,13 +4,14 @@
 
 use bytes::Bytes;
 use std::{
+    cell::RefCell,
     future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,6 +32,11 @@ use wisesip_sip::{
 };
 
 pub const PEER_KEY: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+";
+
+thread_local! {
+    /// What goes on while the client, on this thread, seals a packet.
+    pub static MEANWHILE: RefCell<Box<dyn FnMut()>> = RefCell::new(Box::new(|| ()));
+}
 
 pub struct Passthrough;
 impl TlsProvider for Passthrough {
@@ -63,6 +69,7 @@ pub struct Tagging([u8; TAG], Arc<Mutex<Vec<String>>>);
 pub const TAG: usize = 10;
 impl Tagging {
     fn seal(&self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        MEANWHILE.with_borrow_mut(|meanwhile| meanwhile());
         packet.extend(self.0);
         Ok(())
     }
@@ -219,23 +226,62 @@ pub fn dtls_lines(setup: &str, print: Fingerprint) -> Vec<String> {
     ]
 }
 
+/// What `future` gives while this process runs for `time`. A while in which it stood still counts for
+/// one step only: the client under test, which is in it too, could do nothing then either.
+pub async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Option<T> {
+    const STEP: Duration = Duration::from_millis(10);
+    let mut future = std::pin::pin!(future);
+    for _ in 0..time.div_duration_f32(STEP).ceil() as u32 {
+        if let Ok(given) = tokio::time::timeout(STEP, &mut future).await {
+            return Some(given);
+        }
+    }
+    None
+}
+
+/// The call and its far end, both to their end.
+pub async fn both<A, B>(call: impl Future<Output = A>, far: impl Future<Output = B>) -> (A, B) {
+    to_its_end(async { tokio::join!(call, far) }).await
+}
+
+/// What `call` gives at its end, which must come.
+pub async fn to_its_end<T>(call: impl Future<Output = T>) -> T {
+    let ended = within(Duration::from_secs(20), call).await;
+    ended.expect("the call has no end")
+}
+
+/// Where the client says in the offer of `invite` that it receives `kind`.
+fn receives(invite: &Request, kind: &str) -> SocketAddr {
+    let offer = String::from_utf8(invite.body.to_vec()).unwrap();
+    SocketAddr::from(([127, 0, 0, 1], port_of(&offer, kind)))
+}
+
 /// The next datagram on `socket`, within a second.
 pub async fn next_on(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     let mut buf = [0u8; 2048];
-    let read = tokio::time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf));
+    let read = within(Duration::from_secs(1), socket.recv_from(&mut buf));
     let (n, from) = read.await.expect("nothing came").unwrap();
     (buf[..n].to_vec(), from)
 }
 
 /// Be the server of the handshake that the client begins on `socket`; whatever comes before it
-/// must be a hello. Returns its number and where the client is.
+/// must be a hello. Returns its number and where the client is, once something else came: until
+/// our answer is there, the client says its hello again.
 pub async fn shake_as_server(socket: &UdpSocket) -> (u8, SocketAddr) {
     let (datagram, from) = next_on(socket).await;
     assert_eq!(datagram[..2], [22, b'C'], "not a hello: {datagram:?}");
     assert_eq!(datagram[3..], OUR_PRINT);
     let answer = hello(b'S', datagram[2], THEIR_PRINT);
     socket.send_to(&answer, from).await.unwrap();
-    (datagram[2], from)
+    let mut next = [0u8; 2048];
+    loop {
+        let read = within(Duration::from_secs(1), socket.peek_from(&mut next));
+        let (n, _) = read.await.expect("nothing after the handshake").unwrap();
+        if next[..n] != datagram {
+            return (datagram[2], from);
+        }
+        next_on(socket).await;
+    }
 }
 
 /// Be the client of handshake `n` with the client under test, which is at `to`. Skips media that
@@ -277,8 +323,13 @@ pub type Answer = Box<dyn FnMut(&str) -> (u16, Vec<String>) + Send>;
 pub struct Server {
     pub port: u16,
     pub seen: Arc<Mutex<Vec<SipMessage>>>,
+    /// The client's INVITE of this number, and those after it, get no answer as long as this stands.
+    pub waits: Arc<AtomicUsize>,
     /// Where the descriptions of the server say that it receives RTP.
-    pub media: UdpSocket,
+    pub media: Arc<UdpSocket>,
+    /// The port above that one, where the client's reports go unless both share a port. If it were
+    /// free, it could be the `media` of another test.
+    pub reports: UdpSocket,
     /// What is put in here goes to the client.
     pub send: mpsc::UnboundedSender<Vec<u8>>,
     /// How many milliseconds the server takes to answer an INVITE.
@@ -295,6 +346,17 @@ pub fn description(port: u16, media: &[&str]) -> String {
     text
 }
 
+/// Two sockets of the far end for one stream, the second on the port above the first.
+pub async fn pair() -> (UdpSocket, UdpSocket) {
+    loop {
+        let rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = rtp.local_addr().unwrap().port();
+        if let Ok(rtcp) = UdpSocket::bind(("127.0.0.1", port.wrapping_add(1))).await {
+            return (rtp, rtcp);
+        }
+    }
+}
+
 pub async fn server(answer: Option<&[&str]>, offer: Option<&[&str]>) -> Server {
     let lines = answer.map(|lines| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
     let answer = lines.map(|lines| Box::new(move |_: &str| (200u16, lines.clone())) as Answer);
@@ -302,7 +364,7 @@ pub async fn server(answer: Option<&[&str]>, offer: Option<&[&str]>) -> Server {
 }
 
 pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> Server {
-    let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (media, reports) = pair().await;
     let media_port = media.local_addr().unwrap().port();
     let offer = offer.map(|lines| description(media_port, lines));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -311,11 +373,14 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
     let log = seen.clone();
     let thinks = Arc::new(AtomicU64::new(0));
     let thinking = thinks.clone();
+    let waits = Arc::new(AtomicUsize::new(usize::MAX));
+    let waiting = waits.clone();
     let (send, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut framer = StreamFramer::new(1 << 20);
         let mut buf = [0u8; 4096];
+        let mut invites = 0;
         loop {
             while let Some(message) = framer.next_message() {
                 let message = parse(&message.unwrap()).unwrap();
@@ -334,6 +399,10 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
                         let (status, lines) = answer(&offer);
                         let time = thinking.load(Ordering::Relaxed);
                         tokio::time::sleep(Duration::from_millis(time)).await;
+                        invites += 1;
+                        while waiting.load(Ordering::Relaxed) <= invites {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
                         if status != 200 {
                             ok = Response::for_request(&request, status, "No");
                         }
@@ -386,7 +455,9 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
         port,
         seen,
         thinks,
-        media,
+        waits,
+        media: Arc::new(media),
+        reports,
         send,
     }
 }
@@ -482,9 +553,15 @@ impl Server {
         while self.requests(Method::Ack).is_empty() || !self.is_settled() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let offer = self.requests(Method::Invite).pop().unwrap();
-        let offer = String::from_utf8(offer.body.to_vec()).unwrap();
-        SocketAddr::from(([127, 0, 0, 1], port_of(&offer, kind)))
+        receives(&self.requests(Method::Invite).pop().unwrap(), kind)
+    }
+
+    /// The same for the first offer, though the client may have made another since.
+    pub async fn first_answered_offer(&self, kind: &str) -> SocketAddr {
+        while self.requests(Method::Ack).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        receives(&self.requests(Method::Invite)[0], kind)
     }
 
     /// Whether the last INVITE has its ACK.
@@ -519,6 +596,18 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no final response");
+    }
+
+    /// End the call that the client made.
+    pub fn hang_up(&self) {
+        let ack = self.requests(Method::Ack).pop().expect("a call");
+        let ours = |name: &str| ack.headers.get(name).unwrap().to_string();
+        let bye = request(self.port, Method::Bye, 1, &ours("From"), "");
+        let bye = String::from_utf8(bye).unwrap();
+        let bye = bye
+            .replace("<sip:1003@example.com>;tag=abc", &ours("To"))
+            .replace("invite-1@test", &ours("Call-ID"));
+        self.send.send(bye.into_bytes()).unwrap();
     }
 
     pub async fn heard_media(&self) -> bool {
