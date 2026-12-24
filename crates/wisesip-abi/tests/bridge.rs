@@ -387,6 +387,8 @@ impl Phone {
             e2e_key: ptr::null(),
             e2e_state: ptr::null(),
             e2e_state_len: 0,
+            media_encryption: 0,
+            key_exchange: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,
@@ -2900,6 +2902,11 @@ fn an_app_that_holds_again_at_each_hold_failed_sends_few_re_invites_and_delays_n
     thread::sleep(Duration::from_millis(500));
     for change in ["a retry", "a new hold"] {
         let before = count();
+        // The relay counts a refusal before the phone has it. Until then that attempt is in
+        // flight, and it would be the first of the three of the hold that comes next.
+        wait_until("the refusals told", WAIT, || {
+            x1.ctx.failures(call) == before
+        });
         if change == "a new hold" {
             assert_eq!(x1.resume(call), WS_OK);
         }

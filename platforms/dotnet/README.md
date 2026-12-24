@@ -37,6 +37,31 @@ Console.WriteLine($"ended: {end.Kind}");
 not been answered. An end that was told before the phone was over still reaches them. Code that catches only `CallFailedException` should
 catch `PhoneException` too. The call keeps its last `State`, and its `End` stays null.
 
+## TLS and encrypted media
+
+```csharp
+Account account = new("1001", "secret", "sip.example.com", Transport: Transport.Tls)
+{
+    CaFile = "/etc/myapp/ca.pem",                   // only for a private CA
+    MediaEncryption = MediaEncryption.Required,
+};
+```
+
+`Transport.Tls` registers over TLS, at port 5061 when the account names none (5060 for `Udp` and `Tcp`). The server's certificate and
+its name are always verified, against the system's roots and, when set, the PEM file `CaFile`. A server that is not trusted fails the
+registration, and the reason says why.
+
+- The port is chosen when the account is made. A copy (`account with { Transport = Transport.Tls }`) keeps the port it had: name the
+  port there too.
+- `MediaEncryption`: `Off` (the default) is plain RTP; `Optional` encrypts when the far end can and is plain otherwise; `Required`
+  makes an encrypted call or none. The SDK does not say whether an `Optional` call is encrypted.
+- `Optional` and `Required` need `Transport.Tls`. Without it the phone does not start: `RegisterAsync`, `new Phone(…)` and
+  `Accounts.Add` throw `PhoneException` with `PhoneError.Unsupported`.
+- `KeyExchange`: with `Sdes`, the default, the keys go in the signalling, so the SIP servers can read them. `Dtls` agrees them by a
+  handshake between the two ends of the media; there is no ICE, so through Asterisk it does not work from behind NAT: use `Sdes` there.
+  `KeyExchange` is for the calls you make: they ask for that one way only, so an `Optional` call to a far end that knows only
+  the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](../../docs/srtp.md).
+
 ## Several accounts
 
 `Accounts` holds one `Phone` for each account and one audio Bridge under them. What call waiting, focus, merge and split do, what

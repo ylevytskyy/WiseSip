@@ -7,14 +7,14 @@ use crate::client::{
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
-use crate::hold::{Change, Own, Reoffers, Step};
+use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
 use crate::live::VideoIo;
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, MediaHandle,
-    MediaSession, SilenceGuard,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
+    MediaHandle, SilenceGuard,
 };
 use crate::state::CallId;
-use crate::video::{VideoHandle, VideoOptions, VideoReport, VideoSession};
+use crate::video::{VideoHandle, VideoOptions, VideoReport};
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -23,8 +23,8 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
-    AudioFormat, CallNegotiated, LocalAudio, LocalVideo, NegotiateError, accept_call_answer,
-    agreed_offer, audio_offer, call_offer,
+    AudioFormat, CallNegotiated, LocalAudio, LocalKey, NegotiateError, SessionDescription,
+    accept_call_answer, agreed_offer, audio_offer, call_offer,
 };
 use wisesip_sip::{
     Request, Response, SipMessage, Uri,
@@ -149,6 +149,9 @@ pub enum EndReason {
     MediaTimeout,
     /// The far end was to refresh the session (RFC 4028) and did not in time; we hung up.
     SessionExpired,
+    /// The DTLS handshake of a stream gave no keys: the far end is not who it announced, or did
+    /// not answer; we hung up.
+    NoMediaKeys,
 }
 
 /// A call that was answered and has ended.
@@ -203,6 +206,7 @@ impl CallReport {
             EndReason::RemoteBye => "remote-bye",
             EndReason::NoAck => "no-ack",
             EndReason::MediaTimeout => "media-timeout",
+            EndReason::NoMediaKeys => "no-media-keys",
             EndReason::SessionExpired => "session-expired",
         };
         let s = &self.stats;
@@ -506,19 +510,12 @@ impl Client {
         control.queue = queue;
         let proxy = proxy?;
         let contact = self.driver.contact_addr(proxy);
-        let media = MediaSession::bind(self.media_bind_address())
+        let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
+        let (video_session, local_video) = self
+            .bind_video(&video)
             .await
-            .map_err(CallError::Transport)?;
-        // The video sockets are the video's own, never the audio's.
-        let video_session = if video.enabled() {
-            Some(
-                VideoSession::bind(self.media_bind_address())
-                    .await
-                    .map_err(CallError::Transport)?,
-            )
-        } else {
-            None
-        };
+            .map_err(CallError::Transport)?
+            .unzip();
         let cname = format!("{}@{}", account.user, contact.ip());
         let ids = Ids::new();
         let local = LocalAudio {
@@ -526,18 +523,24 @@ impl Client {
             port: media.local_port(),
             session_id: session_id(&ids),
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+            crypto,
         };
-        let offer = match &video_session {
-            Some(session) => call_offer(
-                &local,
-                &LocalVideo {
-                    port: session.local_port(),
-                },
-            ),
-            None => audio_offer(&local),
+        let describe = |local: &LocalAudio| match &local_video {
+            Some(local_video) => call_offer(local, local_video),
+            None => audio_offer(local),
         };
-        let local_video = video_session.as_ref().map(|session| LocalVideo {
-            port: session.local_port(),
+        let mut offer = describe(&local);
+        // What a far end that takes nothing but SRTP is offered once it has refused `offer`.
+        let mut fallback = local.crypto.clone().filter(|key| key.optional).map(|key| {
+            let mut insisting = describe(&LocalAudio {
+                crypto: Some(LocalKey {
+                    optional: false,
+                    ..key
+                }),
+                ..local.clone()
+            });
+            insisting.origin.session_version += 1;
+            insisting
         });
         let (mut call, invite) = Call::outgoing(
             CallConfig {
@@ -558,6 +561,9 @@ impl Client {
             offer.to_bytes().into(),
         )
         .map_err(|e| CallError::InvalidCall(e.to_string()))?;
+        if let Some(fallback) = &fallback {
+            call.offer_after_488(fallback.to_bytes().into());
+        }
         let _ = progress.send(CallProgress::Calling {
             sip_call_id: invite.headers.call_id().unwrap_or_default().to_string(),
         });
@@ -577,7 +583,8 @@ impl Client {
                 &mut call,
                 invite,
                 proxy,
-                &offer,
+                &mut offer,
+                &mut fallback,
                 progress,
                 incoming,
                 control,
@@ -603,21 +610,22 @@ impl Client {
             format: negotiated.audio.format,
         });
         let gate = gate_of(control.ends, control.call);
-        let video_handle = video_session
-            .zip(negotiated.video)
-            .and_then(|(session, agreed)| {
-                session
-                    .start_in_call(
-                        &agreed,
-                        video.source,
-                        &video,
-                        cname.clone(),
-                        io.of_call(control.call),
-                        gate.clone(),
-                    )
-                    .inspect_err(|e| tracing::warn!("video not started: {e}"))
-                    .ok()
-            });
+        let video_handle =
+            video_session
+                .zip(negotiated.video.clone())
+                .and_then(|(session, agreed)| {
+                    session
+                        .start_in_call(
+                            &agreed,
+                            video.source,
+                            &video,
+                            cname.clone(),
+                            io.of_call(control.call),
+                            gate.clone(),
+                        )
+                        .inspect_err(|e| tracing::warn!("video not started: {e}"))
+                        .ok()
+                });
         // Our re-offers keep the session as agreed, not as first offered.
         let session = agreed_offer(&offer, &negotiated);
         let mut reoffers = Reoffers::new(
@@ -627,7 +635,8 @@ impl Client {
             &negotiated,
             options.hold_at.map(|at| answered_at + at),
             options.hold_for,
-        );
+        )
+        .with_srtp(self.srtp.clone());
         reoffers.seeded_from(&offer);
         let sink = sink.of_call(control.call);
         let media = media.start_in_call(&negotiated.audio, source, sink, cname, gate);
@@ -654,6 +663,10 @@ impl Client {
                 .wake(call.next_timeout(), &mut call, Instant::now())
                 .map(tokio::time::Instant::from_std);
             let hold_due = reoffers.due();
+            let no_keys = KeysFailed::any(
+                Some(media.keys_failed.clone()),
+                video_handle.as_ref().map(|v| v.keys_failed.clone()),
+            );
             tokio::select! {
                 () = sleep_until(wake) => {
                     let now = Instant::now();
@@ -686,12 +699,17 @@ impl Client {
                         break Ok(self.hang_up_silent(&mut call, proxy).await);
                     }
                 }
+                () = no_keys => {
+                    media.end_sending();
+                    let _ = self.hang_up_silent(&mut call, proxy).await;
+                    break Ok(EndReason::NoMediaKeys);
+                }
                 () = sleep_until(dtmf_due) => {
                     dtmf_due = None;
                     media.send_dtmf(&options.dtmf);
                 }
                 () = sleep_until(hold_due) => {
-                    reoffers.start(&mut call, &self.driver, proxy);
+                    reoffers.start(&mut call, &self.driver, proxy, &media, video_handle.as_ref());
                 }
                 update = reoffers.next_response() => {
                     let own = reoffers
@@ -796,7 +814,9 @@ impl Client {
                         }
                     }
                     // The ACK for a 2xx of ours to the far end's re-INVITE.
-                    Some(Incoming::Ack { request, .. }) => call.handle_ack(&request),
+                    Some(Incoming::Ack { request, .. }) => {
+                        acknowledge(&mut call, &request, &media, video_handle.as_ref());
+                    }
                     // The driver let go of us: its connection is gone.
                     None => {
                         break Err(CallError::Transport(io::Error::new(
@@ -841,6 +861,8 @@ impl Client {
 
     /// Send the INVITE (and once more with credentials when challenged) until the call is
     /// answered, acknowledging the 2xx. Returns the channel that carries repeats of the 2xx.
+    /// `call` sends `fallback` in place of `offer` when that is not acceptable to the far end;
+    /// `offer` is then that one.
     ///
     /// The call is cancelled (RFC 3261 section 9.1) when `limits.cancel_after` has passed since
     /// the first provisional response, and when `limits.answer_timeout` runs out. The result is
@@ -855,7 +877,8 @@ impl Client {
         call: &mut Call,
         mut invite: Request,
         proxy: SocketAddr,
-        offer: &wisesip_sdp::SessionDescription,
+        offer: &mut SessionDescription,
+        fallback: &mut Option<SessionDescription>,
         progress: &mpsc::UnboundedSender<CallProgress>,
         incoming: &mut Queue,
         control: &mut Control<'_>,
@@ -961,6 +984,10 @@ impl Client {
                 }
                 match call.handle_response_at(&response, Instant::now()) {
                     CallEvent::Send(next) => {
+                        // From here on the answer is to the other offer.
+                        if let Some(sent) = fallback.take_if(|f| f.to_bytes() == next.body[..]) {
+                            *offer = sent;
+                        }
                         invite = next;
                         continue 'transaction;
                     }

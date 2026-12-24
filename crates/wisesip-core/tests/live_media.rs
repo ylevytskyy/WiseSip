@@ -22,6 +22,7 @@ fn negotiated(remote_port: u16) -> Negotiated {
         remote: SocketAddr::new(LOCAL, remote_port),
         direction: Direction::SendRecv,
         event_payload_type: None,
+        crypto: None,
     }
 }
 
@@ -151,6 +152,7 @@ fn video_negotiated(remote_port: u16) -> VideoNegotiated {
         remote: SocketAddr::new(LOCAL, remote_port),
         direction: Direction::SendRecv,
         packetization_mode: 1,
+        crypto: None,
     }
 }
 

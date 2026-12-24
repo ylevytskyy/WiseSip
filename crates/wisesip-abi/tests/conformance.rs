@@ -1017,11 +1017,8 @@ unsafe extern "C" fn hear_video(context: *mut c_void, _call: WsCallId, _frame: *
 
 /// A fresh key of 32 bytes, from the system's random source.
 fn fresh_key() -> [u8; 32] {
-    use std::io::Read;
     let mut key = [0u8; 32];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut key))
-        .expect("the system's random source gives a key");
+    getrandom::fill(&mut key).expect("the system's random source gives a key");
     key
 }
 
@@ -1062,6 +1059,8 @@ fn start_phone(
         e2e_key: e2e_key.map_or(ptr::null(), |key| key.as_ptr()),
         e2e_state: ptr::null(),
         e2e_state_len: 0,
+        media_encryption: 0,
+        key_exchange: 0,
     };
     let callbacks = WsCallbacks {
         struct_size: size_of::<WsCallbacks>() as u32,
@@ -1321,6 +1320,8 @@ fn run_step(
                         transport: WS_TRANSPORT_UDP,
                         outbound_proxy: None,
                         ca_file: None,
+                        media_encryption: WS_MEDIA_ENCRYPTION_OFF,
+                        key_exchange: WS_KEY_EXCHANGE_SDES,
                     };
                     // A phone of the Bridge has no inputs of its own: the Bridge's microphone is its.
                     let bridged = bridge

@@ -20,7 +20,6 @@ pub enum FrameError {
     BadContentLength,
 }
 
-#[derive(Debug)]
 pub struct StreamFramer {
     buffer: Vec<u8>,
     max_body: usize,
@@ -31,6 +30,19 @@ pub struct StreamFramer {
     front: Option<(usize, usize)>,
     /// An error was reported: the boundary is lost and everything else is dropped.
     dead: bool,
+}
+
+/// Messages only by their size: a session description may have a media key in it.
+impl std::fmt::Debug for StreamFramer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamFramer")
+            .field("buffer", &self.buffer.len())
+            .field("max_body", &self.max_body)
+            .field("scanned", &self.scanned)
+            .field("front", &self.front)
+            .field("dead", &self.dead)
+            .finish()
+    }
 }
 
 impl StreamFramer {

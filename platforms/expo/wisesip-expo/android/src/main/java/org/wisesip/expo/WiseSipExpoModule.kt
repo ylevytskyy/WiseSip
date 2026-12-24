@@ -15,8 +15,10 @@ class AccountRecord : Record {
     @Field var transport: String = "udp"
     @Field var outboundProxy: String? = null
     @Field var caFile: String? = null
+    @Field var mediaEncryption: String = "off"
+    @Field var keyExchange: String = "sdes"
 
-    fun account() = accountOf(user, password, domain, port, transport, outboundProxy, caFile)
+    fun account() = accountOf(user, password, domain, port, transport, outboundProxy, caFile, mediaEncryption, keyExchange)
 }
 
 /** The Android twin of ios/WiseSipExpoModule.swift: the same functions, argument shapes, events and payloads, over the Kotlin `:wisesip`. */

@@ -94,6 +94,8 @@ int main(void) {
   FIELD(WsPhoneConfig, e2e_key);
   FIELD(WsPhoneConfig, e2e_state);
   FIELD(WsPhoneConfig, e2e_state_len);
+  FIELD(WsPhoneConfig, media_encryption);
+  FIELD(WsPhoneConfig, key_exchange);
   SIZE(WsBridgeConfig);
   FIELD(WsBridgeConfig, struct_size);
   FIELD(WsBridgeConfig, playback_rate);
@@ -147,6 +149,11 @@ int main(void) {
   CONSTANT(WS_TRANSPORT_UDP);
   CONSTANT(WS_TRANSPORT_TCP);
   CONSTANT(WS_TRANSPORT_TLS);
+  CONSTANT(WS_MEDIA_ENCRYPTION_OFF);
+  CONSTANT(WS_MEDIA_ENCRYPTION_OPTIONAL);
+  CONSTANT(WS_MEDIA_ENCRYPTION_REQUIRED);
+  CONSTANT(WS_KEY_EXCHANGE_SDES);
+  CONSTANT(WS_KEY_EXCHANGE_DTLS);
   CONSTANT(WS_REG_REGISTERING);
   CONSTANT(WS_REG_REGISTERED);
   CONSTANT(WS_REG_FAILED);

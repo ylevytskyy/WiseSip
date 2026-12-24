@@ -11,7 +11,7 @@ use crate::session_timer::{
 };
 use crate::timers::Timers;
 use crate::{
-    Headers, Method, Request, Response, Uri,
+    Body, Headers, Method, Request, Response, Uri,
     dialog::Dialog,
     digest::{Credentials, DigestChallenge, DigestError, authorize, has_control_char},
 };
@@ -65,7 +65,7 @@ pub enum CallEvent {
     /// description from the 2xx.
     Answered {
         ack: Request,
-        answer: Bytes,
+        answer: Body,
     },
     /// The 2xx came again, so the peer has not seen our ACK: send it once more. Also for the 2xx
     /// that comes after the BYE of its call (see [`Call::handle_request`]): the call is over,
@@ -99,7 +99,7 @@ pub enum ReinviteEvent {
     /// Nothing to do: a provisional response, or one that belongs to no re-INVITE of ours.
     Ignored,
     /// The 2xx: send `ack` straight to the transport; `answer` is the session description.
-    Answered { ack: Request, answer: Bytes },
+    Answered { ack: Request, answer: Body },
     /// The 2xx came again: send the same ACK once more.
     ResendAck(Request),
     /// 491: both sides sent a re-INVITE at once. Send a new one after `wait`
@@ -117,7 +117,7 @@ pub enum ReinviteEvent {
 pub enum InDialogEvent {
     /// An INVITE that changes the session. `response` of the reply is a `100 Trying`; answer
     /// with [`Call::answer_reinvite`] or [`Call::refuse_reinvite`].
-    Reinvite { offer: Bytes },
+    Reinvite { offer: Body },
 }
 
 /// The answer to a request from the far end, and whether it ended the call.
@@ -348,7 +348,7 @@ enum State {
 struct Caller {
     cfg: CallConfig,
     target: Uri,
-    offer: Bytes,
+    offer: Body,
     cseq: u32,
     /// The INVITE in flight, kept to build the dialog and the ACK from.
     invite: Request,
@@ -370,6 +370,8 @@ struct Caller {
     timer: Option<SessionTimerConfig>,
     /// A 422 has been answered by a new INVITE; a second one is final.
     retried_too_small: bool,
+    /// What to offer when the first offer gets a 488; `None` once it has been.
+    fallback: Option<Body>,
 }
 
 impl Caller {
@@ -491,7 +493,7 @@ impl Call {
         let mut caller = Caller {
             cfg,
             target,
-            offer,
+            offer: offer.into(),
             cseq: 0,
             invite: Request {
                 method: Method::Invite,
@@ -507,6 +509,7 @@ impl Call {
             held_via: None,
             timer,
             retried_too_small: false,
+            fallback: None,
         };
         let invite = caller.build_invite();
         let call = Call {
@@ -517,6 +520,14 @@ impl Call {
             session: Session::new(timer),
         };
         Ok((call, invite))
+    }
+
+    /// Offer `offer` instead, in one new INVITE of this call, if the far end finds the first offer
+    /// not acceptable (488). For an outgoing call that is not answered yet.
+    pub fn offer_after_488(&mut self, offer: Bytes) {
+        if let (Role::Caller(caller), State::Inviting) = (&mut self.role, &self.state) {
+            caller.fallback = Some(offer.into());
+        }
     }
 
     /// Take an incoming INVITE, with RFC 3261 default timers on an unreliable transport.
@@ -711,8 +722,9 @@ impl Call {
         matches!(self.state, State::Answering { .. })
     }
 
-    /// Incoming: the ACK for our 2xx arrived. One for another dialog changes nothing.
-    pub fn handle_ack(&mut self, ack: &Request) {
+    /// Incoming: the ACK for our 2xx arrived. One for another dialog changes nothing. True when it
+    /// is the first one for our 2xx to a re-INVITE: the far end has that answer now.
+    pub fn handle_ack(&mut self, ack: &Request) -> bool {
         match &self.state {
             State::Answering { dialog, .. } if dialog.matches(ack) => {
                 if let State::Answering { dialog, .. } =
@@ -730,10 +742,12 @@ impl Call {
                     .is_some_and(|s| ack.headers.cseq().is_ok_and(|c| c.seq == s.cseq))
                 {
                     self.incoming_reinvite.sent = None;
+                    return true;
                 }
             }
             _ => {}
         }
+        false
     }
 
     /// Incoming: the 2xx again, when it is due (T1, doubling up to T2; RFC 3261 section
@@ -861,7 +875,7 @@ impl Call {
                     };
                     CallEvent::Answered {
                         ack,
-                        answer: response.body.clone(),
+                        answer: response.body.clone().into(),
                     }
                 }
                 Err(e) => {
@@ -882,6 +896,12 @@ impl Call {
                 match caller.authorize(response) {
                     Ok(request) => CallEvent::Send(request),
                     Err(reason) => self.fail(response, reason),
+                }
+            }
+            (State::Inviting, 488) if caller.left_by.is_none() && caller.fallback.is_some() => {
+                match caller.retry_with_fallback() {
+                    Some(request) => CallEvent::Send(request),
+                    None => self.fail(response, None),
                 }
             }
             (State::Inviting, 422) => match caller.retry_too_small(response) {
@@ -1062,7 +1082,7 @@ impl Call {
                 own.acked = Some((cseq.seq, Box::new(ack.clone())));
                 ReinviteEvent::Answered {
                     ack,
-                    answer: response.body.clone(),
+                    answer: response.body.clone().into(),
                 }
             }
             100..=199 => ReinviteEvent::Ignored,
@@ -1217,7 +1237,7 @@ impl Call {
                     response: reply(request, 100, "Trying"),
                     ended: false,
                     event: Some(InDialogEvent::Reinvite {
-                        offer: request.body.clone(),
+                        offer: request.body.clone().into(),
                     }),
                     unfinished: None,
                 }
@@ -1448,6 +1468,14 @@ impl Caller {
         Some(self.build_invite())
     }
 
+    /// The INVITE with the other offer, once. The server may challenge it anew.
+    fn retry_with_fallback(&mut self) -> Option<Request> {
+        self.offer = self.fallback.take()?;
+        self.authenticated = false;
+        self.provisional = false;
+        Some(self.build_invite())
+    }
+
     /// A far end answered a call that was given up (section 13.2.2.4): each gets its ACK, and the
     /// first time its BYE, unless it has hung up by itself.
     fn answered_late(&mut self, mut dialog: Dialog) -> CallEvent {
@@ -1510,7 +1538,7 @@ impl Caller {
             method: Method::Invite,
             uri: self.target.clone(),
             headers: h,
-            body: self.offer.clone(),
+            body: self.offer.0.clone(),
         };
         self.invite.clone()
     }

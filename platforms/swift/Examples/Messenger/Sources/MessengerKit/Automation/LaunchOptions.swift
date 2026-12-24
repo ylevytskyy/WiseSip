@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import WiseSip
 
 /// One step of `--script`: what a person would do, done by the app itself.
 public enum ScriptStep: Equatable, Sendable {
@@ -111,6 +112,9 @@ public struct LaunchOptions: Equatable, Sendable {
     public var account: Account?
     public var transport: Transport?
     public var caFile: String?
+    /// `--media-encryption off|optional|required` and `--key-exchange sdes|dtls`: for every account of this run, not stored.
+    public var mediaEncryption: Phone.MediaEncryption?
+    public var keyExchange: Phone.KeyExchange?
     public var synthetic = false
     /// `--seed`: fill an empty store with the sample chats and calls (`DemoSeed`).
     public var seed = false
@@ -152,6 +156,16 @@ public struct LaunchOptions: Equatable, Sendable {
                 }
                 options.transport = transport
             case "--ca-file": options.caFile = try value(for: option)
+            case "--media-encryption":
+                guard let encryption = Phone.MediaEncryption(rawValue: try value(for: option)) else {
+                    throw LaunchOptionsError.badValue(option: option)
+                }
+                options.mediaEncryption = encryption
+            case "--key-exchange":
+                guard let keys = Phone.KeyExchange(rawValue: try value(for: option)) else {
+                    throw LaunchOptionsError.badValue(option: option)
+                }
+                options.keyExchange = keys
             case "--synthetic": options.synthetic = true
             case "--seed": options.seed = true
             case "--shots-dir": options.shotsDir = try value(for: option)

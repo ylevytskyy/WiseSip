@@ -57,6 +57,7 @@ if [[ -z "$serial" ]]; then
   "$emulator" -avd "$avd" -no-window -no-audio -no-boot-anim -no-snapshot-save >.logs/android-emulator.log 2>&1 &
   emulator_pid=$!
   echo "$emulator_pid" >"$PID_FILE"
+  printf '%s\n' "$emulator_pid" >"$STARTED_FILE" # its serial comes later: --stop works for an interrupted boot too
   disown
   # adb wait-for-device has no timeout of its own: it runs in the background and is cut after 120 s, or when the emulator dies.
   "$adb" wait-for-device &

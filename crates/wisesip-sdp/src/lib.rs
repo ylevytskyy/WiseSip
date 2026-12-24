@@ -3,13 +3,17 @@
 //! No I/O and no async runtime: bytes in, a typed session description out, and back.
 #![forbid(unsafe_code)]
 
+pub mod crypto;
 pub mod negotiate;
 pub mod session;
 pub mod video;
 
+pub use crypto::{
+    AgreedKeys, CryptoSuite, DtlsPeer, InlineKey, LocalDtls, LocalKey, NegotiatedCrypto,
+};
 pub use negotiate::{
     AudioFormat, LocalAudio, NegotiateError, Negotiated, accept_answer, answer_audio,
-    answer_audio_limited, audio_offer, reoffer,
+    answer_audio_limited, as_offer, audio_offer, reoffer,
 };
 pub use session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, RtpMap, SdpError,
@@ -17,5 +21,5 @@ pub use session::{
 };
 pub use video::{
     CallNegotiated, LocalVideo, VideoNegotiated, accept_call_answer, agreed_offer, answer_call,
-    answer_call_limited, call_offer,
+    answer_call_limited, call_offer, has_unusable_video_keys,
 };

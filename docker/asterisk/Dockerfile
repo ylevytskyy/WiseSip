@@ -7,6 +7,7 @@ RUN apk add --no-cache \
     asterisk-sounds-en \
     asterisk-sounds-moh \
     openssl \
+    tcpdump \
     curl \
     bash
 

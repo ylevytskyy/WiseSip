@@ -8,6 +8,8 @@ import org.wisesip.CallEndKind
 import org.wisesip.CallState
 import org.wisesip.CallStats
 import org.wisesip.Direction
+import org.wisesip.KeyExchange
+import org.wisesip.MediaEncryption
 import org.wisesip.MessageEvent
 import org.wisesip.MessageFailure
 import org.wisesip.MessageId
@@ -111,6 +113,8 @@ fun accountPayload(account: Account): Map<String, Any?> = linkedMapOf(
     "transport" to transportName(account.transport),
     "outboundProxy" to account.outboundProxy,
     "caFile" to account.caFile,
+    "mediaEncryption" to account.mediaEncryption.name.lowercase(),
+    "keyExchange" to account.keyExchange.name.lowercase(),
 )
 
 /** The id of an end-to-end text, unique across the `Accounts` as a call's: `<PhoneId>/<core id>`. */
@@ -152,12 +156,21 @@ fun transportName(transport: Transport): String = when (transport) {
     Transport.Tls -> "tls"
 }
 
-/** An account from JavaScript: an unknown transport is UDP; [caFile] counts for TLS only (as on iOS). */
-fun accountOf(user: String, password: String, domain: String, port: Int, transport: String, outboundProxy: String?, caFile: String? = null): Account {
+/**
+ * An account from JavaScript: an unknown transport is UDP; [caFile] counts for TLS only (as on iOS). An unknown encryption setting is
+ * refused ([PhoneRefused] `invalidArgument`): it must never become a plain call in silence.
+ */
+@Suppress("LongParameterList")
+fun accountOf(
+    user: String, password: String, domain: String, port: Int, transport: String, outboundProxy: String?, caFile: String? = null,
+    mediaEncryption: String = "off", keyExchange: String = "sdes",
+): Account {
     val mapped = when (transport) {
         "tls" -> Transport.Tls
         "tcp" -> Transport.Tcp
         else -> Transport.Udp
     }
-    return Account(user, password, domain, port.coerceIn(0, 65535), mapped, outboundProxy, if (mapped == Transport.Tls) caFile else null)
+    val encryption = MediaEncryption.entries.find { it.name.lowercase() == mediaEncryption } ?: throw PhoneRefused(PhoneError.InvalidArgument)
+    val keys = KeyExchange.entries.find { it.name.lowercase() == keyExchange } ?: throw PhoneRefused(PhoneError.InvalidArgument)
+    return Account(user, password, domain, port.coerceIn(0, 65535), mapped, outboundProxy, if (mapped == Transport.Tls) caFile else null, encryption, keys)
 }

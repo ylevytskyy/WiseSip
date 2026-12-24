@@ -11,6 +11,30 @@ enum class Transport(internal val code: Int) {
     Tls(2),
 }
 
+/** Whether calls carry encrypted media (SRTP); [code] is the C ABI's `WS_MEDIA_ENCRYPTION_*`. */
+enum class MediaEncryption(internal val code: Int) {
+    /** Plain RTP; a call that takes only encrypted media is refused. */
+    Off(0),
+
+    /** Encrypted when the far end can, else plain. The server, or a proxy on the way, can make a call plain. */
+    Optional(1),
+
+    /** Encrypted, or no call. */
+    Required(2),
+}
+
+/** How the keys of encrypted media are agreed; [code] is the C ABI's `WS_KEY_EXCHANGE_*`. */
+enum class KeyExchange(internal val code: Int) {
+    /** In the call's signalling (RFC 4568): the servers it passes can read them. */
+    Sdes(0),
+
+    /**
+     * By a DTLS handshake between the two ends of the media (RFC 5764). This SDK has no ICE, so a server that sends its
+     * handshake only to the address in the call description (Asterisk) does not reach a phone behind NAT.
+     */
+    Dtls(1),
+}
+
 enum class Direction { Outgoing, Incoming }
 
 /**
@@ -18,7 +42,8 @@ enum class Direction { Outgoing, Incoming }
  * where the phone sends its requests instead of resolving [domain]. [caFile], for [Transport.Tls]
  * only: the path of a PEM file with the certificate(s) of a CA to trust besides the system's roots
  * (a private CA); null for the system's roots alone. A file that cannot be read or holds no
- * certificate fails the registration, not the start.
+ * certificate fails the registration, not the start. [mediaEncryption]: whether calls carry encrypted media; anything but
+ * [MediaEncryption.Off] needs [Transport.Tls], and fails the registration without it. [keyExchange] counts only then.
  */
 data class Account(
     val user: String,
@@ -28,10 +53,13 @@ data class Account(
     val transport: Transport = Transport.Udp,
     val outboundProxy: String? = null,
     val caFile: String? = null,
+    val mediaEncryption: MediaEncryption = MediaEncryption.Off,
+    val keyExchange: KeyExchange = KeyExchange.Sdes,
 ) {
     /** Never prints the password. */
     override fun toString(): String =
-        "Account(user=$user, domain=$domain, port=$port, transport=$transport, outboundProxy=$outboundProxy, caFile=$caFile)"
+        "Account(user=$user, domain=$domain, port=$port, transport=$transport, outboundProxy=$outboundProxy, caFile=$caFile, " +
+            "mediaEncryption=$mediaEncryption, keyExchange=$keyExchange)"
 }
 
 /** Where the phone's audio and pictures come from. */

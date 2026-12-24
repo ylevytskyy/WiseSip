@@ -14,7 +14,7 @@ STAGE_NEEDS_PBX_ios=1
 STAGE_ACCOUNTS_ios="1061 1063 1111 1112 1113 1114"
 # The tests of the proxy run (observed 2026-11-28): WiseSipTests 56, WiseSipConformanceTests 21, WiseSipCallKitTests 10,
 # WiseSipPushTests 12. Keep in step with the tests.
-IOS_EXPECTED_TESTS=341
+IOS_EXPECTED_TESTS=347
 
 IOS_APP_BUNDLE=org.wisesip.sample.expo
 IOS_PBX_CONTAINER="${PBX_CONTAINER:-wisesip-asterisk}"

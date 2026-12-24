@@ -27,13 +27,15 @@ deny = [
   { crate = "rustls-webpki", wrappers = ["rustls"] },
   { crate = "rustls-native-certs", wrappers = ["wisesip-tls-rustls"] },
   { crate = "rcgen", wrappers = ["wisesip-tls-rustls"] },
-  { crate = "openssl" },
-  { crate = "openssl-sys" },
+  # DTLS is allowed only through wisesip-dtls (ADR 0011): OpenSSL, built from source by openssl-src. No TLS connection uses it.
+  { crate = "openssl", wrappers = ["wisesip-dtls"] },
+  { crate = "openssl-sys", wrappers = ["openssl"] },
+  { crate = "openssl-src", wrappers = ["openssl-sys"] },
   { crate = "native-tls" },
   # End-to-end crypto is allowed only through wisesip-e2e-vodozemac (spec swift-messenger-sample, M2): vodozemac and the primitives it pulls in; wrappers name the direct parents.
   # Trait-only and shared helper crates (aead, cipher, digest, signature, subtle) are left out: they hold interfaces or the rand generator, no cipher of their own.
   { crate = "vodozemac", wrappers = ["wisesip-e2e-vodozemac"] },
-  { crate = "aes", wrappers = ["vodozemac"] },
+  { crate = "aes", wrappers = ["vodozemac", "wisesip-srtp-rustcrypto"] },
   { crate = "cbc", wrappers = ["vodozemac"] },
   # chacha20 is the ChaCha20 stream cipher: only its AEAD wrapper, and the rand generator (rand, proptest) may reach it (S-06).
   { crate = "chacha20", wrappers = ["chacha20poly1305", "rand", "proptest"] },
@@ -43,10 +45,12 @@ deny = [
   { crate = "ed25519-dalek", wrappers = ["vodozemac"] },
   { crate = "x25519-dalek", wrappers = ["vodozemac", "hpke"] },
   { crate = "hkdf", wrappers = ["vodozemac", "hpke"] },
-  { crate = "hmac", wrappers = ["vodozemac", "hkdf"] },
+  { crate = "hmac", wrappers = ["vodozemac", "hkdf", "wisesip-srtp-rustcrypto"] },
   { crate = "hpke", wrappers = ["vodozemac"] },
   { crate = "sha2", wrappers = ["vodozemac", "ed25519-dalek", "hpke"] },
-  { crate = "sha1" },
+  # SRTP crypto is allowed only through wisesip-srtp-rustcrypto (ADR 0011): it is the sole direct parent of ctr and sha1, and a wrapper of aes and hmac above.
+  { crate = "ctr", wrappers = ["wisesip-srtp-rustcrypto"] },
+  { crate = "sha1", wrappers = ["wisesip-srtp-rustcrypto"] },
   { crate = "md-5" },
   { crate = "md5" },
   { crate = "openh264" },

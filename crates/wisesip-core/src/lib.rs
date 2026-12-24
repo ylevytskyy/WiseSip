@@ -8,6 +8,7 @@ pub mod cipher;
 pub mod client;
 pub mod control;
 pub mod driver;
+pub mod dtls;
 pub mod e2e;
 mod gate;
 mod hold;
@@ -20,6 +21,7 @@ pub mod peer;
 pub mod phone;
 pub mod safety;
 pub mod secure;
+pub mod srtp;
 pub mod state;
 pub mod tls;
 pub mod transport;
@@ -33,6 +35,7 @@ pub use cipher::{CipherError, Decrypted, IdentityKey, KeyBundle, MessageCipher};
 pub use client::{Account, Client, RegisterError, Registered, RegistrationHandle, Transport};
 pub use control::{CallCommand, CallSnapshot, LiveMedia};
 pub use driver::{Driver, Incoming, SentInvite, ServerTx, TxError};
+pub use dtls::{DtlsError, DtlsHandshake, DtlsKeys, DtlsProvider, DtlsRole, DtlsStep, Fingerprint};
 pub use e2e::{
     E2E_KEY_TIMEOUT, E2E_PENDING_MAX, E2E_TEXT_MAX, E2E_TEXT_MAX_UDP, E2E_WIRE_MAX, E2eEngine,
     E2eError, E2eEvent, E2eMessageId, E2eOutput, KEYS_CONTENT_TYPE, OLM_CONTENT_TYPE, WireId,
@@ -50,6 +53,10 @@ pub use peer::normalise_peer;
 pub use phone::{AudioInput, Phone, PhoneConfig, PhoneHandle, PhoneMedia, VideoInput};
 pub use safety::safety_number;
 pub use secure::{E2E_MESSAGE_TYPES, SecureEvent, SecurePhone};
+pub use srtp::{
+    KeyExchange, MediaEncryption, MediaEncryptionError, SrtpError, SrtpKeys, SrtpProvider,
+    SrtpSession, SrtpSuite,
+};
 pub use state::{
     CallDirection, CallEnd, CallId, CallInfo, CallState, CommandError, MessageId, PhoneEvent,
     PhoneState, RegistrationState,

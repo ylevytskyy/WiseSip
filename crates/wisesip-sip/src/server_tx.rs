@@ -31,7 +31,6 @@ enum InviteState {
 }
 
 /// An INVITE server transaction.
-#[derive(Debug)]
 pub struct InviteServer {
     reliable: bool,
     timers: Timers,
@@ -43,6 +42,22 @@ pub struct InviteServer {
     timer_g: Option<(Instant, Duration)>,
     timer_h: Option<Instant>,
     timer_i: Option<Instant>,
+}
+
+/// Messages only by their size: a session description may have a media key in it.
+impl std::fmt::Debug for InviteServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteServer")
+            .field("reliable", &self.reliable)
+            .field("timers", &self.timers)
+            .field("state", &self.state)
+            .field("last", &self.last.len())
+            .field("outbox", &self.outbox.len())
+            .field("timer_g", &self.timer_g)
+            .field("timer_h", &self.timer_h)
+            .field("timer_i", &self.timer_i)
+            .finish()
+    }
 }
 
 impl InviteServer {
@@ -160,7 +175,6 @@ enum NonInviteState {
 }
 
 /// A non-INVITE server transaction.
-#[derive(Debug)]
 pub struct NonInviteServer {
     reliable: bool,
     timers: Timers,
@@ -168,6 +182,20 @@ pub struct NonInviteServer {
     last: Option<Vec<u8>>,
     outbox: VecDeque<Vec<u8>>,
     timer_j: Option<Instant>,
+}
+
+/// Messages only by their size: a session description may have a media key in it.
+impl std::fmt::Debug for NonInviteServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NonInviteServer")
+            .field("reliable", &self.reliable)
+            .field("timers", &self.timers)
+            .field("state", &self.state)
+            .field("last", &self.last.as_ref().map(Vec::len))
+            .field("outbox", &self.outbox.len())
+            .field("timer_j", &self.timer_j)
+            .finish()
+    }
 }
 
 impl NonInviteServer {

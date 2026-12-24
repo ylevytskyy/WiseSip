@@ -38,14 +38,20 @@ from .types import (
 @dataclass(frozen=True)
 class Account:
     """The identity of one phone: where it registers and as whom. Two accounts are the same
-    when their user and domain are (R10); the rest is how that phone connects."""
+    when their user and domain are (R10); the rest is how that phone connects, as in `Phone`."""
 
     user: str
     password: str = field(compare=False)
     domain: str
-    port: int = field(default=5060, compare=False)
+    port: int = field(default=None, compare=False)  # type: ignore[assignment]  # see __post_init__
     transport: str = field(default="udp", compare=False)
     outbound_proxy: str | None = field(default=None, compare=False)
+    media_encryption: str = field(default="off", compare=False)
+    key_exchange: str = field(default="sdes", compare=False)
+
+    def __post_init__(self) -> None:
+        if self.port is None:  # not given: the transport's own; `port` is always a number
+            object.__setattr__(self, "port", 5061 if self.transport == "tls" else 5060)
 
 
 def _cancel_requested(future: asyncio.Future[None]) -> bool:
@@ -157,7 +163,14 @@ class Phone:
     """A phone: registers when entered, stops when left. Use it on one event loop; only the
     setters of `muted` and `camera_enabled`, and `hang_up`, `send_audio` and `send_video` of its
     calls, may be used in any thread. Those wait for nothing, but for a mute and a camera that is
-    switched off (see `Switch`). A stop waits for those that run; later ones raise STOPPED."""
+    switched off (see `Switch`). A stop waits for those that run; later ones raise STOPPED.
+
+    `transport` is "udp", "tcp" or "tls"; `port` left out is 5061 for "tls", else 5060.
+    `media_encryption` (SRTP) is "off", "optional" (encrypted when the far end can, else plain) or
+    "required" (encrypted, or no call); all but "off" need transport="tls". `key_exchange` is how
+    the calls you make agree on the keys: "sdes" (in the signalling: the servers it passes can read
+    them) or "dtls" (between the two ends of the media). A call that comes in is answered with the
+    keys it asks for."""
 
     def __init__(
         self,
@@ -165,31 +178,55 @@ class Phone:
         password: str,
         domain: str,
         *,
-        port: int = 5060,
+        port: int | None = None,
         transport: str = "udp",
         media: str = "feed",
         playback_rate: int = 8000,
         outbound_proxy: str | None = None,
         tone_hz: int = 0,
+        media_encryption: str = "off",
+        key_exchange: str = "sdes",
         _bridge: int | None = None,
         _core_factory: CoreFactory | None = None,
     ) -> None:
-        if transport not in ("udp", "tcp"):
-            raise ValueError(f"transport is 'udp' or 'tcp', not {transport!r}")
+        if transport not in ("udp", "tcp", "tls"):
+            raise ValueError(f"transport is 'udp', 'tcp' or 'tls', not {transport!r}")
         if media not in ("feed", "synthetic", "silence"):
             raise ValueError(f"media is 'feed', 'synthetic' or 'silence', not {media!r}")
-        self.account = Account(user, password, domain, port, transport, outbound_proxy)
+        if media_encryption not in ("off", "optional", "required"):
+            raise ValueError(
+                f"media_encryption is 'off', 'optional' or 'required', not {media_encryption!r}"
+            )
+        if key_exchange not in ("sdes", "dtls"):
+            raise ValueError(f"key_exchange is 'sdes' or 'dtls', not {key_exchange!r}")
+        if media_encryption != "off" and transport != "tls":
+            raise ValueError(
+                f"media_encryption={media_encryption!r} needs SIP over TLS: transport='tls', "
+                f"not {transport!r}"
+            )
+        self.account = Account(
+            user,
+            password,
+            domain,
+            port,  # type: ignore[arg-type]
+            transport,
+            outbound_proxy,
+            media_encryption,
+            key_exchange,
+        )
         self._config = CoreConfig(
             user,
             password,
             domain,
-            port,
+            self.account.port,
             transport,
             playback_rate,
             outbound_proxy,
             media,
             tone_hz,
             _bridge,
+            media_encryption,
+            key_exchange,
         )
         # Accounts listens here: (kind, call) with kind "registration", "incoming" or "call".
         self._observer: Callable[[str, Call | None], None] | None = None

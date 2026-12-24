@@ -1,5 +1,5 @@
 # The Core and the C# SDK on Windows (plan M8.5 and M8.6, decision D1 option a).
-# Written on a Mac and never run: no Windows machine was in reach. Its first run is its proof.
+# Written on a Mac, with no Windows machine in reach: a run on GitHub is its only proof.
 name: windows
 
 on:
@@ -44,6 +44,21 @@ jobs:
           echo "$first"
           case "$first" in *Microsoft*) ;; *) echo "link is not the MSVC linker"; exit 1;; esac
 
+      # DTLS links OpenSSL, which openssl-src builds from source: Configure needs a native Windows Perl (the first perl on Git
+      # Bash's PATH is an MSYS one), and NASM for the assembly code; with OPENSSL_RUST_USE_NASM=1 a build without NASM fails.
+      - name: Tools of the OpenSSL build (native Perl, NASM)
+        run: |
+          perl=""
+          while IFS= read -r candidate; do
+            if [ "$("$candidate" -e 'print $^O' 2>/dev/null)" = MSWin32 ]; then perl="$candidate"; break; fi
+          done < <(where perl | tr -d '\r')
+          if [ -z "$perl" ]; then echo "no native Windows Perl:"; where perl; exit 1; fi
+          echo "$perl"; "$perl" -v | head -n 3
+          choco install nasm --yes --no-progress
+          "/c/Program Files/NASM/nasm.exe" -v
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          { echo "OPENSSL_SRC_PERL=$perl"; echo "OPENSSL_RUST_USE_NASM=1"; } >> "$GITHUB_ENV"
+
       - name: ABI layout file (MSVC)
         run: |
           mkdir -p target .logs
@@ -57,8 +72,8 @@ jobs:
         timeout-minutes: 25
         run: |
           mkdir -p .logs
-          cargo test -p wisesip-abi --release -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
-          grep -q 'CONFORMANCE TOTAL pass=15 skip=0 fail=0' .logs/windows-abi-test.log
+          cargo test -p wisesip-abi --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
+          grep -q 'CONFORMANCE TOTAL pass=17 skip=0 fail=0' .logs/windows-abi-test.log
 
       - name: Core tests, test proxy
         run: |
@@ -66,7 +81,7 @@ jobs:
 
       - name: Build wisesip.dll and the test proxy
         run: |
-          cargo build -p wisesip-abi -p wisesip-testproxy --release
+          cargo build -p wisesip-abi -p wisesip-testproxy --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls
           test -f target/release/wisesip.dll
           mkdir -p platforms/dotnet/artifacts/native/win-x64
           cp target/release/wisesip.dll platforms/dotnet/artifacts/native/win-x64/wisesip_native.dll
@@ -156,9 +171,24 @@ jobs:
           echo "$first"
           case "$first" in *Microsoft*) ;; *) echo "link is not the MSVC linker"; exit 1;; esac
 
+      # DTLS links OpenSSL, which openssl-src builds from source: Configure needs a native Windows Perl (the first perl on Git
+      # Bash's PATH is an MSYS one), and NASM for the assembly code; with OPENSSL_RUST_USE_NASM=1 a build without NASM fails.
+      - name: Tools of the OpenSSL build (native Perl, NASM)
+        run: |
+          perl=""
+          while IFS= read -r candidate; do
+            if [ "$("$candidate" -e 'print $^O' 2>/dev/null)" = MSWin32 ]; then perl="$candidate"; break; fi
+          done < <(where perl | tr -d '\r')
+          if [ -z "$perl" ]; then echo "no native Windows Perl:"; where perl; exit 1; fi
+          echo "$perl"; "$perl" -v | head -n 3
+          choco install nasm --yes --no-progress
+          "/c/Program Files/NASM/nasm.exe" -v
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          { echo "OPENSSL_SRC_PERL=$perl"; echo "OPENSSL_RUST_USE_NASM=1"; } >> "$GITHUB_ENV"
+
       - name: Build wisesip.dll
         run: |
-          cargo build -p wisesip-abi --release
+          cargo build -p wisesip-abi --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls
           test -f target/release/wisesip.dll
           mkdir -p platforms/dotnet/artifacts/native/win-x64 .logs
           cp target/release/wisesip.dll platforms/dotnet/artifacts/native/win-x64/wisesip_native.dll

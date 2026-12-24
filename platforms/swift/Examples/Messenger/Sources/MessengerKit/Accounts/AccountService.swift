@@ -38,6 +38,9 @@ public enum AccountNotice: Equatable, Sendable {
     @ObservationIgnored private let stateFile: StateFile
     @ObservationIgnored private let context: ModelContext
     @ObservationIgnored private let caDirectory: URL?
+    /// The media encryption of every account this service starts from now on. Not in the profiles: the app has no screen for it.
+    @ObservationIgnored public var mediaEncryption = Phone.MediaEncryption.off
+    @ObservationIgnored public var keyExchange = Phone.KeyExchange.sdes
     @ObservationIgnored private let accountRemoved: (@MainActor (String) -> Void)?
     /// The account each user was last added with: what a later edit is compared with.
     @ObservationIgnored private var running: [String: Phone.Account] = [:]
@@ -185,7 +188,7 @@ public enum AccountNotice: Equatable, Sendable {
         }
         let caFile = profile.caFileName.flatMap { name in caDirectory?.appendingPathComponent(name).path }
         return Phone.Account(user: profile.user, password: password, domain: profile.domain, port: profile.port,
-                             transport: transport, caFile: caFile)
+                             transport: transport, caFile: caFile, mediaEncryption: mediaEncryption, keyExchange: keyExchange)
     }
 
     private func start(_ account: Phone.Account) async throws {

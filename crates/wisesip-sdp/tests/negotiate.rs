@@ -11,6 +11,7 @@ fn local() -> LocalAudio {
         port: 40000,
         session_id: 77,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+        crypto: None,
     }
 }
 
@@ -306,6 +307,7 @@ fn two_of_our_endpoints_agree_with_each_other() {
         port: 40010,
         session_id: 5,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+        crypto: None,
     };
     let offer = audio_offer(&caller);
     let (answer, at_callee) = answer_audio(&parse(&offer.to_bytes()).unwrap(), &callee).unwrap();

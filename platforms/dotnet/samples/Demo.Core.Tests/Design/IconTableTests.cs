@@ -17,7 +17,7 @@ public class IconTableTests
         throw new DirectoryNotFoundException("repository root (a folder with specs/ and platforms/) not found above " + AppContext.BaseDirectory);
     }
 
-    private static string ExpoSample() => Path.Combine(RepoRoot(), "platforms", "expo", "sample");
+    private static string ExpoSample() => Path.Combine(RepoRoot(), "platforms", "expo", "wise_sip_demo");
 
     /// <summary>The iconTable entries of icons.tsx, in file order.</summary>
     private static List<(string Symbol, string Glyph)> TsTable()

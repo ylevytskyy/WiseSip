@@ -32,6 +32,7 @@ mkdir -p .logs "$OUT_DIR"
 log=".logs/dotnet-native-macos-build.log"
 {
   cargo build -p wisesip-abi --release --target "$TARGET" \
+    --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls \
     && cp "target/$TARGET/release/libwisesip.dylib" "$OUT"
 } >"$log" 2>&1 || {
   tail -n 40 "$log" >&2

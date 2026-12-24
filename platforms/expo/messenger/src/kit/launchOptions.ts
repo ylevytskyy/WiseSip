@@ -3,9 +3,11 @@
 //   - the deep link `wisesip-messenger://launch?<query>` (Android and iOS),
 //   - iOS launch arguments, `-name value` pairs read by name (`xcrun simctl launch <device> <bundle> -lang uk`),
 //   - the web query `?<query>`.
-// The names are Swift's without the dashes: data-dir, account, transport, ca-file, ca-pem, synthetic, seed, shots-dir,
+// The names are Swift's without the dashes: data-dir, account, transport, ca-file, ca-pem, media-encryption, key-exchange, synthetic, seed, shots-dir,
 // appearance, lang, script. They carry a password, so they are honoured only when `automationAllowed` is true (the
 // softphone's rule: `__DEV__ || EXPO_PUBLIC_WISESIP_AUTOMATION === '1'`); otherwise everything is ignored.
+
+import type { KeyExchange, MediaEncryption } from 'wisesip-expo/src/types';
 
 /** One step of `script`: what a person would do, done by the app itself. */
 export type ScriptStep =
@@ -29,6 +31,8 @@ export type Appearance = 'system' | 'light' | 'dark';
 
 const screens: readonly string[] = ['chats', 'conversation', 'calls', 'contact'];
 const transports: readonly string[] = ['udp', 'tcp', 'tls'];
+const encryptions: readonly string[] = ['off', 'optional', 'required'];
+const keyExchanges: readonly string[] = ['sdes', 'dtls'];
 const appearances: readonly string[] = ['system', 'light', 'dark'];
 const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -145,6 +149,9 @@ export interface LaunchOptions {
   caFile?: string;
   /** The CA certificate itself, base64 (an emulator cannot read a host path; the certificate is public). */
   caPem?: string;
+  /** `media-encryption` and `key-exchange`: for every account of this run, not stored. */
+  mediaEncryption?: MediaEncryption;
+  keyExchange?: KeyExchange;
   synthetic: boolean;
   /** `seed`: fill an empty store with the sample chats and calls (`DemoSeed`). */
   seed: boolean;
@@ -163,14 +170,16 @@ export function defaultLaunchOptions(): LaunchOptions {
 export function isEmpty(options: LaunchOptions): boolean {
   return (
     options.dataDir === undefined && options.account === undefined && options.transport === undefined &&
-    options.caFile === undefined && options.caPem === undefined && !options.synthetic && !options.seed &&
+    options.caFile === undefined && options.caPem === undefined && options.mediaEncryption === undefined &&
+    options.keyExchange === undefined && !options.synthetic && !options.seed &&
     options.shotsDir === undefined && options.appearance === undefined && options.lang === undefined && options.script.length === 0
   );
 }
 
 /** The names the options are read by, in every source. */
 export const launchOptionNames: readonly string[] = [
-  'data-dir', 'account', 'transport', 'ca-file', 'ca-pem', 'synthetic', 'seed', 'shots-dir', 'appearance', 'lang', 'script',
+  'data-dir', 'account', 'transport', 'ca-file', 'ca-pem', 'media-encryption', 'key-exchange', 'synthetic', 'seed', 'shots-dir', 'appearance',
+  'lang', 'script',
 ];
 
 type Pair = readonly [name: string, value: string | undefined];
@@ -208,6 +217,14 @@ function readPairs(pairs: readonly Pair[]): LaunchOptions {
       case 'ca-pem':
         if (!BASE64.test(raw)) throw bad();
         o.caPem = raw;
+        break;
+      case 'media-encryption':
+        if (!encryptions.includes(raw)) throw bad();
+        o.mediaEncryption = raw as MediaEncryption;
+        break;
+      case 'key-exchange':
+        if (!keyExchanges.includes(raw)) throw bad();
+        o.keyExchange = raw as KeyExchange;
         break;
       case 'shots-dir': o.shotsDir = raw; break;
       case 'appearance':

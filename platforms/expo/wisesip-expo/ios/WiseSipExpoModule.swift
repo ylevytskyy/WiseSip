@@ -114,14 +114,6 @@ func messageOutgoing(_ phone: String, _ event: MessageEvent) -> Outgoing {
     return Outgoing(name: "onMessageEvent", payload: out)
 }
 
-func transportName(_ transport: Phone.Transport) -> String {
-    switch transport {
-    case .udp: "udp"
-    case .tcp: "tcp"
-    case .tls: "tls"
-    }
-}
-
 struct AccountRecord: Record {
     @Field var user: String = ""
     @Field var password: String = ""
@@ -130,16 +122,19 @@ struct AccountRecord: Record {
     @Field var transport: String = "udp"
     @Field var outboundProxy: String?
     @Field var caFile: String?
+    @Field var mediaEncryption: String = "off"
+    @Field var keyExchange: String = "sdes"
 
-    var account: Phone.Account {
-        let mapped: Phone.Transport = switch transport {
-        case "tls": .tls
-        case "tcp": .tcp
-        default: .udp
+    /// The account, or the `PhoneRefused` that `add` rejects with.
+    var account: Result<Phone.Account, any Error> {
+        do {
+            return .success(
+                try accountOf(
+                    user: user, password: password, domain: domain, port: port, transport: transport, outboundProxy: outboundProxy,
+                    caFile: caFile, mediaEncryption: mediaEncryption, keyExchange: keyExchange))
+        } catch {
+            return .failure(PhoneRefused(error))
         }
-        return Phone.Account(
-            user: user, password: password, domain: domain, port: UInt16(clamping: port),
-            transport: mapped, outboundProxy: outboundProxy, caFile: mapped == .tls ? caFile : nil)
     }
 }
 
@@ -290,11 +285,7 @@ final class EndToEndRefused: Exception, @unchecked Sendable {
     }
 
     func list() throws -> [[String: Any]] {
-        try current().list.map {
-            ["user": $0.user, "password": $0.password, "domain": $0.domain, "port": Int($0.port),
-             "transport": transportName($0.transport), "outboundProxy": $0.outboundProxy as Any? ?? NSNull(),
-             "caFile": $0.caFile as Any? ?? NSNull()]
-        }
+        try current().list.map(accountPayload)
     }
 
     func calls() throws -> [[String: Any]] {
@@ -525,12 +516,12 @@ public final class WiseSipExpoModule: Module {
 
         AsyncFunction("add") { (account: AccountRecord, promise: Promise) in
             let account = account.account
-            self.run(promise) { host in try host.add(account) }
+            self.run(promise) { host in try host.add(account.get()) }
         }
 
         AsyncFunction("addWithEndToEnd") { (account: AccountRecord, namespace: String, promise: Promise) in
             let account = account.account
-            self.run(promise) { host in try await host.addWithEndToEnd(account, namespace: namespace) }
+            self.run(promise) { host in try await host.addWithEndToEnd(account.get(), namespace: namespace) }
         }
 
         AsyncFunction("sendText") { (phone: String, to: String, text: String, promise: Promise) in

@@ -21,7 +21,7 @@ pub mod transaction;
 pub mod transaction_layer;
 
 pub use message::{
-    Address, CSeq, Challenge, HeaderError, Headers, Method, ParseError, Request, Response,
+    Address, Body, CSeq, Challenge, HeaderError, Headers, Method, ParseError, Request, Response,
     SipMessage, Uri, Via,
 };
 pub use parse::parse;

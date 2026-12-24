@@ -29,7 +29,7 @@ fn expected() -> Vec<String> {
         WsCallbacks { struct_size, reserved, context, on_event, on_audio, on_video }
         WsPhoneConfig { struct_size, transport, user, password, domain, port, reserved,
             playback_rate, outbound_proxy, ca_file, bridge, tone_hz, message_types, e2e_key, e2e_state,
-            e2e_state_len }
+            e2e_state_len, media_encryption, key_exchange }
         WsBridgeConfig { struct_size, playback_rate, tone_hz }
         WsBridgeCallbacks { struct_size, reserved, context, on_audio, on_mode }
         WsPicture { struct_size, format, width, height, rotation, reserved, planes, strides }
@@ -44,6 +44,8 @@ fn expected() -> Vec<String> {
         WS_ERR_MERGED, WS_ERR_NOT_MERGED,
         WS_LEG_IDLE, WS_LEG_HELD, WS_LEG_PRIVATE, WS_LEG_MERGED,
         WS_TRANSPORT_UDP, WS_TRANSPORT_TCP, WS_TRANSPORT_TLS,
+        WS_MEDIA_ENCRYPTION_OFF, WS_MEDIA_ENCRYPTION_OPTIONAL, WS_MEDIA_ENCRYPTION_REQUIRED,
+        WS_KEY_EXCHANGE_SDES, WS_KEY_EXCHANGE_DTLS,
         WS_REG_REGISTERING, WS_REG_REGISTERED, WS_REG_FAILED, WS_REG_LOST, WS_REG_STOPPED,
         WS_OUTGOING, WS_INCOMING,
         WS_CALL_CALLING, WS_CALL_RINGING, WS_CALL_INCOMING, WS_CALL_ACTIVE, WS_CALL_ENDED,

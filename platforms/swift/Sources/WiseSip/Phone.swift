@@ -51,13 +51,18 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
         /// `.tls` only: the path of a PEM file with the certificate(s) of a CA to trust besides the system's roots (a
         /// private CA). nil: the system's roots alone. A file that cannot be read fails the registration.
         public var caFile: String?
+        /// Whether calls carry encrypted media (SRTP). Anything but `.off` needs `.tls`: without it the registration fails.
+        public var mediaEncryption: MediaEncryption
+        /// How the media keys are agreed; it counts only when `mediaEncryption` is not `.off`.
+        public var keyExchange: KeyExchange
 
         /// `port`: nil takes the default of the transport, 5061 for `.tls` and 5060 for `.udp` and `.tcp`; the stored `port` is
         /// always a number. A port you give is kept as it is, 0 and (for `.tls`) 5060 included: 0 asks the Core for its own
         /// default, 5061 with `.tls`.
         public init(
             user: String, password: String, domain: String, port: UInt16? = nil, transport: Transport = .udp,
-            outboundProxy: String? = nil, caFile: String? = nil
+            outboundProxy: String? = nil, caFile: String? = nil, mediaEncryption: MediaEncryption = .off,
+            keyExchange: KeyExchange = .sdes
         ) {
             self.user = user
             self.password = password
@@ -66,10 +71,45 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             self.transport = transport
             self.outboundProxy = outboundProxy
             self.caFile = caFile
+            self.mediaEncryption = mediaEncryption
+            self.keyExchange = keyExchange
+        }
+
+        /// An account saved before the encryption settings existed has none of them: it is `.off`.
+        public init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            user = try values.decode(String.self, forKey: .user)
+            password = try values.decode(String.self, forKey: .password)
+            domain = try values.decode(String.self, forKey: .domain)
+            port = try values.decode(UInt16.self, forKey: .port)
+            transport = try values.decode(Transport.self, forKey: .transport)
+            outboundProxy = try values.decodeIfPresent(String.self, forKey: .outboundProxy)
+            caFile = try values.decodeIfPresent(String.self, forKey: .caFile)
+            mediaEncryption = try values.decodeIfPresent(MediaEncryption.self, forKey: .mediaEncryption) ?? .off
+            keyExchange = try values.decodeIfPresent(KeyExchange.self, forKey: .keyExchange) ?? .sdes
         }
     }
 
     public enum Transport: Sendable, Codable, Equatable { case udp, tcp, tls }
+
+    /// Whether calls carry encrypted media (SRTP).
+    public enum MediaEncryption: String, Sendable, Codable, Equatable, CaseIterable {
+        /// Plain RTP; a call that takes only encrypted media is refused.
+        case off
+        /// Encrypted when the far end can, else plain. The server, or a proxy on the way, can make a call plain.
+        case optional
+        /// Encrypted, or no call.
+        case required
+    }
+
+    /// How the keys of encrypted media are agreed.
+    public enum KeyExchange: String, Sendable, Codable, Equatable, CaseIterable {
+        /// In the call's signalling (RFC 4568): the servers it passes can read them.
+        case sdes
+        /// By a DTLS handshake between the two ends of the media (RFC 5764). This SDK has no ICE, so a server that sends its
+        /// handshake only to the address in the call description (Asterisk) does not reach a phone behind NAT.
+        case dtls
+    }
 
     public enum Registration: Sendable, Equatable {
         case registering, registered(expires: Int), failed(status: Int?, reason: String), lost(reason: String), stopped
@@ -583,7 +623,8 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
 extension Phone.Account: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String {
         "Account(user: \(user), domain: \(domain), port: \(port), transport: \(transport), "
-            + "outboundProxy: \(outboundProxy ?? "nil"), caFile: \(caFile ?? "nil"))"
+            + "outboundProxy: \(outboundProxy ?? "nil"), caFile: \(caFile ?? "nil"), "
+            + "mediaEncryption: \(mediaEncryption), keyExchange: \(keyExchange))"
     }
 
     public var debugDescription: String { description }
@@ -594,6 +635,7 @@ extension Phone.Account: CustomStringConvertible, CustomDebugStringConvertible, 
             children: [
                 "user": user, "domain": domain, "port": port, "transport": transport,
                 "outboundProxy": outboundProxy as Any, "caFile": caFile as Any,
+                "mediaEncryption": mediaEncryption, "keyExchange": keyExchange,
             ],
             displayStyle: .struct)
     }

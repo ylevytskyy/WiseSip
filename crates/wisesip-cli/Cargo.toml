@@ -17,11 +17,17 @@ wisesip-core = { path = "../wisesip-core" }
 wisesip-crypto = { path = "../wisesip-crypto" }
 wisesip-e2e-vodozemac = { path = "../wisesip-e2e-vodozemac", optional = true }
 wisesip-sip = { path = "../wisesip-sip" }
+wisesip-dtls = { path = "../wisesip-dtls", optional = true }
+wisesip-srtp-rustcrypto = { path = "../wisesip-srtp-rustcrypto", optional = true }
 wisesip-tls-rustls = { path = "../wisesip-tls-rustls", optional = true }
 
 [features]
 # SIP over TLS through the rustls plugin (spec tls-transport); off: TLS reports "no TLS provider in this build".
-default = ["tls", "e2e"]
+default = ["tls", "e2e", "srtp", "dtls"]
 tls = ["dep:wisesip-tls-rustls"]
 # End-to-end encrypted chat (`wisesip chat`) through the vodozemac plugin (spec M2); off: the command says there is no E2E in this build.
 e2e = ["dep:wisesip-e2e-vodozemac"]
+# Encrypted media (`--media-encryption`) through the RustCrypto plugin (ADR 0011); off: the flag reports "no SRTP provider in this build".
+srtp = ["dep:wisesip-srtp-rustcrypto"]
+# DTLS-SRTP (`--key-exchange dtls`) through the OpenSSL plugin (ADR 0011), which is built from source; off: the flag reports "no DTLS provider".
+dtls = ["srtp", "dep:wisesip-dtls"]

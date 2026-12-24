@@ -326,6 +326,8 @@ pub fn phone_start<'l>(
     ca_file: JString<'l>,
     e2e_key: JByteArray<'l>,
     e2e_state: JByteArray<'l>,
+    media_encryption: i32,
+    key_exchange: i32,
     listener: JObject<'l>,
 ) -> i64 {
     unowned
@@ -415,6 +417,8 @@ pub fn phone_start<'l>(
                 e2e_key: e2e_key.as_ref().map_or(ptr::null(), |k| k.as_ptr()),
                 e2e_state: e2e_state.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 e2e_state_len: e2e_state.as_ref().map_or(0, Vec::len),
+                media_encryption,
+                key_exchange,
             };
             let callbacks = WsCallbacks {
                 struct_size: size_of::<WsCallbacks>() as u32,

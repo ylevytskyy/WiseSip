@@ -1,0 +1,23 @@
+[package]
+name = "wisesip-srtp-rustcrypto"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The only crate that holds SRTP crypto (ADR 0011): RustCrypto primitives, our own RFC 3711 framing.
+# Versions share cipher 0.5 / digest 0.11 with the aes 0.9 and hmac 0.13 already in Cargo.lock.
+[dependencies]
+wisesip-core = { path = "../wisesip-core" }
+aes = "0.9"
+ctr = "0.10"
+# Master keys come from the operating system's random source.
+getrandom = "0.4"
+hmac = "0.13"
+sha1 = { version = "0.11", default-features = false }
+subtle = "2.6"
+zeroize = "1.8"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+wisesip-sdp = { path = "../wisesip-sdp" }

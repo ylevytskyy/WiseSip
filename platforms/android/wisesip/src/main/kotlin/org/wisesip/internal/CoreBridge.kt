@@ -339,6 +339,11 @@ internal object OwnThread : CoroutineDispatcher() {
     }
 }
 
+/** The `media_encryption` and `key_exchange` of the C ABI's `WsPhoneConfig`. */
+internal data class EncryptionCodes(val mediaEncryption: Int, val keyExchange: Int)
+
+internal val Account.encryptionCodes get() = EncryptionCodes(mediaEncryption.code, keyExchange.code)
+
 /**
  * The real Core, through [Native].
  *
@@ -658,10 +663,11 @@ internal class NativeCoreBridge private constructor(
             if (abiVersion() != ABI_VERSION) throw PhoneException(PhoneError.AbiMismatch)
             val core = NativeCoreBridge(nativeStop, stopOn, endToEnd?.save)
             try {
+                val encryption = account.encryptionCodes
                 val phone = Native.phoneStart(
                     account.user, account.password, account.domain, account.port,
                     account.transport.code, playbackRate, account.outboundProxy, toneHz, bridge, messageTypes?.joinToString(","),
-                    account.caFile, endToEnd?.key, endToEnd?.state, core.listener,
+                    account.caFile, endToEnd?.key, endToEnd?.state, encryption.mediaEncryption, encryption.keyExchange, core.listener,
                 )
                 core.handle.open(phone)
             } catch (e: NativeException) {

@@ -5,10 +5,10 @@ use crate::client::{Account, Client, Ids, RegisterError, RegistrationHandle, sle
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_bye};
 use crate::gate::Ends;
-use crate::hold::{Change, Heard, Own, Reoffers, Step};
+use crate::hold::{Change, Heard, Own, Reoffers, Step, acknowledge};
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, MediaHandle,
-    MediaSession, SilenceGuard,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
+    MediaHandle, MediaSession, SilenceGuard,
 };
 use crate::peer::after_angle;
 use crate::state::CallId;
@@ -696,6 +696,13 @@ impl Client {
                 .map(tokio::time::Instant::from_std);
             let dtmf_due = active.as_ref().and_then(|a| a.dtmf_due);
             let hold_due = active.as_ref().and_then(|a| a.reoffers.due());
+            let no_keys = KeysFailed::any(
+                active.as_ref().map(|a| a.media.keys_failed.clone()),
+                active
+                    .as_ref()
+                    .and_then(|a| a.video.as_ref())
+                    .map(|v| v.keys_failed.clone()),
+            );
             let ring_due = ringing.as_ref().and_then(|r| r.due);
             tokio::select! {
                 () = &mut shutdown => {
@@ -813,7 +820,8 @@ impl Client {
                     }
                     Some(Incoming::Ack { request, .. }) => {
                         if let Some(call) = &mut active {
-                            call.call.handle_ack(&request);
+                            let video = call.video.as_ref();
+                            acknowledge(&mut call.call, &request, &call.media, video);
                         }
                     }
                     // A CANCEL is its own transaction: it never goes through `handle_request`.
@@ -932,7 +940,7 @@ impl Client {
                 }
                 () = sleep_until(hold_due) => {
                     if let Some(call) = &mut active {
-                        call.reoffers.start(&mut call.call, &self.driver, call.peer);
+                        call.reoffers.start(&mut call.call, &self.driver, call.peer, &call.media, call.video.as_ref());
                     }
                 }
                 update = own_response(&mut active) => {
@@ -975,26 +983,22 @@ impl Client {
                         }
                     }
                 }
+                () = no_keys => {
+                    if let Some(call) = active.take() {
+                        self.hang_up_dead(call, &mut inbox, EndReason::NoMediaKeys, progress).await;
+                        ended += 1;
+                    }
+                }
                 () = sleep_until(silent_at) => {
                     // The deadline was set before the latest packets: look again.
                     let Some(call) = &mut active else { continue };
                     let heard = last_heard(&call.media, call.video.as_ref());
                     let held = call.reoffers.held();
-                    if call.silence.deadline(heard, held).is_some_and(|at| at <= Instant::now()) {
-                        call.media.end_sending();
-                        // The caller went quiet: hang up, as at shutdown, and wait only a
-                        // little for an answer from a peer that is probably gone.
-                        if !call.call.awaits_ack() {
-                            let _ = self.hang_up_silent(&mut call.call, call.peer).await;
-                        }
-                        if let Some(call) = active.take() {
-                            if call.call.awaits_ack() {
-                                self.leave_unacked(call, &mut inbox, EndReason::MediaTimeout, progress).await;
-                            } else {
-                                finish(call, EndReason::MediaTimeout, progress).await;
-                            }
-                            ended += 1;
-                        }
+                    if call.silence.deadline(heard, held).is_some_and(|at| at <= Instant::now())
+                        && let Some(call) = active.take()
+                    {
+                        self.hang_up_dead(call, &mut inbox, EndReason::MediaTimeout, progress).await;
+                        ended += 1;
                     }
                 }
                 () = sleep_until(wake) => {
@@ -1080,14 +1084,8 @@ impl Client {
             });
         }
         // The sockets, and the source and sink (checked once already when listening began).
-        let media = MediaSession::bind(self.media_bind_address()).await;
-        let video_session = if video.enabled() {
-            VideoSession::bind(self.media_bind_address())
-                .await
-                .map(Some)
-        } else {
-            Ok(None)
-        };
+        let audio = self.bind_audio().await;
+        let video_sockets = self.bind_video(video).await;
         let source = live.map_or_else(
             || AudioSource::open(&options.audio_source),
             |live| Ok(live.source()),
@@ -1096,8 +1094,8 @@ impl Client {
             || AudioSink::create(&options.audio_sink),
             |live| Ok(live.sink()),
         );
-        let (Ok(media), Ok(video_session), Ok(source), Ok(sink)) =
-            (media, video_session, source, sink)
+        let (Ok((media, crypto)), Ok(video_sockets), Ok(source), Ok(sink)) =
+            (audio, video_sockets, source, sink)
         else {
             tx.respond(call.reject(500, "Server Internal Error"));
             return None;
@@ -1107,10 +1105,9 @@ impl Client {
             port: media.local_port(),
             session_id: u64::from_str_radix(&ids.next(), 16).unwrap_or(1) >> 1,
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+            crypto,
         };
-        let local_video = video_session.as_ref().map(|session| LocalVideo {
-            port: session.local_port(),
-        });
+        let (video_session, local_video) = video_sockets.unzip();
         // No offer, an unreadable one, or one with nothing we support.
         let agreed = wisesip_sdp::parse(call.offer())
             .ok()
@@ -1235,6 +1232,24 @@ impl Client {
         finish(call, EndReason::LocalBye, progress).await;
     }
 
+    /// Hang up a call that has no media, as at shutdown, and wait only a little for an answer from
+    /// a peer that is probably gone.
+    async fn hang_up_dead(
+        &self,
+        mut call: Active,
+        inbox: &mut Inbox<'_>,
+        reason: EndReason,
+        progress: &Events<'_>,
+    ) {
+        call.media.end_sending();
+        if call.call.awaits_ack() {
+            self.leave_unacked(call, inbox, reason, progress).await;
+        } else {
+            let _ = self.hang_up_silent(&mut call.call, call.peer).await;
+            finish(call, reason, progress).await;
+        }
+    }
+
     /// Leave a call whose 200 has no ACK yet. A BYE may not go out before the ACK (RFC 3261
     /// section 15), and the caller, who may have the 200 already, must hear of the end: the call
     /// goes on by itself, with its requests, until its BYE has been answered. Its media stops at
@@ -1305,7 +1320,7 @@ impl Client {
                 let gate = gate_of(settings.ends, id);
                 let video_handle =
                     video_session
-                        .zip(negotiated.video)
+                        .zip(negotiated.video.clone())
                         .and_then(|(session, agreed)| {
                             session
                                 .start_in_call(
@@ -1332,7 +1347,8 @@ impl Client {
                     &negotiated,
                     settings.options.hold_at.map(|at| answered_at + at),
                     settings.options.hold_for,
-                );
+                )
+                .with_srtp(self.srtp.clone());
                 let sink = sink.of_call(id);
                 *active = Some(Active {
                     call,
@@ -1496,6 +1512,7 @@ mod tests {
             port: 4000,
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
+            crypto: None,
         };
         let agreed = CallNegotiated {
             audio: Negotiated {
@@ -1504,6 +1521,7 @@ mod tests {
                 remote: "127.0.0.1:5000".parse().unwrap(),
                 direction: Direction::Inactive,
                 event_payload_type: None,
+                crypto: None,
             },
             video: None,
         };

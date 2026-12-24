@@ -1,6 +1,10 @@
 //! Account-level operations on top of the [`Driver`]: REGISTER here, calls in `call.rs`.
 
 use crate::driver::{Driver, TxError};
+use crate::dtls::DtlsProvider;
+use crate::media::MediaSession;
+use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
+use crate::video::{VideoOptions, VideoSession};
 use std::{
     collections::hash_map::RandomState,
     fmt,
@@ -14,6 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use wisesip_sdp::{LocalDtls, LocalKey, LocalVideo};
 use wisesip_sip::digest::has_control_char;
 use wisesip_sip::registration::{Registration, RegistrationConfig, RegistrationEvent};
 use wisesip_sip::{Request, Response};
@@ -159,6 +164,11 @@ impl From<TxError> for RegisterError {
 pub struct Client {
     pub(crate) driver: Driver,
     keepalive_interval: Duration,
+    /// With it, calls are SRTP: or refused, or plain when `plain_will_do`.
+    pub(crate) srtp: Option<Srtp>,
+    key_exchange: KeyExchange,
+    /// `MediaEncryption::Optional`.
+    plain_will_do: bool,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -219,6 +229,9 @@ impl Client {
         Client {
             driver,
             keepalive_interval: KEEPALIVE_INTERVAL,
+            srtp: None,
+            key_exchange: KeyExchange::default(),
+            plain_will_do: false,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -241,6 +254,75 @@ impl Client {
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Client {
         self.keepalive_interval = interval;
         self
+    }
+
+    /// Encrypt the media of every call as `encryption` says, with SRTP from `srtp` and keys of its
+    /// own for each stream. `key_exchange` is what our offers ask for. With `dtls` an offer that
+    /// asks for the other is answered too; without it DTLS cannot be asked for. Refused unless the
+    /// client's signalling goes over TLS.
+    pub fn with_media_encryption(
+        mut self,
+        encryption: MediaEncryption,
+        key_exchange: KeyExchange,
+        srtp: Arc<dyn SrtpProvider>,
+        dtls: Option<Arc<dyn DtlsProvider>>,
+    ) -> Result<Client, MediaEncryptionError> {
+        self.srtp = match (encryption, key_exchange) {
+            (MediaEncryption::Off, _) => None,
+            _ if self.driver.transport() != Transport::Tls => {
+                return Err(MediaEncryptionError::NeedsTls);
+            }
+            (_, KeyExchange::Dtls) if dtls.is_none() => {
+                return Err(MediaEncryptionError::NoDtls);
+            }
+            _ => Some(Srtp { srtp, dtls }),
+        };
+        self.key_exchange = key_exchange;
+        self.plain_will_do = encryption == MediaEncryption::Optional;
+        Ok(self)
+    }
+
+    /// The sockets of a call's audio, and our key for it when calls are encrypted.
+    pub(crate) async fn bind_audio(&self) -> io::Result<(MediaSession, Option<LocalKey>)> {
+        let media = MediaSession::bind(self.media_bind_address()).await?;
+        Ok(match &self.srtp {
+            Some(srtp) => {
+                let key = LocalKey {
+                    key: srtp.inline_key()?,
+                    optional: self.plain_will_do,
+                    dtls: srtp.dtls.as_ref().map(|dtls| LocalDtls {
+                        fingerprint: dtls.fingerprint(),
+                        offered: self.key_exchange == KeyExchange::Dtls,
+                        // Media can flow sooner than if we waited for the far end to begin.
+                        active: true,
+                        video_active: true,
+                    }),
+                };
+                (media.with_plugins(srtp.clone()), Some(key))
+            }
+            None => (media, None),
+        })
+    }
+
+    /// The sockets of a call's video, never the audio's, and our side of it for the session
+    /// description, with a key of its own when calls are encrypted. `None` when `video` is off.
+    pub(crate) async fn bind_video(
+        &self,
+        video: &VideoOptions,
+    ) -> io::Result<Option<(VideoSession, LocalVideo)>> {
+        if !video.enabled() {
+            return Ok(None);
+        }
+        let session = VideoSession::bind(self.media_bind_address()).await?;
+        let (session, crypto) = match &self.srtp {
+            Some(srtp) => (session.with_plugins(srtp.clone()), Some(srtp.inline_key()?)),
+            None => (session, None),
+        };
+        let local = LocalVideo {
+            port: session.local_port(),
+            crypto,
+        };
+        Ok(Some((session, local)))
     }
 
     /// REGISTER `account`, answering one digest challenge. Each request is sent once per

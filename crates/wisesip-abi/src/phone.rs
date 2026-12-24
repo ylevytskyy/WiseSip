@@ -9,6 +9,7 @@ use crate::{
     bridge::{self, Hub, Membership},
     callback,
     e2e::{Delivery, E2eShared, SaveRequest},
+    encryption::Encryption,
     event, in_callback,
     media::{self, Capture, Gate, OnVideo},
     types::*,
@@ -352,6 +353,7 @@ fn wait_for_save(saves: &tokio_mpsc::UnboundedSender<SaveRequest>, blob: Vec<u8>
 async fn run(
     config: PhoneConfig,
     ca_file: Option<String>,
+    encryption: Encryption,
     media: PhoneMedia,
     bridge: Option<Membership>,
     inner: Arc<Mutex<Inner>>,
@@ -359,24 +361,28 @@ async fn run(
     events: std_mpsc::Sender<Delivery>,
     e2e: Option<(E2eEngine, Arc<E2eShared>)>,
 ) {
-    // A connection that takes its time is not waited for by a stop, nor for ever.
-    let connected = tokio::select! {
-        connected = tokio::time::timeout(CONNECT_WAIT, connect(&config.account, ca_file.as_deref())) => match connected {
-            Ok(Ok(client)) => Ok(client),
-            Ok(Err(e)) => Err(Some(e.to_string())),
-            Err(_) => Err(Some("the connection timed out".to_string())),
+    let unreachable = |why: &dyn std::fmt::Display| Some(format!("cannot reach the server: {why}"));
+    let connected = match encryption.check(config.account.transport) {
+        Err(why) => Err(Some(why)),
+        // A connection that takes its time is not waited for by a stop, nor for ever.
+        Ok(()) => tokio::select! {
+            connected = tokio::time::timeout(CONNECT_WAIT, connect(&config.account, ca_file.as_deref())) => match connected {
+                Ok(Ok(client)) => encryption.apply(client).map_err(Some),
+                Ok(Err(e)) => Err(unreachable(&e)),
+                Err(_) => Err(unreachable(&"the connection timed out")),
+            },
+            () = stopping.notified() => Err(None),
         },
-        () = stopping.notified() => Err(None),
     };
     let client = match connected {
         Ok(client) => client,
         Err(why) => {
             locked(&inner).link = Link::Gone;
-            if let Some(why) = why {
+            if let Some(reason) = why {
                 let _ = events.send(Delivery::Event(SecureEvent::Phone(
                     PhoneEvent::RegistrationFailed {
                         status: None,
-                        reason: format!("cannot reach the server: {why}"),
+                        reason,
                     },
                 )));
             }
@@ -639,6 +645,12 @@ unsafe fn build(
             }
         }
     };
+    // Read only when the caller's struct reaches them: a caller of an older header has none.
+    let setting = |offset| unsafe { read_within::<i32>(config, config_size, offset) }.unwrap_or(0);
+    let encryption = Encryption::new(
+        setting(offset_of!(WsPhoneConfig, media_encryption)),
+        setting(offset_of!(WsPhoneConfig, key_exchange)),
+    )?;
     // Read only when the caller's struct reaches them: a NULL key is no E2E. The key and the
     // state are copied here.
     let e2e_key = unsafe {
@@ -781,6 +793,7 @@ unsafe fn build(
     runtime.spawn(run(
         config,
         ca_file,
+        encryption,
         media,
         membership.clone(),
         inner.clone(),
@@ -1126,6 +1139,8 @@ mod tests {
             e2e_key: std::ptr::null(),
             e2e_state: std::ptr::null(),
             e2e_state_len: 0,
+            media_encryption: 0,
+            key_exchange: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,

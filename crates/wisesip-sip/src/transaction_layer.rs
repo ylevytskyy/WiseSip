@@ -20,11 +20,22 @@ pub struct TxId(u64);
 
 /// Bytes to put on the wire. `tx` is the transaction they belong to, so a failed send can be
 /// reported to its owner; `None` for stateless sends.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Transmit {
     pub to: SocketAddr,
     pub bytes: Vec<u8>,
     pub tx: Option<TxId>,
+}
+
+/// Messages only by their size: a session description may have a media key in it.
+impl std::fmt::Debug for Transmit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transmit")
+            .field("to", &self.to)
+            .field("bytes", &self.bytes.len())
+            .field("tx", &self.tx)
+            .finish()
+    }
 }
 
 /// What the transaction user is told.

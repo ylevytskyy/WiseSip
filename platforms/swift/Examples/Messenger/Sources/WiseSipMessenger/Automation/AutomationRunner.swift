@@ -118,6 +118,8 @@ import WiseSip
         emit(AutomationLine.started(user: options.account?.user))
         // The ended call waits for its picture (`shoot` closes it): a slow capture must not meet the next screen.
         if options.shotsDir != nil { model.callCenter.endedHold = 60 }
+        model.accounts.mediaEncryption = options.mediaEncryption ?? .off
+        model.accounts.keyExchange = options.keyExchange ?? .sdes
         await model.accounts.restoreAtLaunch()
         if let account = options.account {
             user = account.user

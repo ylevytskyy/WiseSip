@@ -11,6 +11,7 @@ fn local() -> LocalAudio {
         port: 40000,
         session_id: 77,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+        crypto: None,
     }
 }
 
@@ -58,7 +59,13 @@ fn audio_offer_lists_payload_type_101_after_the_audio_formats() {
 
 #[test]
 fn call_offer_lists_payload_type_101_after_the_audio_formats() {
-    let offer = text(&call_offer(&local(), &LocalVideo { port: 40002 }));
+    let offer = text(&call_offer(
+        &local(),
+        &LocalVideo {
+            port: 40002,
+            crypto: None,
+        },
+    ));
     assert!(offer.contains(AUDIO_WITH_EVENTS), "{offer}");
     assert!(offer.contains("m=video 40002 RTP/AVP 96\r\n"), "{offer}");
 }
@@ -165,7 +172,13 @@ fn an_answer_that_keeps_the_event_format_gives_its_payload_type() {
         accept_answer(&offer, &answer).unwrap().event_payload_type,
         Some(101)
     );
-    let call = call_offer(&local(), &LocalVideo { port: 40002 });
+    let call = call_offer(
+        &local(),
+        &LocalVideo {
+            port: 40002,
+            crypto: None,
+        },
+    );
     let answer = offer_with(
         "0 101",
         &["a=rtpmap:0 PCMU/8000", "a=rtpmap:101 telephone-event/8000"],

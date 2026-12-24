@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod registrar;
+
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     ptr,
@@ -149,6 +151,8 @@ pub struct Config<'a> {
     pub outbound_proxy: Option<&'a str>,
     /// The CA file of a TLS phone; `None`: NULL.
     pub ca_file: Option<&'a str>,
+    pub media_encryption: i32,
+    pub key_exchange: i32,
 }
 
 impl<'a> Config<'a> {
@@ -161,6 +165,8 @@ impl<'a> Config<'a> {
             transport: WS_TRANSPORT_UDP,
             outbound_proxy: None,
             ca_file: None,
+            media_encryption: WS_MEDIA_ENCRYPTION_OFF,
+            key_exchange: WS_KEY_EXCHANGE_SDES,
         }
     }
 }
@@ -211,6 +217,8 @@ impl Side {
             e2e_key: std::ptr::null(),
             e2e_state: std::ptr::null(),
             e2e_state_len: 0,
+            media_encryption: config.media_encryption,
+            key_exchange: config.key_exchange,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,

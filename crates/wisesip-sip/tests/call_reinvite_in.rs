@@ -196,7 +196,7 @@ fn an_in_dialog_invite_with_a_body_hands_the_offer_up_with_a_100() {
         assert_eq!(
             reply.event,
             Some(InDialogEvent::Reinvite {
-                offer: Bytes::from_static(PEER_OFFER)
+                offer: Bytes::from_static(PEER_OFFER).into()
             }),
             "{ctx}"
         );
@@ -359,7 +359,9 @@ fn the_ack_of_the_reinvite_ends_the_repeats_and_frees_the_call() {
         let (mut f, _, _) = answered(side, t0);
         let ctx = format!("{side:?}");
         assert!(!f.call.may_reinvite(), "{ctx}: refused until the ACK");
-        f.call.handle_ack(&peer_ack(&f, f.first_peer_cseq));
+        let ack = peer_ack(&f, f.first_peer_cseq);
+        assert!(f.call.handle_ack(&ack), "{ctx}: the far end has our answer");
+        assert!(!f.call.handle_ack(&ack), "{ctx}: no news the second time");
         assert_eq!(
             f.call.poll_retransmit(t0 + Duration::from_secs(1)),
             None,
@@ -383,8 +385,14 @@ fn an_ack_that_is_not_for_the_reinvite_leaves_the_repeats_going() {
         let (mut f, _, ok) = answered(side, t0);
         let ctx = format!("{side:?}");
         // A CSeq other than the re-INVITE's.
-        f.call.handle_ack(&peer_ack(&f, f.first_peer_cseq + 1));
-        f.call.handle_ack(&peer_ack(&f, f.first_peer_cseq - 1));
+        assert!(
+            !f.call.handle_ack(&peer_ack(&f, f.first_peer_cseq + 1)),
+            "{ctx}"
+        );
+        assert!(
+            !f.call.handle_ack(&peer_ack(&f, f.first_peer_cseq - 1)),
+            "{ctx}"
+        );
         // Another dialog.
         let mut other = peer_ack(&f, f.first_peer_cseq);
         let mut h = Headers::new();
@@ -399,7 +407,7 @@ fn an_ack_that_is_not_for_the_reinvite_leaves_the_repeats_going() {
             );
         }
         other.headers = h;
-        f.call.handle_ack(&other);
+        assert!(!f.call.handle_ack(&other), "{ctx}");
         assert_eq!(f.call.poll_retransmit(t0 + T1), Some(ok), "{ctx}");
         assert!(!f.call.may_reinvite(), "{ctx}");
     }
@@ -409,7 +417,7 @@ fn an_ack_that_is_not_for_the_reinvite_leaves_the_repeats_going() {
 fn the_first_invites_ack_arriving_late_does_not_close_the_reinvite() {
     let t0 = Instant::now();
     let (mut f, _, ok) = answered(Side::Callee, t0);
-    f.call.handle_ack(&first_ack());
+    assert!(!f.call.handle_ack(&first_ack()));
     assert_eq!(f.call.poll_retransmit(t0 + T1), Some(ok));
     assert!(!f.call.may_reinvite());
 }

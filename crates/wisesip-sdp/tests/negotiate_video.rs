@@ -11,11 +11,15 @@ fn local() -> LocalAudio {
         port: 40000,
         session_id: 77,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+        crypto: None,
     }
 }
 
 fn video() -> LocalVideo {
-    LocalVideo { port: 40002 }
+    LocalVideo {
+        port: 40002,
+        crypto: None,
+    }
 }
 
 fn sdp(lines: &[&str]) -> SessionDescription {

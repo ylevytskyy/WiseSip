@@ -1,9 +1,13 @@
 //! Video offer/answer (RFC 3264) for H.264 in packetization mode 1 (RFC 6184), beside audio.
 
+use crate::crypto::{
+    AgreedKeys, InlineKey, KeyLines, LocalDtls, OurKeys, accept_keys, answer_keys,
+    asks_for_encryption, remove_keys,
+};
 use crate::negotiate::{
     LocalAudio, NegotiateError, Negotiated, OFFERED_EVENT_PAYLOAD_TYPE, accept_answer,
-    answer_audio_at, answer_direction, audio_line, describe, is_usable_audio, remote_of,
-    set_version,
+    answer_audio_at, answer_direction, audio_line, audio_offer, describe, is_known_profile,
+    is_live_audio, offered_profile, remote_of, set_version,
 };
 use crate::session::{Attribute, Direction, Media, MediaKind, SessionDescription};
 use std::collections::HashMap;
@@ -11,47 +15,76 @@ use std::net::SocketAddr;
 
 const CLOCK_RATE: u32 = 90_000;
 
-/// The RTP profile we speak: plain RTP.
-const PROFILE: &str = "RTP/AVP";
 /// The payload type we offer H.264 on.
 const OFFERED_PAYLOAD_TYPE: u8 = 96;
 /// Our profile and level: Constrained Baseline, level 3.0.
 const PROFILE_LEVEL_ID: &str = "42C01E";
 
 /// Our side of the video stream: where we receive. The address is the audio's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalVideo {
     pub port: u16,
+    /// The key we encrypt this stream with, never the audio's. There is video only when both
+    /// streams have a key or neither has, and it is encrypted only when the audio is. For DTLS the
+    /// audio's side of it counts.
+    pub crypto: Option<InlineKey>,
 }
 
-/// Our offer: the audio stream of [`crate::audio_offer`], then one H.264 video stream.
+/// Our offer: the audio stream of [`crate::audio_offer`], then one H.264 video stream, both
+/// encrypted or both plain. A key for one of them only leaves the video out.
 pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription {
+    if local.crypto.is_some() != video.crypto.is_some() {
+        return audio_offer(local);
+    }
     let formats: Vec<_> = local
         .formats
         .iter()
         .map(|f| (f.payload_type(), *f))
         .collect();
+    let dtls = local.crypto.as_ref().and_then(|c| c.dtls.as_ref());
     let lines = vec![
         audio_line(
             local.port,
             &formats,
             Some(OFFERED_EVENT_PAYLOAD_TYPE),
             Direction::SendRecv,
+            offered_profile(local),
+            local
+                .crypto
+                .as_ref()
+                .map(|c| KeyLines::offered(&c.key, dtls))
+                .as_ref(),
         ),
-        video_line(video.port, OFFERED_PAYLOAD_TYPE, Direction::SendRecv),
+        video_line(
+            video.port,
+            OFFERED_PAYLOAD_TYPE,
+            Direction::SendRecv,
+            offered_profile(local),
+            video
+                .crypto
+                .as_ref()
+                .map(|key| KeyLines::offered(key, dtls))
+                .as_ref(),
+        ),
     ];
     describe(local, lines)
 }
 
-fn video_line(port: u16, payload_type: u8, direction: Direction) -> Media {
+fn video_line(
+    port: u16,
+    payload_type: u8,
+    direction: Direction,
+    profile: &str,
+    keys: Option<&KeyLines>,
+) -> Media {
     let attribute = |name: &str, value: Option<String>| Attribute {
         name: name.to_string(),
         value,
     };
-    Media {
+    let mut media = Media {
         kind: MediaKind::Video,
         port,
-        protocol: PROFILE.to_string(),
+        protocol: profile.to_string(),
         formats: vec![payload_type.to_string()],
         connection: None,
         attributes: vec![
@@ -64,11 +97,15 @@ fn video_line(port: u16, payload_type: u8, direction: Direction) -> Media {
             ),
             attribute(direction.as_str(), None),
         ],
-    }
+    };
+    media
+        .attributes
+        .extend(keys.map(KeyLines::attributes).unwrap_or_default());
+    media
 }
 
 /// The agreed video stream, from our side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoNegotiated {
     /// The payload type number both sides use for H.264.
     pub payload_type: u8,
@@ -78,6 +115,8 @@ pub struct VideoNegotiated {
     pub direction: Direction,
     /// The RFC 6184 packetization mode; always 1, the only one we accept.
     pub packetization_mode: u8,
+    /// The keys of an encrypted stream; `None` means plain RTP was agreed.
+    pub crypto: Option<AgreedKeys>,
 }
 
 /// The agreed streams: audio, and video unless it was declined or is unusable.
@@ -120,17 +159,48 @@ fn answer_at(
     local_direction: Direction,
 ) -> Result<(SessionDescription, CallNegotiated), NegotiateError> {
     let (mut answer, audio) = answer_audio_at(offer, local, local_direction)?;
+    // Both streams are encrypted or neither is (see `call_offer`).
+    let video = video.filter(|video| video.crypto.is_some() == local.crypto.is_some());
     let accepted = video.and_then(|local_video| {
         offer.media.iter().enumerate().find_map(|(index, media)| {
+            // As the audio is, encrypted or plain, and never the other.
+            let ours = local_video
+                .crypto
+                .as_ref()
+                .filter(|_| audio.crypto.is_some())
+                .map(|key| OurKeys {
+                    key,
+                    dtls: local
+                        .crypto
+                        .as_ref()
+                        .and_then(|c| c.dtls)
+                        .map(LocalDtls::for_video),
+                    optional: false,
+                });
             let (payload_type, remote) = usable_video(offer, media)?;
-            Some((index, local_video, media, payload_type, remote))
+            let (line, crypto) = answer_keys(offer, media, ours)?.unzip();
+            Some((
+                index,
+                local_video,
+                media,
+                payload_type,
+                remote,
+                line,
+                crypto,
+            ))
         })
     });
-    let Some((index, local_video, media, payload_type, remote)) = accepted else {
+    let Some((index, local_video, media, payload_type, remote, line, crypto)) = accepted else {
         return Ok((answer, CallNegotiated { audio, video: None }));
     };
     let direction = answer_direction(offer.direction(media), local_direction);
-    answer.media[index] = video_line(local_video.port, payload_type, direction);
+    answer.media[index] = video_line(
+        local_video.port,
+        payload_type,
+        direction,
+        &media.protocol,
+        line.as_ref(),
+    );
     Ok((
         answer,
         CallNegotiated {
@@ -140,6 +210,7 @@ fn answer_at(
                 remote,
                 direction,
                 packetization_mode: 1,
+                crypto,
             }),
         },
     ))
@@ -160,8 +231,13 @@ pub fn accept_call_answer(
         .position(|m| m.kind == MediaKind::Video && m.port != 0)
         .and_then(|index| {
             let media = answer.media.get(index)?;
+            let offered_line = &offer.media[index];
             let (payload_type, remote) = usable_video(answer, media)?;
-            let offered = offer.media[index]
+            let crypto = accept_keys(offered_line, answer, media)?;
+            if crypto.is_some() != audio.crypto.is_some() {
+                return None;
+            }
+            let offered = offered_line
                 .formats
                 .iter()
                 .any(|f| f.parse() == Ok(payload_type));
@@ -170,6 +246,7 @@ pub fn accept_call_answer(
                 remote,
                 direction: answer.direction(media).reversed(),
                 packetization_mode: 1,
+                crypto,
             })
         });
     Ok(CallNegotiated { audio, video })
@@ -181,7 +258,7 @@ pub fn accept_call_answer(
 /// The video line keeps only the agreed type, or is declined with port 0 when the answer
 /// declined it. Every other line is declined. The origin is the offer's.
 pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> SessionDescription {
-    let audio = offer.media.iter().position(is_usable_audio);
+    let audio = offer.media.iter().position(is_live_audio);
     let video = offer
         .media
         .iter()
@@ -193,12 +270,18 @@ pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> Sess
             keep.extend(agreed.audio.event_payload_type);
             Some(keep)
         } else if Some(index) == video {
-            agreed.video.map(|v| vec![v.payload_type])
+            agreed.video.as_ref().map(|v| vec![v.payload_type])
         } else {
             None
         };
         match keep {
-            Some(keep) => keep_payload_types(media, &keep),
+            Some(keep) => {
+                keep_payload_types(media, &keep);
+                // A session that is plain has no use for the key that was offered.
+                if agreed.audio.crypto.is_none() {
+                    remove_keys(media);
+                }
+            }
             // RFC 3264 section 6: a declined stream keeps its place, with port 0.
             None => {
                 media.port = 0;
@@ -226,10 +309,32 @@ fn keep_payload_types(media: &mut Media, keep: &[u8]) {
     });
 }
 
-/// The first payload type of a live plain-RTP video line that carries H.264 we can use, and
-/// where the peer receives it.
+/// Whether `offer` has an encrypted video line that `local` and `video`, our side, could take but
+/// for its keys: none is of a kind we use.
+pub fn has_unusable_video_keys(
+    offer: &SessionDescription,
+    local: &LocalAudio,
+    video: &LocalVideo,
+) -> bool {
+    let (Some(audio), Some(key)) = (&local.crypto, &video.crypto) else {
+        return false;
+    };
+    let ours = OurKeys {
+        key,
+        dtls: audio.dtls.map(LocalDtls::for_video),
+        optional: false,
+    };
+    offer.media.iter().any(|media| {
+        asks_for_encryption(offer, media, audio.dtls.is_some())
+            && usable_video(offer, media).is_some()
+            && answer_keys(offer, media, Some(ours)).is_none()
+    })
+}
+
+/// The first payload type of a live video line that carries H.264 we can use, and where the peer
+/// receives it, whether it is encrypted or not.
 fn usable_video(session: &SessionDescription, media: &Media) -> Option<(u8, SocketAddr)> {
-    if media.kind != MediaKind::Video || media.port == 0 || media.protocol != PROFILE {
+    if media.kind != MediaKind::Video || media.port == 0 || !is_known_profile(media) {
         return None;
     }
     let payload_type = h264_payload_types(media).next()?;

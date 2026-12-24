@@ -33,6 +33,8 @@ class NativeTest {
         const val WS_EVENT_REGISTRATION = 1
         const val WS_EVENT_STOPPED = 3
         const val WS_REG_REGISTERED = 2
+        const val WS_REG_FAILED = 3
+        const val WS_ERR_UNSUPPORTED = 7
         const val WS_EVENT_MESSAGE_SENT = 4
         const val WS_EVENT_MESSAGE_RECEIVED = 6
     }
@@ -45,6 +47,7 @@ class NativeTest {
         val contentType: String = "",
         val body: ByteArray? = null,
         val messageStatus: Int = 0,
+        val regReason: String = "",
     )
 
     /** Keeps what the Core reported; the Core's threads write, the test's thread reads. */
@@ -58,7 +61,7 @@ class NativeTest {
             sipCallId: String, messageId: Long, from: String, displayName: String?, contentType: String,
             body: ByteArray?, date: String?, messageStatus: Int, messageReason: String, safetyNumber: String?,
         ) {
-            seen += Seen(kind, regState, messageId, from, contentType, body, messageStatus)
+            seen += Seen(kind, regState, messageId, from, contentType, body, messageStatus, regReason)
         }
 
         override fun onAudio(callId: Long, samples: ShortArray, sampleRate: Int) = Unit
@@ -359,5 +362,61 @@ class NativeTest {
     fun theBridgeStatusesHaveTheirOwnErrors() {
         assertEquals(PhoneError.Merged, PhoneError.ofStatus(9))
         assertEquals(PhoneError.NotMerged, PhoneError.ofStatus(10))
+    }
+
+    private fun startEncrypted(listener: NativeListener, mediaEncryption: Int, keyExchange: Int): Long =
+        Native.phoneStart(
+            TestServer.a.name, TestServer.a.password, TestServer.host, TestServer.port,
+            transport = 0, playbackRate = 48_000, outboundProxy = null, toneHz = 0, bridge = 0,
+            messageTypes = null, caFile = null, e2eKey = null, e2eState = null,
+            mediaEncryption = mediaEncryption, keyExchange = keyExchange, listener = listener,
+        )
+
+    /** The test server speaks UDP, so an encrypted phone is told that it needs TLS: the setting has arrived. */
+    @Test
+    fun anEncryptedPhoneWithoutTlsFailsItsRegistrationWithTheReason() {
+        for (mediaEncryption in 1..2) {
+            for (keyExchange in 0..1) {
+                val recorder = Recorder()
+                val phone = startEncrypted(recorder, mediaEncryption, keyExchange)
+                try {
+                    await("a failed registration") {
+                        recorder.seen.any { it.kind == WS_EVENT_REGISTRATION && it.regState == WS_REG_FAILED }
+                    }
+                } finally {
+                    assertEquals(WS_OK, Native.phoneStop(phone))
+                }
+                assertEquals(
+                    "media encryption needs SIP over TLS",
+                    recorder.seen.first { it.regState == WS_REG_FAILED }.regReason,
+                )
+            }
+        }
+    }
+
+    /** The two settings are not mixed up: this pair is encryption off, and the other way round it is on. */
+    @Test
+    fun aPhoneWithEncryptionOffRegistersWhateverItsKeyExchangeIs() {
+        val recorder = Recorder()
+        val phone = startEncrypted(recorder, mediaEncryption = 0, keyExchange = 1)
+        try {
+            recorder.awaitRegistered()
+        } finally {
+            assertEquals(WS_OK, Native.phoneStop(phone))
+        }
+    }
+
+    @Test
+    fun anUnknownEncryptionSettingIsRefused() {
+        for ((mediaEncryption, keyExchange) in listOf(3 to 0, 0 to 2)) {
+            val thrown = try {
+                Native.phoneStop(startEncrypted(Recorder(), mediaEncryption, keyExchange))
+                null
+            } catch (e: NativeException) {
+                e
+            }
+            assertNotNull("phoneStart took $mediaEncryption, $keyExchange", thrown)
+            assertEquals(WS_ERR_UNSUPPORTED, thrown!!.status)
+        }
     }
 }

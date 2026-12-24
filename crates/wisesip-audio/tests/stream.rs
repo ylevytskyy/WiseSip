@@ -228,3 +228,25 @@ fn the_first_report_goes_out_after_half_the_interval_and_then_every_five_seconds
     assert!(stream.poll_rtcp(at(7500)).is_some());
     assert_eq!(stream.stats().rtcp_sent, 2);
 }
+
+/// Another source is followed after a few packets, so that a stray one is not; but at once when
+/// the caller knows that the next packet is the far end's.
+#[test]
+fn a_source_that_is_known_to_be_the_far_end_is_followed_at_once() {
+    let t0 = Instant::now();
+    let mut stream = AudioStream::new(config(Law::Mu, 1), t0);
+    let send = |stream: &mut AudioStream, ssrc: u32, count: usize| {
+        let mut far = AudioStream::new(config(Law::Mu, ssrc), t0);
+        for _ in 0..count {
+            let packet = far.send_frame(&[0; FRAME_SAMPLES]);
+            stream.handle_rtp(&packet, t0).unwrap();
+        }
+        (stream.stats().received, stream.stats().dropped)
+    };
+    assert_eq!(send(&mut stream, 2, 3), (3, 0));
+    assert_eq!(send(&mut stream, 3, 1), (3, 1));
+    stream.follow_next_source();
+    assert_eq!(send(&mut stream, 4, 3), (6, 1));
+    // Only the next one.
+    assert_eq!(send(&mut stream, 5, 1), (6, 2));
+}
