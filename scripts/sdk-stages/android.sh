@@ -27,6 +27,7 @@ ANDROID_TELECOM_TESTS=3
 ANDROID_MIN_API=33
 ANDROID_QS_MIN_DECODED=30
 ANDROID_QS_MIN_AUDIO=100
+ANDROID_QS_REGISTER_SECONDS=60
 ANDROID_QS_PACKAGE=org.wisesip.sample
 ANDROID_PUSH_TESTS=1
 ANDROID_PUSH_GATEWAY_PORT=28181
@@ -76,6 +77,18 @@ android_qs_wait() {
   return 1
 }
 
+# android_qs_registered <extension>: within ANDROID_QS_REGISTER_SECONDS the PBX has a contact of the extension (the app logs no
+# line for its registration). The caller clears older contacts before it starts the app.
+android_qs_registered() {
+  local deadline=$((SECONDS + ANDROID_QS_REGISTER_SECONDS)) contacts
+  while (( SECONDS < deadline )); do
+    contacts="$(docker exec "${PBX_CONTAINER:-wisesip-asterisk}" asterisk -rx 'database show registrar/contact' 2>/dev/null || true)"
+    [[ "$contacts" == *"/registrar/contact/$1;@"* ]] && return 0
+    sleep 1
+  done
+  return 1
+}
+
 # android_qs_quit: the app is closed by the Back key, which stops its phone (it unregisters); the log says QUICKSTART_STOPPED.
 android_qs_quit() {
   local adb="$ANDROID_HOME/platform-tools/adb" _
@@ -104,9 +117,15 @@ android_quickstart() {
 
   # An incoming call: 1047 answers by itself; 1045 calls it from the host with the Core's command line.
   run_logged android-quickstart-core cargo build -p wisesip-cli --release || return 1
+  android_push_clear_contacts
   run_logged android-quickstart-second scripts/run-android-quickstart.sh user=1047 password=test1047 server=10.0.2.2 port=5070 \
     synthetic=true auto_answer=true || return 1
-  sleep 3
+  if ! android_qs_registered 1047; then
+    STAGE_REASON="the app did not register as 1047 at the PBX within $ANDROID_QS_REGISTER_SECONDS s (log: .logs/android-quickstart.log)"
+    "$adb" logcat -d -s WiseSipQuickstart:I >.logs/android-quickstart.log 2>&1 || true
+    android_qs_quit
+    return 1
+  fi
   target/release/wisesip call 1047 --duration 30 --user 1045 --password test1045 --domain "${WISESIP_PBX_HOST:-127.0.0.1}" --port 5070 \
     --video-source camera --audio-source tone:440 >.logs/android-quickstart-caller.log 2>&1 &
   caller_pid=$!
@@ -128,7 +147,7 @@ android_push_compose() {
   (cd "$ANDROID_PUSH_DEPLOY" && docker compose "$@")
 }
 
-# android_push_clear_contacts: removes the contacts of 1045 and 1047 at the PBX (what a gateway stopped without a DELETE leaves).
+# android_push_clear_contacts: removes the contacts of 1045 and 1047 at the PBX (what a gateway or a phone stopped without a DELETE leaves).
 android_push_clear_contacts() {
   local pbx="${PBX_CONTAINER:-wisesip-asterisk}" key
   for key in $(docker exec "$pbx" asterisk -rx 'database show registrar/contact' | grep -oE '/registrar/contact/(1045|1047);@[0-9a-f]+'); do
