@@ -4,7 +4,7 @@
 //! loops except through `Phone`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -14,9 +14,9 @@ use std::{
 };
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 use wisesip_core::{
-    Account, AudioFeed, AudioInput, AudioTap, CallEnd, CallId, Client, CommandError, Driver, Phone,
-    PhoneConfig, PhoneEvent, PhoneHandle, PhoneMedia, PhoneState, Transport, UdpTransport,
-    VideoFeed, VideoInput, VideoTap,
+    Account, AudioFeed, AudioInput, AudioTap, CallEnd, CallId, CallState, Client, CommandError,
+    Driver, Phone, PhoneConfig, PhoneEvent, PhoneHandle, PhoneMedia, PhoneState, Transport,
+    UdpTransport, VideoFeed, VideoInput, VideoTap,
 };
 use wisesip_sip::{Method, Request, Response, SipMessage, parse, timers::Timers};
 use wisesip_video::{Camera, Frame, read_counter};
@@ -35,8 +35,13 @@ fn fast_timers() -> Timers {
 
 // ---- the registrar and proxy ---------------------------------------------------------------
 
+type Phones = Arc<Mutex<HashSet<SocketAddr>>>;
+
 struct Proxy {
     addr: SocketAddr,
+    /// The phones started for it, by their addresses. It hears no other: ports are used again, and
+    /// a phone of another test that is still leaving may write to this one.
+    phones: Phones,
     /// While set, the proxy passes nothing on: the far end has vanished.
     deaf: Arc<AtomicBool>,
     /// The user whose later REGISTERs the proxy refuses with 403 (set by `refuse_registers_of`).
@@ -70,6 +75,8 @@ async fn proxy_granting(refuse: bool, expires: Option<u32>) -> Proxy {
     let addr = sock.local_addr().unwrap();
     let deaf = Arc::new(AtomicBool::new(false));
     let is_deaf = deaf.clone();
+    let phones = Phones::default();
+    let known = phones.clone();
     let refused: Arc<Mutex<Option<String>>> = Arc::default();
     let refused_users = refused.clone();
     tokio::spawn(async move {
@@ -77,7 +84,7 @@ async fn proxy_granting(refuse: bool, expires: Option<u32>) -> Proxy {
         let mut buf = vec![0u8; 65535];
         loop {
             let (n, from) = sock.recv_from(&mut buf).await.unwrap();
-            if is_deaf.load(Ordering::SeqCst) {
+            if is_deaf.load(Ordering::SeqCst) || !known.lock().unwrap().contains(&from) {
                 continue;
             }
             let Ok(message) = parse(&buf[..n]) else {
@@ -129,6 +136,7 @@ async fn proxy_granting(refuse: bool, expires: Option<u32>) -> Proxy {
     });
     Proxy {
         addr,
+        phones,
         deaf,
         refused,
     }
@@ -152,6 +160,16 @@ struct Side {
 /// Start a phone for `user` and wait until it is registered.
 async fn side(user: &str, password: &str, proxy: &Proxy) -> Side {
     let mut side = unregistered(user, password, proxy).await;
+    side.until(|e| matches!(e, PhoneEvent::Registered { .. }))
+        .await;
+    side
+}
+
+/// [`side`] for a call that carries pictures, with SIP's own timers. An answer to a re-INVITE waits
+/// for the video to stop or start, which takes as long as the machine needs for a picture; with
+/// the T1 of [`fast_timers`] the other phone gives up on it (64*T1) after 1.28 s instead of 32 s.
+async fn media_side(user: &str, password: &str, proxy: &Proxy) -> Side {
+    let mut side = unregistered_with(user, password, proxy, Timers::default()).await;
     side.until(|e| matches!(e, PhoneEvent::Registered { .. }))
         .await;
     side
@@ -181,6 +199,8 @@ async fn unregistered_answering(
     answer_timeout: Duration,
 ) -> Side {
     let t = UdpTransport::bind(LOOPBACK.parse().unwrap()).await.unwrap();
+    let phone_addr = t.local_addr().unwrap();
+    proxy.phones.lock().unwrap().insert(phone_addr);
     let client = Client::new(Driver::start_with_timers(t, timers));
     let heard: Arc<Mutex<Vec<i16>>> = Arc::default();
     let seen: Arc<Mutex<Vec<Option<u32>>>> = Arc::default();
@@ -434,8 +454,8 @@ async fn video_call(a: &mut Side, b: &mut Side) -> (CallId, CallId) {
 async fn a_video_call_carries_pushed_audio_and_pictures_both_ways_stops_on_hold_restarts_on_resume_delivers_digits_and_ends_on_hang_up()
  {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     // A speaks at +1000 and shows pictures numbered from 5000; B at -2000 and from 9000.
     let _a_out = pump(&a, 1000, 5000);
     let _b_out = pump(&b, -2000, 9000);
@@ -550,7 +570,19 @@ async fn a_video_call_carries_pushed_audio_and_pictures_both_ways_stops_on_hold_
 
     // Digits, then A hangs up.
     a.phone.dtmf(a_call, "123#").unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The digits and the gaps after them take 60 packets of the stream, however long those take to
+    // go out, and arrive before the sound that follows them.
+    let sent = a.phone.snapshot(a_call).await.unwrap().audio_rtp_sent;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while a.phone.snapshot(a_call).await.unwrap().audio_rtp_sent < sent + 60 {
+        assert!(tokio::time::Instant::now() < deadline, "A's sound stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let heard = b.heard_near(1000);
+    wait_for("A's sound after the digits", || {
+        b.heard_near(1000) >= heard + 1600
+    })
+    .await;
     a.phone.hang_up(a_call).unwrap();
     let PhoneEvent::Ended {
         end,
@@ -563,6 +595,7 @@ async fn a_video_call_carries_pushed_audio_and_pictures_both_ways_stops_on_hold_
     assert_eq!(end, CallEnd::LocalHangup);
     assert_eq!(report.dtmf_sent, "123#");
     assert_eq!((report.holds, report.remote_holds), (1, 0), "{report:?}");
+    assert_eq!(report.hold_rtp_sent, 0, "{report:?}");
     let PhoneEvent::Ended {
         end,
         report: Some(report),
@@ -574,6 +607,7 @@ async fn a_video_call_carries_pushed_audio_and_pictures_both_ways_stops_on_hold_
     assert_eq!(end, CallEnd::RemoteHangup);
     assert_eq!(report.dtmf_received, "123#");
     assert_eq!((report.holds, report.remote_holds), (0, 1), "{report:?}");
+    assert_eq!(report.remote_hold_rtp_sent, 0, "{report:?}");
     assert!(report.video.is_some(), "{report:?}");
     // No call any more: nothing to count.
     assert_eq!(
@@ -704,8 +738,8 @@ async fn a_second_caller_gets_486_while_the_callee_is_in_a_call_and_that_call_go
 #[tokio::test]
 async fn after_a_call_ends_the_same_phones_call_again_the_other_way_without_registering_again() {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     let _a_out = pump(&a, 1000, 5000);
     let _b_out = pump(&b, -2000, 9000);
 
@@ -838,6 +872,7 @@ async fn a_stop_while_the_registrar_is_silent_stops_at_once_without_waiting_for_
     let silent = UdpSocket::bind(LOOPBACK).await.unwrap();
     let proxy = Proxy {
         addr: silent.local_addr().unwrap(),
+        phones: Phones::default(),
         deaf: Arc::default(),
         refused: Arc::default(),
     };
@@ -885,8 +920,8 @@ async fn a_snapshot_with_no_call_answers_none_and_a_stop_unregisters_and_ends_wi
 #[tokio::test]
 async fn a_stop_in_a_call_hangs_it_up_and_both_report_ended_before_the_phone_stops() {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     video_call(&mut a, &mut b).await;
 
     a.phone.stop();
@@ -929,8 +964,8 @@ async fn dropping_every_handle_stops_the_phone() {
 #[tokio::test]
 async fn inputs_set_before_a_call_send_a_tone_and_the_synthetic_camera_instead_of_the_feeds() {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     // A's feeds hold something else than what its inputs now say.
     let _a_out = pump(&a, 20_000, 5000);
     a.phone
@@ -1157,8 +1192,8 @@ async fn a_call_ends_as_declined_cancelled_or_not_reached_and_the_other_side_as_
 #[tokio::test]
 async fn commands_that_do_not_fit_are_refused_with_the_reason_and_those_that_fit_are_taken() {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     assert_eq!(
         a.phone.answer(CallId(7), true),
         Err(CommandError::NoSuchCall)
@@ -1193,8 +1228,8 @@ async fn ends_within(side: &mut Side, within: Duration) -> PhoneEvent {
 async fn a_registration_lost_in_an_answered_call_ends_it_as_registration_lost_and_the_other_side_hangs_up_too()
  {
     let proxy = proxy_granting(false, Some(2)).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     let _a_media = pump(&a, 1000, 5000);
     let _b_media = pump(&b, -2000, 9000);
     video_call(&mut a, &mut b).await;
@@ -1259,8 +1294,8 @@ fn the_end(side: &Side) -> CallEnd {
 #[tokio::test]
 async fn a_stop_in_an_answered_call_ends_it_as_phone_stopped_and_the_other_side_as_remote_hangup() {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     let _a_media = pump(&a, 1000, 5000);
     let _b_media = pump(&b, -2000, 9000);
     video_call(&mut a, &mut b).await;
@@ -1279,8 +1314,8 @@ async fn a_stop_in_an_answered_call_ends_it_as_phone_stopped_and_the_other_side_
 #[tokio::test]
 async fn a_stop_of_both_phones_of_a_call_at_once_ends_both_calls_at_once() {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     let _a_media = pump(&a, 1000, 5000);
     let _b_media = pump(&b, -2000, 9000);
     video_call(&mut a, &mut b).await;
@@ -1374,8 +1409,8 @@ async fn a_dial_while_the_phone_unregisters_is_refused_or_ends_before_stopped_an
 /// proxy hears again the first hold goes through and the call stays up.
 async fn a_second_hold_while_the_first_is_in_flight(caller_holds: bool) {
     let proxy = proxy(false).await;
-    let mut a = side("1001", "secret", &proxy).await;
-    let mut b = side("1002", "secret", &proxy).await;
+    let mut a = media_side("1001", "secret", &proxy).await;
+    let mut b = media_side("1002", "secret", &proxy).await;
     let (a_call, b_call) = video_call(&mut a, &mut b).await;
     let (holder, call) = if caller_holds {
         (&mut a, a_call)
@@ -1729,6 +1764,7 @@ async fn a_phone_whose_registrar_never_answers_reports_registration_failed_witho
     let silent = UdpSocket::bind(LOOPBACK).await.unwrap();
     let proxy = Proxy {
         addr: silent.local_addr().unwrap(),
+        phones: Phones::default(),
         deaf: Arc::default(),
         refused: Arc::default(),
     };
@@ -1851,6 +1887,7 @@ async fn two_phones_that_dial_each_other_at_the_same_moment_twenty_times_end_eve
     let proxy = proxy(false).await;
     let mut a = side("1001", "secret", &proxy).await;
     let mut b = side("1002", "secret", &proxy).await;
+    let mut crossed = 0;
     for round in 0..20 {
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let dial = |phone: PhoneHandle, target: &'static str| {
@@ -1862,7 +1899,23 @@ async fn two_phones_that_dial_each_other_at_the_same_moment_twenty_times_end_eve
         };
         let (from_a, from_b) = (dial(a.phone.clone(), "1002"), dial(b.phone.clone(), "1001"));
         let (from_a, from_b) = (from_a.join().unwrap(), from_b.join().unwrap());
-        assert!(from_a.is_ok() && from_b.is_ok(), "round {round}");
+        // One of the threads may come so late that the other phone's call rings here already, and
+        // then the dial is refused. One dial is always taken.
+        assert!(
+            from_a.is_ok() || from_b.is_ok(),
+            "round {round}: {from_a:?}, {from_b:?}"
+        );
+        for (phone, dialled) in [(&a.phone, from_a), (&b.phone, from_b)] {
+            if let Err(refused) = dialled {
+                let calls = phone.state().calls;
+                assert_eq!(refused, CommandError::Busy, "round {round}");
+                assert!(
+                    calls.iter().any(|c| c.state == CallState::Incoming),
+                    "round {round}: {calls:?}"
+                );
+            }
+        }
+        crossed += u32::from(from_a.is_ok() && from_b.is_ok());
 
         // Let the calls settle, then end whatever is still up, on either side.
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1876,6 +1929,8 @@ async fn two_phones_that_dial_each_other_at_the_same_moment_twenty_times_end_eve
         })
         .await;
     }
+
+    assert!(crossed > 0, "no two dials were taken at once");
 
     // What the rounds said is read now; then both phones make a normal call.
     for side in [&mut a, &mut b] {
@@ -1914,6 +1969,8 @@ const LATE_ANSWER: &str = "v=0\r\no=- 9 9 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 12
 struct LateFar {
     addr: SocketAddr,
     sock: Arc<UdpSocket>,
+    /// Those it hears, as [`Proxy::phones`].
+    phones: Phones,
     /// Whoever registered: where the far end's responses go.
     party: Arc<Mutex<Option<SocketAddr>>>,
     seen: Arc<Mutex<Vec<Request>>>,
@@ -1924,14 +1981,18 @@ async fn late_far(answers_cancel: bool) -> LateFar {
     let far = LateFar {
         addr: sock.local_addr().unwrap(),
         sock: sock.clone(),
+        phones: Phones::default(),
         party: Arc::default(),
         seen: Arc::default(),
     };
-    let (party, seen) = (far.party.clone(), far.seen.clone());
+    let (known, party, seen) = (far.phones.clone(), far.party.clone(), far.seen.clone());
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         loop {
             let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            if !known.lock().unwrap().contains(&from) {
+                continue;
+            }
             let Ok(SipMessage::Request(req)) = parse(&buf[..n]) else {
                 continue;
             };
@@ -1973,6 +2034,7 @@ impl LateFar {
     fn as_proxy(&self) -> Proxy {
         Proxy {
             addr: self.addr,
+            phones: self.phones.clone(),
             deaf: Arc::default(),
             refused: Arc::default(),
         }
@@ -2040,11 +2102,27 @@ impl LateFar {
     }
 }
 
+/// A phone of another test, whose proxy had the port `to` before, registers there and calls.
+async fn a_stranger_calls(to: SocketAddr) {
+    let stranger = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let from = stranger.local_addr().unwrap();
+    for method in [Method::Register, Method::Invite, Method::Bye] {
+        let request = format!(
+            "{method} sip:1002@{to} SIP/2.0\r\nVia: SIP/2.0/UDP {from};branch=z9hG4bK{method}\r\n\
+             Max-Forwards: 70\r\nFrom: <sip:1001@{to}>;tag=stranger\r\nTo: <sip:1002@{to}>\r\n\
+             Call-ID: stranger\r\nCSeq: 1 {method}\r\nContact: <sip:1001@{from}>\r\n\
+             Content-Length: 0\r\n\r\n"
+        );
+        stranger.send_to(request.as_bytes(), to).await.unwrap();
+    }
+}
+
 /// A phone that dials the far end and hangs up before the far end has said anything. The call
 /// ends for the caller after about two seconds. With the timers of RFC 3261 the INVITE's
 /// transaction outlives that by far.
 async fn a_call_hung_up_before_any_response() -> (LateFar, Side) {
     let far = late_far(true).await;
+    a_stranger_calls(far.addr).await;
     let mut a = unregistered_with("1001", "secret", &far.as_proxy(), Timers::default()).await;
     a.until(|e| matches!(e, PhoneEvent::Registered { .. }))
         .await;

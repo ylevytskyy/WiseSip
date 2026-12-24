@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     sync::{
         Arc,
@@ -33,12 +34,18 @@ fn fast_timers() -> Timers {
     }
 }
 
-/// The far end: registrar and caller in one socket. It answers REGISTER and BYE with 200 and
-/// records everything; the test sends the calls.
+/// How late the far end answers a BYE and acknowledges a 200: after T1 (20 ms here), as a loaded one
+/// does, so that the listener has sent it again by then, as it must over UDP (RFC 3261 sections
+/// 17.1.2.2 and 13.3.1.4).
+const LATE: Duration = Duration::from_millis(30);
+
+/// The far end: registrar and caller in one socket. It answers REGISTER and BYE with 200, the BYE
+/// [`LATE`], and records everything; the test sends the calls.
 struct Pbx {
     sock: Arc<UdpSocket>,
     addr: SocketAddr,
-    /// Where the listener registered from.
+    /// The listener made for it. It hears no other: ports are used again, and a phone of another
+    /// test that is still leaving may write to this one.
     listener: Arc<Mutex<Option<SocketAddr>>>,
     requests: Arc<Mutex<Vec<Request>>>,
     responses: Arc<Mutex<Vec<(Instant, Response)>>>,
@@ -69,12 +76,15 @@ async fn pbx_leasing(lease: Option<u32>) -> Pbx {
         let mut buf = vec![0u8; 65535];
         loop {
             let (n, from) = s.recv_from(&mut buf).await.unwrap();
+            if *l.lock().await != Some(from) {
+                // Shown when the test fails.
+                let text = String::from_utf8_lossy(&buf[..n]);
+                println!("a stranger, {from}: {}", text.escape_debug());
+                continue;
+            }
             match parse(&buf[..n]) {
                 Ok(SipMessage::Request(req)) => {
                     rq.lock().await.push(req.clone());
-                    if req.method == Method::Register {
-                        *l.lock().await = Some(from);
-                    }
                     let muted = req.method == Method::Register && mute.load(Ordering::SeqCst);
                     if matches!(req.method, Method::Register | Method::Bye) && !muted {
                         let mut ok = Response::for_request(&req, 200, "OK");
@@ -84,6 +94,9 @@ async fn pbx_leasing(lease: Option<u32>) -> Pbx {
                                 ok.headers.push("Expires", secs.to_string());
                             }
                             _ => ok.headers.push("Expires", asked.min("300")),
+                        }
+                        if req.method == Method::Bye {
+                            tokio::time::sleep(LATE).await;
                         }
                         s.send_to(&SipMessage::Response(ok).to_bytes(), from)
                             .await
@@ -149,7 +162,7 @@ impl Pbx {
     }
 
     async fn send(&self, bytes: &[u8]) {
-        let to = self.listener.lock().await.expect("the listener registered");
+        let to = self.listener.lock().await.expect("a listener");
         self.sock.send_to(bytes, to).await.unwrap();
     }
 
@@ -171,7 +184,19 @@ impl Pbx {
         panic!("no {status} for {call} within 2 s");
     }
 
-    async fn statuses(&self, call: &str) -> Vec<u16> {
+    /// Wait until `status` is among the responses to `call` after the first `before`.
+    async fn wait_for_more(&self, call: &str, status: u16, before: usize) {
+        for _ in 0..400 {
+            if self.datagrams(call).await[before..].contains(&status) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no other {status} for {call} within 2 s");
+    }
+
+    /// The status of every datagram with a response to `call`, the repeated ones too.
+    async fn datagrams(&self, call: &str) -> Vec<u16> {
         let all = self.responses.lock().await;
         all.iter()
             .filter(|(_, r)| r.headers.call_id() == Some(call))
@@ -179,10 +204,63 @@ impl Pbx {
             .collect()
     }
 
-    async fn requests_of(&self, method: Method) -> Vec<Request> {
-        let all = self.requests.lock().await;
-        all.iter().filter(|r| r.method == method).cloned().collect()
+    /// The statuses of the responses to `call`, a final one once: to an INVITE it is sent again
+    /// until its ACK arrives, and that is not another response.
+    async fn statuses(&self, call: &str) -> Vec<u16> {
+        let mut seen = HashSet::new();
+        let all = self.responses.lock().await;
+        all.iter()
+            .filter(|(_, r)| r.headers.call_id() == Some(call))
+            .filter(|(_, r)| {
+                let new = seen.insert((r.status, r.headers.get("CSeq").map(str::to_string)));
+                new || r.status < 200
+            })
+            .map(|(_, r)| r.status)
+            .collect()
     }
+
+    /// Wait until no response to `call` has come for longer than the longest pause between two
+    /// copies of one (T2, 80 ms): nothing is being sent again.
+    async fn until_quiet(&self, call: &str) {
+        let mut had = self.datagrams(call).await.len();
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let has = self.datagrams(call).await.len();
+            if has == had {
+                return;
+            }
+            had = has;
+        }
+    }
+
+    /// The requests of `method`, each once: a retransmission (the same top Via branch) is not
+    /// another. All of them have been answered, and the client has taken the answers.
+    async fn requests_of(&self, method: Method) -> Vec<Request> {
+        let mut seen = HashSet::new();
+        let mut all = self.requests.lock().await.clone();
+        all.retain(|r| r.method == method);
+        assert_answer_taken(&all);
+        all.retain(|r| seen.insert(top_branch(r)));
+        all
+    }
+}
+
+/// A client may send a request again until it has read the answer, but no more often than this: one
+/// that never takes the answer sends it about 17 times (at T1, 3*T1, 7*T1, then every T2 up to
+/// 64*T1).
+const COPIES: usize = 14;
+
+fn assert_answer_taken(copies: &[Request]) {
+    for request in copies {
+        let branch = top_branch(request);
+        let sent = copies.iter().filter(|r| top_branch(r) == branch).count();
+        assert!(sent <= COPIES, "sent {sent} times: {request:?}");
+    }
+}
+
+fn top_branch(request: &Request) -> Option<String> {
+    let vias = request.headers.via().ok()?;
+    vias.first()?.branch().map(str::to_string)
 }
 
 fn to_tag(r: &Response) -> String {
@@ -213,6 +291,7 @@ async fn listen_ringing(
     answer_after: Duration,
 ) -> Listener {
     let t = UdpTransport::bind(LOOPBACK.parse().unwrap()).await.unwrap();
+    *pbx.listener.lock().await = Some(t.local_addr().unwrap());
     let client = Client::new(Driver::start_with_timers(t, fast_timers()));
     let account = Account {
         outbound_proxy: None,
@@ -306,10 +385,11 @@ async fn an_incoming_call_is_answered_and_ends_when_the_caller_hangs_up() {
     let tag = to_tag(&ok);
     assert_eq!(to_tag(&pbx.wait_for("c1", 180).await), tag);
 
+    tokio::time::sleep(LATE).await;
     pbx.send(&pbx.request(Method::Ack, "c1", 1, Some(&tag), ""))
         .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    // Acknowledged: the 200 is not repeated any more.
+    // Acknowledged: the 200 is not repeated any more. (If it were, the call would end as `NoAck`.)
+    pbx.until_quiet("c1").await;
     assert_eq!(pbx.statuses("c1").await, [100, 180, 200]);
     pbx.send(&pbx.request(Method::Bye, "c1", 2, Some(&tag), ""))
         .await;
@@ -426,19 +506,17 @@ async fn the_invite_arriving_again_after_the_answer_gets_the_200_not_a_second_ca
     pbx.send(&invite).await;
     let ok = pbx.wait_for("c1", 200).await;
     let tag = to_tag(&ok);
+    tokio::time::sleep(LATE).await;
     pbx.send(&pbx.request(Method::Ack, "c1", 1, Some(&tag), ""))
         .await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    pbx.until_quiet("c1").await;
+    let before = pbx.datagrams("c1").await.len();
     // The INVITE transaction ended with the 200, so this starts a new one.
     pbx.send(&invite).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let statuses = pbx.statuses("c1").await;
-    assert!(!statuses.contains(&486), "{statuses:?}");
-    assert_eq!(
-        statuses.iter().filter(|s| **s == 200).count(),
-        2,
-        "{statuses:?}"
-    );
+    pbx.wait_for_more("c1", 200, before).await;
+    pbx.until_quiet("c1").await;
+    let again = pbx.datagrams("c1").await.split_off(before);
+    assert_eq!(again, [100, 200]);
 
     pbx.send(&pbx.request(Method::Bye, "c1", 2, Some(&tag), ""))
         .await;
@@ -479,6 +557,20 @@ async fn stopping_during_a_call_hangs_up_first() {
     assert_eq!(byes[0].headers.get("CSeq"), Some("1 BYE"));
 }
 
+/// A phone of another test, whose proxy had this port, hangs up.
+async fn a_stranger_hangs_up(to: SocketAddr) {
+    let stranger = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let from = stranger.local_addr().unwrap();
+    let bye = format!(
+        "BYE sip:1001@{to} SIP/2.0\r\nVia: SIP/2.0/UDP {from};branch=z9hG4bKstranger\r\n\
+         Max-Forwards: 70\r\nFrom: <sip:1002@{to}>;tag=stranger\r\nTo: <sip:1001@{to}>;tag=1\r\n\
+         Call-ID: stranger\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+    );
+    stranger.send_to(bye.as_bytes(), to).await.unwrap();
+    // It has been read by then, as the client's own.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
 #[tokio::test]
 async fn a_lost_registration_ends_the_call_of_a_scripted_listener_with_a_bye() {
     let pbx = pbx_leasing(Some(2)).await;
@@ -502,8 +594,9 @@ async fn a_lost_registration_ends_the_call_of_a_scripted_listener_with_a_bye() {
         "{result:?}"
     );
     let steps: Vec<ListenProgress> = std::iter::from_fn(|| progress.try_recv().ok()).collect();
+    a_stranger_hangs_up(pbx.addr).await;
     let byes = pbx.requests_of(Method::Bye).await;
-    assert_eq!(byes.len(), 1, "a BYE for the call that was up: {steps:?}");
+    assert_eq!(byes.len(), 1, "a BYE for the call that was up: {byes:?}");
     assert_eq!(byes[0].headers.call_id(), Some("c1"));
     assert_eq!(reasons(&steps), [EndReason::LocalBye]);
 }
@@ -518,6 +611,7 @@ async fn a_bye_that_matches_the_early_dialog_of_a_call_that_rings_ends_it_with_2
     pbx.send(&pbx.request(Method::Bye, "c1", 2, Some(&tag), ""))
         .await;
     // The BYE's 200, and the INVITE's 487 (not a 481 and a call that goes on ringing).
+    pbx.wait_for("c1", 487).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let statuses = pbx.statuses("c1").await;
     assert_eq!(statuses, [100, 180, 200, 487], "{statuses:?}");
@@ -550,6 +644,7 @@ async fn an_idle_listener_answers_a_request_for_a_dialog_it_has_not_with_481() {
         .await;
     pbx.send(&pbx.request(Method::Bye, "dead2", 4, Some("gone"), ""))
         .await;
+    pbx.wait_for("dead", 481).await;
     pbx.wait_for("dead2", 481).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Without an ACK for a final response to the INVITE it is sent again: only its status counts.

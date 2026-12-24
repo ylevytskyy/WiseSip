@@ -5,6 +5,7 @@
 use bytes::Bytes;
 use std::{
     cell::RefCell,
+    collections::HashSet,
     future::Future,
     io,
     net::SocketAddr,
@@ -59,23 +60,43 @@ pub struct FakeSrtp {
     pub sessions: Mutex<Vec<u8>>,
     /// Each session that went on from another: the first bytes of both keys, as `1>3`.
     pub rekeyed: Arc<Mutex<Vec<String>>>,
+    /// Every packet that a session was given to open, authentic or not.
+    read: Arc<Mutex<HashSet<Vec<u8>>>>,
+}
+impl FakeSrtp {
+    /// Wait until the client has read `packet`, and so those that came to the same socket before
+    /// it. A thread that has read a packet is done with it before it does anything else.
+    pub async fn has_read(&self, packet: &[u8]) {
+        let read = async {
+            while !self.read.lock().unwrap().contains(packet) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let read = within(Duration::from_secs(10), read).await;
+        read.expect("the client does not read a packet");
+    }
 }
 /// Keys 1 and 2 as `base64` prints them.
 pub const OUR_KEYS: [&str; 2] = [
     "AQEBAQEBAQEBAQEBAQEBAWVlZWVlZWVlZWVlZWVl",
     "AgICAgICAgICAgICAgICAmZmZmZmZmZmZmZmZmZm",
 ];
-pub struct Tagging([u8; TAG], Arc<Mutex<Vec<String>>>);
+pub struct Tagging {
+    tag: [u8; TAG],
+    rekeyed: Arc<Mutex<Vec<String>>>,
+    read: Arc<Mutex<HashSet<Vec<u8>>>>,
+}
 pub const TAG: usize = 10;
 impl Tagging {
     fn seal(&self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
         MEANWHILE.with_borrow_mut(|meanwhile| meanwhile());
-        packet.extend(self.0);
+        packet.extend(self.tag);
         Ok(())
     }
     fn open(&self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
+        self.read.lock().unwrap().insert(packet.clone());
         let end = packet.len().saturating_sub(TAG);
-        if packet[end..] != self.0 {
+        if packet[end..] != self.tag {
             return Err(SrtpError::AuthFailed);
         }
         packet.truncate(end);
@@ -85,10 +106,11 @@ impl Tagging {
 impl SrtpProvider for FakeSrtp {
     fn session(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
         self.sessions.lock().unwrap().push(keys.master_key[0]);
-        Box::new(Tagging(
-            keys.master_key[..TAG].try_into().unwrap(),
-            self.rekeyed.clone(),
-        ))
+        Box::new(Tagging {
+            tag: keys.master_key[..TAG].try_into().unwrap(),
+            rekeyed: self.rekeyed.clone(),
+            read: self.read.clone(),
+        })
     }
     fn generate_keys(&self, suite: SrtpSuite) -> io::Result<SrtpKeys> {
         let n = self.keys.fetch_add(1, Ordering::SeqCst) + 1;
@@ -101,12 +123,13 @@ impl SrtpProvider for FakeSrtp {
 }
 impl SrtpSession for Tagging {
     fn rekeyed(&self, keys: &SrtpKeys) -> Box<dyn SrtpSession> {
-        let step = format!("{}>{}", self.0[0], keys.master_key[0]);
-        self.1.lock().unwrap().push(step);
-        Box::new(Tagging(
-            keys.master_key[..TAG].try_into().unwrap(),
-            self.1.clone(),
-        ))
+        let step = format!("{}>{}", self.tag[0], keys.master_key[0]);
+        self.rekeyed.lock().unwrap().push(step);
+        Box::new(Tagging {
+            tag: keys.master_key[..TAG].try_into().unwrap(),
+            rekeyed: self.rekeyed.clone(),
+            read: self.read.clone(),
+        })
     }
     fn protect_rtp(&mut self, packet: &mut Vec<u8>) -> Result<(), SrtpError> {
         self.seal(packet)

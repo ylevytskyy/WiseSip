@@ -1117,6 +1117,9 @@ mod tests {
         let driver = Driver::start(UdpTransport::bind(loopback).await.unwrap());
         let mut incoming = driver.incoming();
         let far = tokio::net::UdpSocket::bind(loopback).await.unwrap();
+        // It hears the driver only: a phone of another test, still leaving, may send to this port,
+        // which was that of its proxy.
+        far.connect(driver.local_addr()).await.unwrap();
         let config = CallConfig {
             user: "1001".into(),
             password: "pw".into(),
@@ -1140,10 +1143,18 @@ mod tests {
             ok.headers.get("To").unwrap(),
             invite.headers.get("From").unwrap(),
         );
-        far.send_to(bye.as_bytes(), driver.local_addr())
-            .await
-            .unwrap();
-        let Some(Incoming::Request { request, tx, .. }) = incoming.recv().await else {
+        // Again every T1 until it has come, as a client does: a datagram can be lost.
+        let taken = async {
+            loop {
+                far.send(bye.as_bytes()).await.unwrap();
+                let come = tokio::time::timeout(Duration::from_millis(500), incoming.recv());
+                if let Ok(come) = come.await {
+                    return come;
+                }
+            }
+        };
+        let taken = tokio::time::timeout(Duration::from_secs(10), taken).await;
+        let Ok(Some(Incoming::Request { request, tx, .. })) = taken else {
             panic!("no request");
         };
         // It sends nothing, so it waits for no gate.
@@ -1182,12 +1193,15 @@ mod tests {
             let served = reoffers.serve(&mut call, &request, &tx, &media, None);
             runtime.block_on(served).ended
         });
+        let stray = tokio::net::UdpSocket::bind(loopback).await.unwrap();
+        let far_addr = far.local_addr().unwrap();
+        stray.send_to(b"stray", far_addr).await.unwrap();
         let mut buf = [0u8; 2048];
-        let early = tokio::time::timeout(Duration::from_millis(300), far.recv_from(&mut buf));
+        let early = tokio::time::timeout(Duration::from_millis(300), far.recv(&mut buf));
         assert!(early.await.is_err(), "answered too early");
         drop(release);
-        let answer = tokio::time::timeout(Duration::from_secs(5), far.recv_from(&mut buf));
-        let (n, _) = answer.await.expect("an answer").unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), far.recv(&mut buf));
+        let n = answer.await.expect("an answer").unwrap();
         assert!(buf[..n].starts_with(b"SIP/2.0 200 "));
         holding.join().unwrap();
         assert!(serving.join().unwrap(), "the call has ended");

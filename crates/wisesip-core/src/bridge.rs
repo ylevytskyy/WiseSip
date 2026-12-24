@@ -1384,14 +1384,32 @@ mod tests {
         });
         let bridge = Bridge::new(speaker);
         let clock = bridge.start_clock();
-        std::thread::sleep(Duration::from_secs(3));
+        // How long the machine holds up a thread that wants to run as often: the clock's excuse.
+        let (start, mut held_up, mut last) = (Instant::now(), Duration::ZERO, Instant::now());
+        while start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(TICK);
+            held_up += last.elapsed().saturating_sub(TICK * 2);
+            last = Instant::now();
+        }
         drop(clock);
         let calls = locked(&calls);
         let took = *calls.last().unwrap() - calls[0];
-        let due = took.as_millis() as usize / 20 + 1;
+        // The machine may hold the thread for longer than the clock makes up for (two ticks): those
+        // ticks are skipped, and not missing.
+        let made_up = TICK * (1 + CATCH_UP);
+        let skipped: Duration = calls
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).saturating_sub(made_up))
+            .sum();
+        // A clock that stalls by itself for 250 ms each second skips 380 ms here.
+        assert!(
+            skipped <= TICK * 10 + held_up * 3,
+            "{skipped:?} skipped, and the machine held up another thread for {held_up:?}"
+        );
+        let due = (took - skipped).as_millis() as usize / 20 + 1;
         assert!(
             calls.len() + 5 >= due,
-            "{} ticks in {took:?}, {due} were due",
+            "{} ticks in {took:?} with {skipped:?} skipped, {due} were due",
             calls.len()
         );
     }
@@ -1495,49 +1513,90 @@ mod tests {
         assert_eq!(drain(&leg.feed, 2), vec![0; 2 * FRAME_SAMPLES]);
     }
 
+    /// Run `one` and `other` at the same time: as often as `rounds` begins with, and on for 5 s or
+    /// up to its end; `after` each time when both are over. `one` starts at another moment of `other` each time, all through it.
+    /// They wait for each other asleep, but for the last moment before the start: a thread that spins until
+    /// another has done something keeps it from doing it on a busy machine.
+    fn race(
+        rounds: std::ops::Range<u32>,
+        mut one: impl FnMut(u32),
+        other: impl Fn() + Sync,
+        mut after: impl FnMut(),
+    ) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // When one side panics its end is dropped, and the other does not wait for ever.
+        let (start, started) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel();
+        // The round that `other` is awake for: how long it takes to wake is not left to chance.
+        let awake = AtomicU32::new(u32::MAX);
+        // How long `other` takes when nothing holds it up.
+        let alone = (0..20).map(|_| {
+            let begun = Instant::now();
+            other();
+            let took = begun.elapsed();
+            one(0);
+            after();
+            took
+        });
+        let alone = alone.min().unwrap();
+        std::thread::scope(|scope| {
+            let (other, up) = (&other, &awake);
+            scope.spawn(move || {
+                while let Ok(round) = started.recv() {
+                    up.store(round, Ordering::SeqCst);
+                    other();
+                    end.send(()).unwrap();
+                }
+            });
+            // Dropped before the scope waits for the other thread.
+            let start = start;
+            let until = Instant::now() + Duration::from_secs(5);
+            for round in
+                (0..rounds.end).take_while(|round| *round < rounds.start || Instant::now() < until)
+            {
+                start.send(round).unwrap();
+                let spin = |limit: Duration, over: &dyn Fn() -> bool| {
+                    let begun = Instant::now();
+                    while !over() && begun.elapsed() < limit {
+                        std::hint::spin_loop();
+                    }
+                };
+                let up = || awake.load(Ordering::SeqCst) == round;
+                spin(Duration::from_micros(200), &up);
+                spin(alone * (round % 64) / 64, &|| false);
+                one(round);
+                ended.recv().unwrap();
+                after();
+            }
+        });
+    }
+
     /// A tick that runs while the hold is accepted must not send the microphone after it.
     #[test]
     fn no_tick_sends_the_microphone_after_a_hold_was_accepted() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let bridge = Bridge::new(Arc::new(|_: &Frame| {}));
         // A tick serves these legs first: a hold can come between its look at the modes and
         // what it sends to the leg.
         let _others: Vec<BridgeLeg> = (0..32).map(|_| bridge.add_leg()).collect();
         let leg = bridge.add_leg();
         bridge.call_active(leg.id);
-        let running = Arc::new(AtomicBool::new(true));
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let ticking = {
-            let (bridge, running, ticks) = (bridge.clone(), running.clone(), ticks.clone());
-            std::thread::spawn(move || {
-                while running.load(Ordering::SeqCst) {
-                    bridge.microphone().push(&[500; FRAME_SAMPLES]);
-                    bridge.tick();
-                    ticks.fetch_add(1, Ordering::SeqCst);
-                }
-            })
-        };
-        let mut leaked = 0;
-        for _ in 0..5_000 {
+        let ready = || {
             bridge.focus(leg.id).unwrap();
-            std::thread::yield_now();
-            bridge.hold(leg.id).unwrap();
-            // Until the tick that ran during the hold is over, and once more after it.
-            let before = ticks.load(Ordering::SeqCst);
-            loop {
-                let over = ticks.load(Ordering::SeqCst) > before;
+            bridge.microphone().push(&[500; FRAME_SAMPLES]);
+        };
+        ready();
+        let mut leaked = 0;
+        race(
+            10_000..40_000,
+            |_| drop(bridge.hold(leg.id).unwrap()),
+            || bridge.tick(),
+            || {
                 while leg.feed.queued() > 0 {
-                    if leg.feed.next_frame().iter().any(|s| *s != 0) {
-                        leaked += 1;
-                    }
+                    leaked += usize::from(leg.feed.next_frame().iter().any(|s| *s != 0));
                 }
-                if over {
-                    break;
-                }
-            }
-        }
-        running.store(false, Ordering::SeqCst);
-        ticking.join().unwrap();
+                ready();
+            },
+        );
         assert_eq!(leaked, 0, "frames of the microphone sent after a hold");
     }
 
@@ -1939,6 +1998,10 @@ mod tests {
             phone::{AudioInput, Phone, PhoneConfig, PhoneMedia, VideoInput},
             transport::UdpTransport,
         };
+        use std::{
+            net::{SocketAddr, UdpSocket},
+            sync::atomic::{AtomicBool, Ordering},
+        };
         use tokio::sync::mpsc::UnboundedReceiver;
         use wisesip_sip::timers::Timers;
         use wisesip_testproxy::TestProxy;
@@ -2170,10 +2233,25 @@ mod tests {
         /// Between X and the proxy. It can catch the next re-INVITE of X, with its repeats, until
         /// it is told what becomes of it; everything else is handed on. With `x_refreshes` the
         /// INVITE that comes to X names X, the listener, as the one that refreshes.
-        struct Relay {
-            port: u16,
-            state: Arc<Mutex<Catch>>,
-            stop: Arc<std::sync::atomic::AtomicBool>,
+        struct Relay(Arc<Wires>);
+
+        /// What the relay and its two threads share.
+        struct Wires {
+            /// Where X sends to, and where the proxy does.
+            near: UdpSocket,
+            far: UdpSocket,
+            proxy: SocketAddr,
+            state: Mutex<Catch>,
+            client: Mutex<Option<SocketAddr>>,
+            stop: AtomicBool,
+        }
+
+        impl std::ops::Deref for Relay {
+            type Target = Wires;
+
+            fn deref(&self) -> &Wires {
+                &self.0
+            }
         }
 
         #[derive(Default)]
@@ -2204,110 +2282,128 @@ mod tests {
         impl Relay {
             /// X is `user`. Only its messages are taken from its side: one for a phone of
             /// another test, which had this port before, would make that phone X.
+            ///
+            /// Each side has a thread that sleeps until something comes. Dozens of these run at
+            /// once: when they looked every few ms, they kept the phones from running.
             fn start(proxy: &TestProxy, x_refreshes: bool, user: &str) -> Relay {
-                use std::net::{SocketAddr, UdpSocket};
-                use std::sync::atomic::Ordering;
-                let to = proxy.addr();
-                let user = user.to_string();
-                let socket = || {
-                    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-                    let timeout = Some(Duration::from_millis(5));
-                    socket.set_read_timeout(timeout).unwrap();
-                    socket
-                };
-                let (near, far) = (socket(), socket());
-                let port = near.local_addr().unwrap().port();
-                let state: Arc<Mutex<Catch>> = Arc::default();
-                let stop: Arc<std::sync::atomic::AtomicBool> = Arc::default();
-                let (catch, halt) = (state.clone(), stop.clone());
+                let socket = || UdpSocket::bind("127.0.0.1:0").unwrap();
+                let relay = Relay(Arc::new(Wires {
+                    near: socket(),
+                    far: socket(),
+                    proxy: proxy.addr(),
+                    state: Mutex::default(),
+                    client: Mutex::default(),
+                    stop: AtomicBool::new(false),
+                }));
+                let (ours, user) = (relay.0.clone(), user.to_string());
                 std::thread::spawn(move || {
                     let mut buf = vec![0u8; 65535];
-                    let mut client: Option<SocketAddr> = None;
-                    // Pass (0) or refuse a message of X.
-                    let answer = |message: &[u8], from: SocketAddr, verdict: u16| {
-                        if verdict == 0 {
-                            let _ = far.send_to(message, to);
-                            return;
-                        }
-                        let text = String::from_utf8_lossy(message);
-                        let mut no = format!("SIP/2.0 {verdict} Refused\r\n");
-                        for name in ["Via:", "From:", "To:", "Call-ID:", "CSeq:"] {
-                            no += &format!("{}\r\n", header(&text, name));
-                        }
-                        no += "Content-Length: 0\r\n\r\n";
-                        let _ = near.send_to(no.as_bytes(), from);
-                    };
-                    while !halt.load(Ordering::SeqCst) {
-                        let decided = match &mut locked(&catch).caught {
-                            Some(Caught {
-                                verdict: Some(verdict),
-                                waiting,
-                                ..
-                            }) => waiting.take().map(|waiting| (waiting, *verdict)),
-                            _ => None,
-                        };
-                        if let Some(((message, from), verdict)) = decided {
-                            answer(&message, from, verdict);
-                        }
-                        let heard = near.recv_from(&mut buf).ok().map(|(n, from)| {
-                            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                            (n, from, text)
-                        });
-                        if let Some((n, from, text)) = heard
-                            && text.contains(&user)
-                        {
-                            client = Some(from);
-                            let again = text.starts_with("INVITE ")
-                                && header(&text, "To:").contains("tag=");
-                            let cseq = header(&text, "CSeq:");
-                            let verdict = {
-                                let mut catch = locked(&catch);
-                                if again && !catch.seen.contains(&cseq) {
-                                    catch.seen.push(cseq.clone());
-                                    catch.holding.push(text.contains("a=sendonly"));
-                                    if std::mem::take(&mut catch.armed) {
-                                        catch.caught = Some(Caught {
-                                            cseq: cseq.clone(),
-                                            verdict: None,
-                                            waiting: Some((buf[..n].to_vec(), from)),
-                                        });
-                                    }
-                                }
-                                match &catch.caught {
-                                    Some(caught) if again && caught.cseq == cseq => caught.verdict,
-                                    _ => Some(0),
-                                }
-                            };
-                            if let Some(verdict) = verdict {
-                                answer(&buf[..n], from, verdict);
-                            }
-                        }
-                        if let (Ok((n, _)), Some(client)) = (far.recv_from(&mut buf), client) {
-                            let mut out = buf[..n].to_vec();
-                            if x_refreshes && out.starts_with(b"INVITE ") {
-                                let text = String::from_utf8_lossy(&out).replace(
-                                    "Session-Expires: 12\r\n",
-                                    "Session-Expires: 12;refresher=uas\r\n",
-                                );
-                                out = text.into_bytes();
-                            }
-                            let _ = near.send_to(&out, client);
+                    while let Some((n, from)) = ours.next(&ours.near, &mut buf) {
+                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if text.contains(&user) {
+                            *locked(&ours.client) = Some(from);
+                            ours.take_from_x(&buf[..n], &text, from);
                         }
                     }
                 });
-                Relay { port, state, stop }
+                let theirs = relay.0.clone();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 65535];
+                    while let Some((n, _)) = theirs.next(&theirs.far, &mut buf) {
+                        let mut out = buf[..n].to_vec();
+                        if x_refreshes && out.starts_with(b"INVITE ") {
+                            let text = String::from_utf8_lossy(&out).replace(
+                                "Session-Expires: 12\r\n",
+                                "Session-Expires: 12;refresher=uas\r\n",
+                            );
+                            out = text.into_bytes();
+                        }
+                        let client = *locked(&theirs.client);
+                        if let Some(client) = client {
+                            let _ = theirs.near.send_to(&out, client);
+                        }
+                    }
+                });
+                relay
+            }
+        }
+
+        impl Wires {
+            fn port(&self) -> u16 {
+                self.near.local_addr().unwrap().port()
+            }
+
+            /// The next message at `socket`; `None` once the relay has been dropped.
+            fn next(&self, socket: &UdpSocket, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+                loop {
+                    let heard = socket.recv_from(buf);
+                    if self.stop.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    if let Ok(heard) = heard {
+                        return Some(heard);
+                    }
+                }
+            }
+
+            fn take_from_x(&self, message: &[u8], text: &str, from: SocketAddr) {
+                let again = text.starts_with("INVITE ") && header(text, "To:").contains("tag=");
+                let cseq = header(text, "CSeq:");
+                let mut catch = locked(&self.state);
+                if again && !catch.seen.contains(&cseq) {
+                    catch.seen.push(cseq.clone());
+                    catch.holding.push(text.contains("a=sendonly"));
+                    if std::mem::take(&mut catch.armed) {
+                        catch.caught = Some(Caught {
+                            cseq: cseq.clone(),
+                            verdict: None,
+                            waiting: Some((message.to_vec(), from)),
+                        });
+                    }
+                }
+                let verdict = match &catch.caught {
+                    Some(caught) if again && caught.cseq == cseq => caught.verdict,
+                    _ => Some(0),
+                };
+                drop(catch);
+                if let Some(verdict) = verdict {
+                    self.answer(message, from, verdict);
+                }
+            }
+
+            /// Pass (0) or refuse a message of X.
+            fn answer(&self, message: &[u8], from: SocketAddr, verdict: u16) {
+                if verdict == 0 {
+                    let _ = self.far.send_to(message, self.proxy);
+                    return;
+                }
+                let text = String::from_utf8_lossy(message);
+                let mut no = format!("SIP/2.0 {verdict} Refused\r\n");
+                for name in ["Via:", "From:", "To:", "Call-ID:", "CSeq:"] {
+                    no += &format!("{}\r\n", header(&text, name));
+                }
+                no += "Content-Length: 0\r\n\r\n";
+                let _ = self.near.send_to(no.as_bytes(), from);
             }
 
             fn decide(&self, verdict: u16) {
-                if let Some(caught) = &mut locked(&self.state).caught {
+                let waiting = locked(&self.state).caught.as_mut().and_then(|caught| {
                     caught.verdict = Some(verdict);
+                    caught.waiting.take()
+                });
+                if let Some((message, from)) = waiting {
+                    self.answer(&message, from, verdict);
                 }
             }
         }
 
         impl Drop for Relay {
             fn drop(&mut self) {
-                self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.stop.store(true, Ordering::SeqCst);
+                // Wake both threads: they see the stop.
+                for socket in [&self.near, &self.far] {
+                    let _ = socket.send_to(&[], socket.local_addr().unwrap());
+                }
             }
         }
 
@@ -2343,7 +2439,7 @@ mod tests {
                     video_tap: None,
                 };
                 let x_media = media(leg.feed.clone(), Some(leg.tap.clone()));
-                let (x, events) = start_timed(&user, relay.port, x_media, timer, t1).await;
+                let (x, events) = start_timed(&user, relay.port(), x_media, timer, t1).await;
                 let far_media = media(AudioFeed::new(), None);
                 let far_port = proxy.addr().port();
                 let (far, mut far_events) =
@@ -2965,53 +3061,42 @@ mod tests {
         /// the leg cannot pass to the next call, which would then be changed.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_named_command_never_changes_a_call_that_the_leg_took_over_after_its_check() {
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             let proxy = TestProxy::start(0).unwrap();
             let port = proxy.addr().port();
             let bridge = Bridge::new(Arc::new(|_: &Frame| {}));
-            let x1 = answered(&bridge, port, 1, true).await;
-            let x2 = answered(&bridge, port, 2, true).await;
-            let up = x1.phone.current_call().unwrap();
-            let other = x2.phone.current_call().unwrap();
             for merge in [false, true] {
-                let (done, taken) = (AtomicBool::new(false), AtomicUsize::new(0));
+                // Calls of its own: on a busy machine one may end during a race.
+                let x1 = answered(&bridge, port, 1, true).await;
+                let x2 = answered(&bridge, port, 2, true).await;
+                let up = x1.phone.current_call().unwrap();
+                let other = x2.phone.current_call().unwrap();
+                let take_over = |call| {
+                    let event = PhoneEvent::Answered { call, video: false };
+                    bridge.phone_event(x1.leg, &event)
+                };
+                let command = || match merge {
+                    false => bridge.hold_named(x1.leg, up).map(drop),
+                    true => bridge
+                        .merge_named(&[(x1.leg, up), (x2.leg, other)])
+                        .map(drop),
+                };
+                // Which comes first in the race is up to the machine: a busy one may let the same
+                // side win every round. So each order is seen once before it.
+                take_over(up);
+                assert!(command().is_ok(), "merge {merge}: not taken");
+                take_over(CallId(999));
+                assert!(command().is_err(), "merge {merge}: taken too late");
+                take_over(up);
                 let mut changed = 0;
-                std::thread::scope(|scope| {
-                    for _ in 0..3 {
-                        scope.spawn(|| {
-                            while !done.load(Ordering::SeqCst) {
-                                let result = match merge {
-                                    false => bridge.hold_named(x1.leg, up),
-                                    true => bridge.merge_named(&[(x1.leg, up), (x2.leg, other)]),
-                                };
-                                taken.fetch_add(usize::from(result.is_ok()), Ordering::Relaxed);
-                            }
-                        });
-                    }
-                    let take_over = |call| {
-                        let event = PhoneEvent::Answered { call, video: false };
-                        bridge.phone_event(x1.leg, &event)
-                    };
+                race(
+                    1_000..40_000,
                     // The leg carries another call, which no command names, and has the focus.
-                    for round in 0..40_000 {
-                        take_over(CallId(1000 + round));
-                        for _ in 0..30 {
-                            if bridge.mode(x1.leg) != Some(LegMode::Private) {
-                                changed += 1;
-                                break;
-                            }
-                            std::hint::spin_loop();
-                        }
+                    |round| drop(take_over(CallId(1000 + u64::from(round)))),
+                    || _ = command(),
+                    || {
+                        changed += usize::from(bridge.mode(x1.leg) != Some(LegMode::Private));
                         take_over(up);
-                        for _ in 0..20 {
-                            std::hint::spin_loop();
-                        }
-                    }
-                    done.store(true, Ordering::SeqCst);
-                });
-                assert!(
-                    taken.load(Ordering::SeqCst) > 0,
-                    "merge {merge}: none taken"
+                    },
                 );
                 assert_eq!(changed, 0, "merge {merge}: the next call was changed");
             }
