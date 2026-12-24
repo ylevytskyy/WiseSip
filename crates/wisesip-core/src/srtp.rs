@@ -55,8 +55,9 @@ impl SrtpSuite {
 
 /// The master key and salt of one direction of one media stream.
 ///
-/// `Debug` prints the suite only, never the key or salt. The key and salt are zeroed on drop;
-/// there is no `Clone`, so no copy outlives it unnoticed.
+/// `Debug` prints the suite only, never the key or salt. The key and salt are zeroed on drop. Those
+/// of SDES are copied from and to an [`InlineKey`], which is zeroed on drop as well, but the text of
+/// the descriptions that carried them is not.
 #[derive(PartialEq, Eq)]
 pub struct SrtpKeys {
     pub suite: SrtpSuite,
@@ -224,6 +225,8 @@ pub(crate) struct Protection {
     failed: bool,
     /// A handshake has given keys since [`Protection::take_new_keys`] was last called.
     new_keys: bool,
+    /// See [`Protection::share_port`].
+    muxed: bool,
 }
 
 enum State {
@@ -339,6 +342,7 @@ impl Protection {
             state: State::Plain,
             failed: false,
             new_keys: false,
+            muxed: false,
         };
         if let Some(agreed) = agreed {
             protection.rekey(agreed, false, remote);
@@ -445,9 +449,15 @@ impl Protection {
         };
     }
 
-    /// Whether RTCP shares the port of RTP.
+    /// RTCP has the port of RTP from now on, or one of its own: what was agreed last. Returns
+    /// whether that is a change.
+    pub(crate) fn share_port(&mut self, muxed: bool) -> bool {
+        std::mem::replace(&mut self.muxed, muxed) != muxed
+    }
+
+    /// Whether RTCP shares the port of RTP. With DTLS it always does.
     pub(crate) fn is_muxed(&self) -> bool {
-        matches!(self.state, State::Dtls(_))
+        self.muxed || matches!(self.state, State::Dtls(_))
     }
 
     /// Whether packets can go out: not while a handshake is to give the keys.

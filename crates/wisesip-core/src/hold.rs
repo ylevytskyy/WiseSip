@@ -5,7 +5,7 @@
 
 use crate::client::sleep_until;
 use crate::driver::{Driver, ServerTx, TxError};
-use crate::media::{Mark, MediaHandle};
+use crate::media::{FarEnd, Mark, MediaHandle};
 use crate::srtp::{AUDIO_LOST_AFTER, Srtp, StreamKeys, VIDEO_LOST_AFTER};
 use crate::video::{VideoHandle, VideoReport};
 use std::{
@@ -772,7 +772,10 @@ impl Reoffers {
         let audio = media
             .direct(
                 audio_sends && !holding,
-                agreed.map(|agreed| agreed.audio.remote),
+                agreed.map(|agreed| FarEnd {
+                    remote: agreed.audio.remote,
+                    rtcp_mux: agreed.audio.rtcp_mux,
+                }),
                 agreed.and_then(|agreed| {
                     stream_keys(
                         agreed.audio.crypto.as_ref(),
@@ -789,7 +792,10 @@ impl Reoffers {
             Some(video) => video
                 .direct(
                     video_sends && !holding,
-                    video_agreed.map(|v| v.remote),
+                    video_agreed.map(|v| FarEnd {
+                        remote: v.remote,
+                        rtcp_mux: v.rtcp_mux,
+                    }),
                     video_agreed.and_then(|v| {
                         stream_keys(
                             v.crypto.as_ref(),
@@ -1027,6 +1033,7 @@ mod tests {
                 direction: Direction::SendRecv,
                 event_payload_type: None,
                 crypto: None,
+                rtcp_mux: false,
             },
             video: None,
         };
@@ -1147,6 +1154,7 @@ mod tests {
             direction: Direction::Inactive,
             event_payload_type: None,
             crypto: None,
+            rtcp_mux: false,
         };
         let gate = SendGate::default();
         let media = MediaSession::bind(loopback.ip()).await.unwrap();

@@ -1522,6 +1522,7 @@ mod tests {
                 direction: Direction::Inactive,
                 event_payload_type: None,
                 crypto: None,
+                rtcp_mux: false,
             },
             video: None,
         };

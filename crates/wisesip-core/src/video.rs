@@ -6,7 +6,7 @@ use crate::client::Ids;
 use crate::gate::SendGate;
 use crate::live::{VideoFeed, VideoIo};
 use crate::media::{
-    Heard, KeysFailed, Mark, MediaSession, SourceLock, first_sequence, rtcp_address,
+    FarEnd, Heard, KeysFailed, Mark, MediaSession, SourceLock, first_sequence, rtcp_address,
 };
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use std::{
@@ -275,9 +275,13 @@ impl VideoSession {
         if let Some(tap) = io.tap {
             stream.on_picture(Box::new(move |frame| tap(frame)));
         }
-        let protection = self
-            .media
-            .protection(negotiated.crypto.as_ref(), negotiated.remote);
+        let protection = self.media.protection(
+            negotiated.crypto.as_ref(),
+            FarEnd {
+                remote: negotiated.remote,
+                rtcp_mux: negotiated.rtcp_mux,
+            },
+        );
         let (rtp, rtcp) = self.media.into_std()?;
         let stop = Arc::new(AtomicBool::new(false));
         let heard = Heard::new();
@@ -339,11 +343,11 @@ pub struct VideoHandle {
 /// What the call asks of the video thread while it runs.
 #[derive(Debug)]
 enum VideoCommand {
-    /// Send, or stop sending, pictures from now on, to `remote` if given. Answered with the
+    /// Send, or stop sending, pictures from now on, to `far` if given. Answered with the
     /// counters at the moment the change took effect.
     Direct {
         sending: bool,
-        remote: Option<SocketAddr>,
+        far: Option<FarEnd>,
         /// The keys of an encrypted stream, changed or not.
         keys: Option<StreamKeys>,
         /// The call is encrypted, whether or not this stream has keys.
@@ -369,7 +373,7 @@ impl VideoHandle {
         self.sent.load(Ordering::Acquire)
     }
 
-    /// Have the thread send, or stop sending, from now on, to `remote` if given and with `keys`
+    /// Have the thread send, or stop sending, from now on, to `far` if given and with `keys`
     /// if the stream is encrypted. In a call that is `encrypted`, a stream without keys takes
     /// nothing plain any more. Returns when the change has taken effect: a thread told to stop
     /// has sent its last packet by then. A stream that has no camera never sends. `None` when
@@ -377,7 +381,7 @@ impl VideoHandle {
     pub(crate) async fn direct(
         &self,
         sending: bool,
-        remote: Option<SocketAddr>,
+        far: Option<FarEnd>,
         keys: Option<StreamKeys>,
         encrypted: bool,
     ) -> Option<Mark> {
@@ -385,7 +389,7 @@ impl VideoHandle {
         self.commands
             .send(VideoCommand::Direct {
                 sending,
-                remote,
+                far,
                 keys,
                 encrypted,
                 applied,
@@ -547,22 +551,26 @@ impl Run {
                     }
                     VideoCommand::Direct {
                         sending,
-                        remote,
+                        far,
                         keys,
                         encrypted,
                         applied,
                     } => {
                         self.sending = sending && self.can_send;
                         // A session refresh, or a hold, moves nothing: the lock stays.
-                        let moved = remote.is_some_and(|new| new != self.remote);
-                        self.remote = remote.unwrap_or(self.remote);
+                        let moved = far.is_some_and(|new| new.remote != self.remote);
+                        self.remote = far.map_or(self.remote, |new| new.remote);
                         if let Some(keys) = keys {
                             self.protection.reinvited(&keys, moved, self.remote);
                         } else if encrypted {
                             self.protection.end_plain();
                         }
+                        let other_port =
+                            far.is_some_and(|new| self.protection.share_port(new.rtcp_mux));
                         if moved {
                             self.rtp_lock.release();
+                        }
+                        if moved || other_port {
                             self.rtcp_lock.release();
                         }
                         self.flow();

@@ -5,6 +5,7 @@
 use crate::negotiate::{DTLS_PROFILE, PROFILE, SECURE_PROFILE};
 use crate::session::{Attribute, Media, SessionDescription};
 use std::fmt;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The length of a key parameter for both suites: a 16-byte master key and a 14-byte salt.
 const KEY_AND_SALT: usize = 30;
@@ -41,11 +42,19 @@ impl CryptoSuite {
     }
 }
 
-/// The master key and salt one side encrypts with. `Debug` never shows it.
+/// The master key and salt one side encrypts with. `Debug` never shows it, and it is zeroed on drop,
+/// as is each clone. The text it is written as in a description is not.
 #[derive(Clone, PartialEq, Eq)]
 pub struct InlineKey {
     pub master_key: [u8; 16],
     pub master_salt: [u8; 14],
+}
+
+impl Drop for InlineKey {
+    fn drop(&mut self) {
+        self.master_key.zeroize();
+        self.master_salt.zeroize();
+    }
 }
 
 impl fmt::Debug for InlineKey {
@@ -56,7 +65,7 @@ impl fmt::Debug for InlineKey {
 
 impl InlineKey {
     fn to_base64(&self) -> String {
-        let bytes: Vec<u8> = [&self.master_key[..], &self.master_salt[..]].concat();
+        let bytes = Zeroizing::new([&self.master_key[..], &self.master_salt[..]].concat());
         let mut text = String::with_capacity(KEY_AND_SALT / 3 * 4);
         // 30 bytes are ten groups of three: there is never any padding.
         for group in bytes.as_chunks::<3>().0 {
@@ -72,7 +81,7 @@ impl InlineKey {
         if text.len() != KEY_AND_SALT / 3 * 4 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(KEY_AND_SALT);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_AND_SALT));
         for group in text.as_bytes().as_chunks::<4>().0 {
             let mut bits = 0u32;
             for c in group {
@@ -240,11 +249,16 @@ impl KeyLines {
     }
 }
 
+/// Whether `media` has RTCP on the port of RTP (RFC 5761): agreed if the offered line and its answer do.
+pub(crate) fn has_mux(media: &Media) -> bool {
+    media.attributes.iter().any(|a| a.name == "rtcp-mux")
+}
+
 /// Take from `media`, a line of ours, what asks for encryption.
 pub(crate) fn remove_keys(media: &mut Media) {
     media
         .attributes
-        .retain(|a| !["crypto", "fingerprint", "setup", "rtcp-mux"].contains(&a.name.as_str()));
+        .retain(|a| !["crypto", "fingerprint", "setup"].contains(&a.name.as_str()));
 }
 
 /// Make `media`, a line of ours, one of an offer: the far end chooses the roles of the DTLS
@@ -294,8 +308,7 @@ fn parse_fingerprint(value: &str) -> Option<[u8; 32]> {
 fn dtls_of(session: &SessionDescription, media: &Media) -> Option<([u8; 32], String)> {
     let fingerprint = attributes_for(session, media, "fingerprint").find_map(parse_fingerprint)?;
     let setup = attributes_for(session, media, "setup").next()?;
-    let mux = media.attributes.iter().any(|a| a.name == "rtcp-mux");
-    mux.then(|| (fingerprint, setup.trim().to_ascii_lowercase()))
+    has_mux(media).then(|| (fingerprint, setup.trim().to_ascii_lowercase()))
 }
 
 /// What we encrypt a stream with, and whether we insist.

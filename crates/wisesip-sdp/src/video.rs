@@ -2,7 +2,7 @@
 
 use crate::crypto::{
     AgreedKeys, InlineKey, KeyLines, LocalDtls, OurKeys, accept_keys, answer_keys,
-    asks_for_encryption, remove_keys,
+    asks_for_encryption, has_mux, remove_keys,
 };
 use crate::negotiate::{
     LocalAudio, NegotiateError, Negotiated, OFFERED_EVENT_PAYLOAD_TYPE, accept_answer,
@@ -117,6 +117,8 @@ pub struct VideoNegotiated {
     pub packetization_mode: u8,
     /// The keys of an encrypted stream; `None` means plain RTP was agreed.
     pub crypto: Option<AgreedKeys>,
+    /// RTCP goes over the port of RTP too (RFC 5761), as it always does with DTLS.
+    pub rtcp_mux: bool,
 }
 
 /// The agreed streams: audio, and video unless it was declined or is unusable.
@@ -201,6 +203,7 @@ fn answer_at(
         &media.protocol,
         line.as_ref(),
     );
+    let rtcp_mux = has_mux(&answer.media[index]);
     Ok((
         answer,
         CallNegotiated {
@@ -211,6 +214,7 @@ fn answer_at(
                 direction,
                 packetization_mode: 1,
                 crypto,
+                rtcp_mux,
             }),
         },
     ))
@@ -247,6 +251,7 @@ pub fn accept_call_answer(
                 direction: answer.direction(media).reversed(),
                 packetization_mode: 1,
                 crypto,
+                rtcp_mux: has_mux(offered_line) && has_mux(media),
             })
         });
     Ok(CallNegotiated { audio, video })
@@ -256,7 +261,8 @@ pub fn accept_call_answer(
 /// re-offer keeps every media line of the session). The audio line the answer took keeps only
 /// the payload types that were agreed: the audio format and the events type, if there is one.
 /// The video line keeps only the agreed type, or is declined with port 0 when the answer
-/// declined it. Every other line is declined. The origin is the offer's.
+/// declined it. A line keeps `a=rtcp-mux` if that was agreed for it. Every other line is
+/// declined. The origin is the offer's.
 pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> SessionDescription {
     let audio = offer.media.iter().position(is_live_audio);
     let video = offer
@@ -265,21 +271,27 @@ pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> Sess
         .position(|m| m.kind == MediaKind::Video && m.port != 0);
     let mut session = offer.clone();
     for (index, media) in session.media.iter_mut().enumerate() {
-        let keep: Option<Vec<u8>> = if Some(index) == audio {
+        let keep: Option<(Vec<u8>, bool)> = if Some(index) == audio {
             let mut keep = vec![agreed.audio.payload_type];
             keep.extend(agreed.audio.event_payload_type);
-            Some(keep)
+            Some((keep, agreed.audio.rtcp_mux))
         } else if Some(index) == video {
-            agreed.video.as_ref().map(|v| vec![v.payload_type])
+            agreed
+                .video
+                .as_ref()
+                .map(|v| (vec![v.payload_type], v.rtcp_mux))
         } else {
             None
         };
         match keep {
-            Some(keep) => {
+            Some((keep, rtcp_mux)) => {
                 keep_payload_types(media, &keep);
                 // A session that is plain has no use for the key that was offered.
                 if agreed.audio.crypto.is_none() {
                     remove_keys(media);
+                }
+                if !rtcp_mux {
+                    media.attributes.retain(|a| a.name != "rtcp-mux");
                 }
             }
             // RFC 3264 section 6: a declined stream keeps its place, with port 0.

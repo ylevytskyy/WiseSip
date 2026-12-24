@@ -414,10 +414,11 @@ impl MediaSession {
         self
     }
 
-    /// What the stream's datagrams go through when `agreed` was negotiated for it, with the far
-    /// end at `remote`.
-    pub(crate) fn protection(&self, agreed: Option<&AgreedKeys>, remote: SocketAddr) -> Protection {
-        Protection::new(agreed, self.srtp.as_ref(), remote)
+    /// What the stream's datagrams go through when `agreed` was negotiated for it with `far`.
+    pub(crate) fn protection(&self, agreed: Option<&AgreedKeys>, far: FarEnd) -> Protection {
+        let mut protection = Protection::new(agreed, self.srtp.as_ref(), far.remote);
+        protection.share_port(far.rtcp_mux);
+        protection
     }
 
     /// The next datagram that waits in the RTP socket now, though the runtime may not have seen it.
@@ -508,7 +509,13 @@ impl MediaSession {
             sent: sent.clone(),
             gate: gate.clone(),
             commands: command_rx,
-            protection: self.protection(negotiated.crypto.as_ref(), negotiated.remote),
+            protection: self.protection(
+                negotiated.crypto.as_ref(),
+                FarEnd {
+                    remote: negotiated.remote,
+                    rtcp_mux: negotiated.rtcp_mux,
+                },
+            ),
             session: self,
             stream,
             source,
@@ -536,11 +543,11 @@ impl MediaSession {
 pub(crate) enum MediaCommand {
     /// Queue these characters (`0-9 * # A-D`) to go out as RFC 4733 events.
     Dtmf(String),
-    /// Send, or stop sending, media from now on, to `remote` if given. Answered with the
+    /// Send, or stop sending, media from now on, to `far` if given. Answered with the
     /// counters at the moment the change took effect.
     Direct {
         sending: bool,
-        remote: Option<SocketAddr>,
+        far: Option<FarEnd>,
         /// The keys of an encrypted stream, changed or not.
         keys: Option<StreamKeys>,
         applied: oneshot::Sender<Mark>,
@@ -627,21 +634,21 @@ impl MediaHandle {
         self.sent.load(Ordering::Acquire)
     }
 
-    /// Have the task send, or stop sending, from now on, to `remote` if given and with
+    /// Have the task send, or stop sending, from now on, to `far` if given and with
     /// `keys` if the stream is encrypted. Returns when the
     /// change has taken effect: a task told to stop has sent its last packet by then. `None`
     /// when the task is gone.
     pub(crate) async fn direct(
         &self,
         sending: bool,
-        remote: Option<SocketAddr>,
+        far: Option<FarEnd>,
         keys: Option<StreamKeys>,
     ) -> Option<Mark> {
         let (applied, done) = oneshot::channel();
         self.commands
             .send(MediaCommand::Direct {
                 sending,
-                remote,
+                far,
                 keys,
                 applied,
             })
@@ -690,6 +697,13 @@ impl MediaHandle {
         let _ = self.stop.send(());
         self.task.await.unwrap_or_default()
     }
+}
+
+/// Where the far end receives a stream, and whether RTCP has the same port (RFC 5761).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FarEnd {
+    pub(crate) remote: SocketAddr,
+    pub(crate) rtcp_mux: bool,
 }
 
 /// Where the reports of a stream go whose RTP goes to `remote`: there too when RTP and RTCP share
@@ -825,15 +839,19 @@ impl Run {
                             tracing::warn!("digits not sent: {e}");
                         }
                     }
-                    MediaCommand::Direct { sending, remote, keys, applied } => {
+                    MediaCommand::Direct { sending, far, keys, applied } => {
                         // A session refresh, or a hold, moves nothing: the lock stays.
-                        let moved = remote.is_some_and(|new| new != self.remote);
-                        self.remote = remote.unwrap_or(self.remote);
+                        let moved = far.is_some_and(|new| new.remote != self.remote);
+                        self.remote = far.map_or(self.remote, |new| new.remote);
                         if let Some(keys) = keys {
                             self.protection.reinvited(&keys, moved, self.remote);
                         }
+                        let other_port =
+                            far.is_some_and(|new| self.protection.share_port(new.rtcp_mux));
                         if moved {
                             self.rtp_lock.release();
+                        }
+                        if moved || other_port {
                             self.rtcp_lock.release();
                         }
                         self.sending = sending;
@@ -940,6 +958,7 @@ mod tests {
             direction: Direction::SendRecv,
             event_payload_type: None,
             crypto: None,
+            rtcp_mux: false,
         };
         type Told = Vec<(Option<CallId>, Duration)>;
         let told: Arc<Mutex<Told>> = Arc::default();
