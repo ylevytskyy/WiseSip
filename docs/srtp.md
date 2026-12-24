@@ -69,7 +69,9 @@ That variable replaces the system's certificates for the whole process; see the 
 - **Suites.** `AES_CM_128_HMAC_SHA1_80` is what SDES offers name; `AES_CM_128_HMAC_SHA1_32` is taken too.
 - **SDES keys with a lifetime or an MKI are not taken.** A call with a phone that sends only such keys fails with Required. It mostly
   fails with Optional too: only an incoming call whose offer also allows plain media goes on, plain.
-- **DTLS needs RTP and RTCP on one port** (`a=rtcp-mux`) and a SHA-256 fingerprint. With SDES they keep a port each.
+- **DTLS needs RTP and RTCP on one port** (`a=rtcp-mux`) and a SHA-256 fingerprint. With SDES they keep a port each. When the other
+  side answers an Optional DTLS offer with plain media, they share a port if its answer says so too. That lasts until the other side
+  sends an offer of its own, such as a hold: our answer goes back to a port each.
 - **Interoperability.** Only Asterisk has been tested. The SDKs have made encrypted calls from the iOS Simulator, an Android
   emulator, macOS and Linux, not from a phone, and none has been tried with an incoming encrypted call from a live PBX.
 - **No outside review.** The SRTP framing is our own code, on RustCrypto's AES and HMAC-SHA1; the DTLS handshake is OpenSSL's. Why, and

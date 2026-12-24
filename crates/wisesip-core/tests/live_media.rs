@@ -23,6 +23,7 @@ fn negotiated(remote_port: u16) -> Negotiated {
         direction: Direction::SendRecv,
         event_payload_type: None,
         crypto: None,
+        rtcp_mux: false,
     }
 }
 
@@ -153,6 +154,7 @@ fn video_negotiated(remote_port: u16) -> VideoNegotiated {
         direction: Direction::SendRecv,
         packetization_mode: 1,
         crypto: None,
+        rtcp_mux: false,
     }
 }
 

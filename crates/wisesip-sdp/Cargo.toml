@@ -8,3 +8,4 @@ description = "WiseSip's SDP parser, serializer and audio offer/answer (RFC 4566
 
 [dependencies]
 thiserror = "2"
+zeroize = "1.8"

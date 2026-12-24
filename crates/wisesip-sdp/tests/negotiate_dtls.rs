@@ -333,3 +333,58 @@ fn video_whose_dtls_we_cannot_do_is_told_from_video_that_is_plain() {
     let plain = theirs_at(&[], AVP, &[]);
     assert!(!has_unusable_video_keys(&plain, &audio, &video));
 }
+
+/// Audio and video of theirs on `RTP/AVP` without a word on DTLS, each with `a=rtcp-mux` or not.
+fn plain(mux: [bool; 2]) -> SessionDescription {
+    let mut theirs = theirs_at(&[], AVP, &["a=rtcp-mux"]);
+    for (media, mux) in theirs.media.iter_mut().zip(mux) {
+        media.attributes.retain(|a| mux || a.name != "rtcp-mux");
+    }
+    theirs
+}
+
+fn mux_of(agreed: &CallNegotiated) -> [bool; 2] {
+    [
+        agreed.audio.rtcp_mux,
+        agreed.video.as_ref().unwrap().rtcp_mux,
+    ]
+}
+
+/// We offer `a=rtcp-mux` for DTLS, and a far end that wants no DTLS may take it all the same, for
+/// each line. What we offer again has it where it was agreed.
+#[test]
+fn a_plain_answer_may_take_rtcp_mux_for_each_line() {
+    let (audio, video) = ours(true, dtls());
+    let offer = call_offer(&audio, &video);
+    for mux in [[true, true], [true, false], [false, true], [false, false]] {
+        let agreed = accept_call_answer(&offer, &plain(mux)).unwrap();
+        assert_eq!(mux_of(&agreed), mux);
+        let session = agreed_offer(&offer, &agreed);
+        let left = mux.map(|mux| vec!["rtcp-mux"; usize::from(mux)]);
+        assert_eq!(key_lines(&session), left);
+        let hold = reoffer(&session, Direction::SendOnly, None);
+        assert_eq!(key_lines(&hold), left);
+        let agreed = accept_call_answer(&hold, &plain([true, true])).unwrap();
+        assert_eq!(mux_of(&agreed), mux);
+    }
+}
+
+#[test]
+fn rtcp_mux_is_agreed_only_if_both_sides_have_it() {
+    let (audio, video) = ours(true, dtls());
+    // With DTLS always.
+    let offer = call_offer(&audio, &video);
+    let agreed = accept_call_answer(&offer, &theirs(AVP, "active")).unwrap();
+    assert_eq!(mux_of(&agreed), [true; 2]);
+    let (_, agreed) = answer_call(&theirs(AVP, "actpass"), &audio, Some(&video)).unwrap();
+    assert_eq!(mux_of(&agreed), [true; 2]);
+    // Our plain answer does not take it.
+    let (answer, agreed) = answer_call(&plain([true, true]), &audio, Some(&video)).unwrap();
+    assert_eq!(key_lines(&answer), [[""; 0]; 2]);
+    assert_eq!(mux_of(&agreed), [false; 2]);
+    // Nor did we ask for it when we offered keys in the description.
+    let (audio, video) = ours(true, None);
+    let offer = call_offer(&audio, &video);
+    let agreed = accept_call_answer(&offer, &plain([true, true])).unwrap();
+    assert_eq!(mux_of(&agreed), [false; 2]);
+}

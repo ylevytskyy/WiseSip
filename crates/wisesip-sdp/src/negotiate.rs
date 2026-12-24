@@ -1,7 +1,8 @@
 //! Audio offer/answer (RFC 3264) for one G.711 stream.
 
 use crate::crypto::{
-    AgreedKeys, KeyLines, LocalKey, accept_keys, answer_keys, asks_for_encryption, offer_setup,
+    AgreedKeys, KeyLines, LocalKey, accept_keys, answer_keys, asks_for_encryption, has_mux,
+    offer_setup,
 };
 use crate::session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, SessionDescription, address_type,
@@ -79,6 +80,8 @@ pub struct Negotiated {
     pub event_payload_type: Option<u8>,
     /// The keys of an encrypted stream; `None` means plain RTP was agreed.
     pub crypto: Option<AgreedKeys>,
+    /// RTCP goes over the port of RTP too (RFC 5761), as it always does with DTLS.
+    pub rtcp_mux: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -209,7 +212,7 @@ pub(crate) fn answer_audio_at(
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
 
-    let answered = offer
+    let answered: Vec<Media> = offer
         .media
         .iter()
         .enumerate()
@@ -236,6 +239,7 @@ pub(crate) fn answer_audio_at(
             }
         })
         .collect();
+    let rtcp_mux = has_mux(&answered[index]);
     Ok((
         describe(local, answered),
         Negotiated {
@@ -245,6 +249,7 @@ pub(crate) fn answer_audio_at(
             direction,
             event_payload_type,
             crypto,
+            rtcp_mux,
         },
     ))
 }
@@ -275,6 +280,7 @@ pub fn accept_answer(
         return Err(NegotiateError::NoAudioStream);
     }
     let crypto = accept_keys(offered, answer, media).ok_or(NegotiateError::NoUsableKey)?;
+    let rtcp_mux = has_mux(offered) && has_mux(media);
     // Events count only on a payload type the offer listed as events.
     let event_payload_type = event_payload_type_of(media)
         .filter(|pt| event_payload_types(offered).any(|offered_pt| offered_pt == *pt));
@@ -289,6 +295,7 @@ pub fn accept_answer(
         direction: answer.direction(media).reversed(),
         event_payload_type,
         crypto,
+        rtcp_mux,
     })
 }
 

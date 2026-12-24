@@ -431,6 +431,7 @@ async fn video_rtp_and_rtcp_reach_the_stream_and_its_reports_leave_on_the_rtcp_p
         direction: Direction::SendRecv,
         packetization_mode: 1,
         crypto: None,
+        rtcp_mux: false,
     };
     let handle = session
         .start(
@@ -504,6 +505,7 @@ async fn stop_returns_within_a_second_while_another_socket_floods_the_rtp_port()
         direction: Direction::SendRecv,
         packetization_mode: 1,
         crypto: None,
+        rtcp_mux: false,
     };
     let options = VideoOptions {
         source: VideoSource::Camera,
