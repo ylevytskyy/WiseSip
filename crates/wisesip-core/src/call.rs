@@ -7,7 +7,7 @@ use crate::client::{
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
-use crate::hold::{Change, Own, Reoffers, Step};
+use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
 use crate::live::VideoIo;
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
@@ -814,7 +814,9 @@ impl Client {
                         }
                     }
                     // The ACK for a 2xx of ours to the far end's re-INVITE.
-                    Some(Incoming::Ack { request, .. }) => call.handle_ack(&request),
+                    Some(Incoming::Ack { request, .. }) => {
+                        acknowledge(&mut call, &request, &media, video_handle.as_ref());
+                    }
                     // The driver let go of us: its connection is gone.
                     None => {
                         break Err(CallError::Transport(io::Error::new(

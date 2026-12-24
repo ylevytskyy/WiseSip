@@ -454,6 +454,114 @@ async fn srtp_reinvite_dtls_after_which_the_far_end_is_silent_brings_a_new_hands
     assert_eq!(report.stats.received, 16);
 }
 
+/// The next hello of the client on `socket`.
+async fn hello_on(socket: &UdpSocket) -> u8 {
+    let hello = async {
+        loop {
+            for came in next(socket, 1).await {
+                if let Hello(n) = came {
+                    return n;
+                }
+            }
+        }
+    };
+    let hello = within(Duration::from_secs(3), hello).await;
+    hello.expect("no hello")
+}
+
+/// The far end of a call with video forgets both associations when it has our answer to its
+/// re-INVITE, as Asterisk does. A hello of ours before that would be lost on it, so none goes out
+/// until its ACK says that it has the answer. `send` sends a request of the far end.
+async fn waits_for_the_ack(
+    server: &Server,
+    video: &UdpSocket,
+    offer: &str,
+    send: impl Fn(Method, u32, &str),
+) {
+    let sockets: [&UdpSocket; 2] = [&server.media, video];
+    let (audio_n, _) = shake_as_server(sockets[0]).await;
+    let (video_n, _) = shake_as_server(sockets[1]).await;
+    send(Method::Invite, 2, offer);
+    assert_eq!(server.final_response_to(2).await.status, 200);
+    // Longer than either stream waits for a far end that is silent.
+    let time = Duration::from_millis(450);
+    let (audio, pictures) = tokio::join!(came(sockets[0], time), came(sockets[1], time));
+    assert_eq!(audio, [Under(client_key(audio_n))], "audio before the ACK");
+    assert_eq!(
+        pictures,
+        [Under(client_key(video_n))],
+        "video before the ACK"
+    );
+    send(Method::Ack, 2, "");
+    let (audio, pictures) = tokio::join!(hello_on(sockets[0]), hello_on(sockets[1]));
+    let last = audio_n.max(video_n);
+    assert!(audio > last && pictures > last, "{audio} {pictures} {last}");
+}
+
+fn with_video(setup: &str, video: &UdpSocket) -> Vec<String> {
+    let port = video.local_addr().unwrap().port();
+    let mut lines = audio(setup, THEIR_PRINT, &[]);
+    lines.push(format!("m=video {port} {DTLS} 96"));
+    lines.extend(H264.map(String::from));
+    lines.extend(dtls_lines(setup, THEIR_PRINT));
+    lines
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srtp_reinvite_dtls_a_new_handshake_waits_for_the_ack() {
+    let (video, _reports) = pair().await;
+    let offer = with_video("actpass", &video);
+    let lines: Vec<&str> = offer.iter().map(String::as_str).collect();
+    let server = server(None, Some(&lines)).await;
+    let (client, _) = server
+        .dtls_client(MediaEncryption::Required, KeyExchange::Dtls)
+        .await;
+    let (progress, events) = mpsc::unbounded_channel();
+    let script = async {
+        let call = Answered::new(&server).await;
+        let offer = text(&server.media, &offer);
+        waits_for_the_ack(&server, &video, &offer, |m, n, body| call.send(m, n, body)).await;
+        call.hang_up(events).await
+    };
+    let report = to_its_end(listen_with(&server, client, progress, script)).await;
+    assert_eq!(report.reason, EndReason::RemoteBye);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srtp_reinvite_dtls_a_new_handshake_waits_for_the_ack_in_a_call_we_placed() {
+    let (video, _reports) = pair().await;
+    let answer = with_video("passive", &video);
+    let server = server_that(Some(Box::new(move |_: &str| (200, answer.clone()))), None).await;
+    let (client, _) = server
+        .dtls_client(MediaEncryption::Required, KeyExchange::Dtls)
+        .await;
+    let (progress, _kept) = mpsc::unbounded_channel();
+    let options = CallOptions {
+        duration: Duration::from_secs(3600),
+        ..call_options()
+    };
+    let call = client.call_with_video(server.account(), options, camera(), progress);
+    let far = async {
+        server.answered_offer("audio").await;
+        // Our ACK has both ends of the call, as the far end has them the other way round.
+        let ack = server.requests(Method::Ack).remove(0);
+        let of = |name| ack.headers.get(name).unwrap().to_string();
+        let send = |method, cseq, body: &str| {
+            let bytes = request(server.port, method, cseq, &of("From"), body);
+            let text = String::from_utf8(bytes).unwrap();
+            let text = text
+                .replace("<sip:1003@example.com>;tag=abc", &of("To"))
+                .replace("invite-1@test", &of("Call-ID"));
+            server.send.send(text.into_bytes()).unwrap();
+        };
+        let offer = text(&server.media, &with_video("actpass", &video));
+        waits_for_the_ack(&server, &video, &offer, send).await;
+        send(Method::Bye, 3, "");
+    };
+    let (report, ()) = both(call, far).await;
+    assert_eq!(report.unwrap().reason, EndReason::RemoteBye);
+}
+
 /// When our process stood still, it is late with several packets, and may be slow with each. The
 /// far end was not silent: what it sent waits in our socket.
 #[tokio::test]
@@ -505,6 +613,24 @@ async fn srtp_reinvite_dtls_a_far_end_begins_anew_once_for_each_reinvite() {
         socket.send_to(&ours, call.at).await.unwrap();
         let heard = came_at_last(socket, Duration::from_millis(150)).await;
         assert_eq!(heard, [Under(server_key(12))]);
+    });
+}
+
+/// A hello of the far end's own is answered before its ACK: it shows that the far end has begun anew.
+#[tokio::test]
+async fn srtp_reinvite_dtls_a_hello_that_comes_before_the_ack_is_answered() {
+    incoming!("active", |server, call| {
+        let socket = &server.media;
+        shake_as_client(socket, call.at, 9).await;
+        let same = text(socket, &audio("actpass", THEIR_PRINT, &[]));
+        call.send(Method::Invite, 2, &same);
+        assert_eq!(server.final_response_to(2).await.status, 200);
+        let ours = hello(b'C', 10, THEIR_PRINT);
+        socket.send_to(&ours, call.at).await.unwrap();
+        answered_by_server(socket, 10).await;
+        call.send(Method::Ack, 2, "");
+        let after = came_at_last(socket, Duration::from_millis(100)).await;
+        assert_eq!(after, [Under(server_key(10))]);
     });
 }
 
@@ -678,6 +804,48 @@ async fn srtp_reinvite_dtls_of_ours_keeps_the_association() {
             timer || report.rtp_received_after_resume >= 30,
             "{report:?}"
         );
+    }
+}
+
+/// The far end loses the association with a resume or a refresh of ours. It has answered that, so
+/// there is no ACK of its own to wait for: its silence alone has us begin anew.
+#[tokio::test]
+async fn srtp_reinvite_dtls_of_ours_after_which_the_far_end_is_silent_brings_a_new_handshake() {
+    for refresh in [false, true] {
+        let answer = Box::new(|offer: &str| {
+            let held = offer.contains("a=sendonly");
+            let more: &[&str] = if held { &["a=recvonly"] } else { &[] };
+            (200, audio("passive", THEIR_PRINT, more))
+        });
+        let server = server_that(Some(answer), None).await;
+        server.waits.store(2, Ordering::Relaxed);
+        let (client, _) = server
+            .dtls_client(MediaEncryption::Required, KeyExchange::Dtls)
+            .await;
+        let (progress, _kept) = mpsc::unbounded_channel();
+        let options = CallOptions {
+            duration: Duration::from_secs(3600),
+            hold_at: (!refresh).then_some(Duration::from_millis(300)),
+            hold_for: Duration::from_millis(300),
+            session_expires: refresh.then_some(SessionTimerConfig {
+                interval: 1,
+                min_se: 1,
+            }),
+            ..call_options()
+        };
+        let call = client.call(server.account(), options, progress);
+        let far = async {
+            let (n, _) = shake_as_server(&server.media).await;
+            // The client's own re-INVITE is answered after the first handshake.
+            server.waits.store(usize::MAX, Ordering::Relaxed);
+            let silent = before(&server.media, Hello(n + 1)).await;
+            assert_eq!(silent, [Under(client_key(n))], "refresh: {refresh}");
+            server.hang_up();
+        };
+        let (report, ()) = both(call, far).await;
+        let report = report.unwrap();
+        assert_eq!(report.reason, EndReason::RemoteBye);
+        assert_eq!(report.holds, u32::from(!refresh));
     }
 }
 

@@ -21,7 +21,7 @@
 #   build    the release CLI
 #   pbx      the container is healthy, idle, and has the endpoints and tcpdump
 #   call     the call connects, and each side receives at least 90% of the expected audio frames, and decodes at
-#            least as many pictures as scripts/verify-tls.sh asks for; after a hold, each side hears at least 90% of
+#            least as many pictures as scripts/verify-tls.sh asks for; after a hold, each side hears at least 90% (dtls-hold: 80%) of
 #            the frames in the 2 s after the resume, and decodes at least 10 pictures
 #   capture  every packet on the PBX's media ports is SRTP or SRTCP, after one DTLS handshake for each stream with
 #            DTLS (scripts/srtp-capture-check.py); for the plain modes, none is: the call fell back
@@ -41,6 +41,7 @@ BIN="${CARGO_TARGET_DIR:-target}/release/wisesip"
 MODE="${1:-}"
 DURATION=12
 MIN_DECODED=150
+MIN_RESUMED=90
 CALLER_EXT=1231
 CALLEE_EXT=1232
 ENCRYPTION=required
@@ -57,7 +58,8 @@ case "$MODE" in
   optional-plain) ENCRYPTION=optional; CALLER_EXT=1001; CALLEE_EXT=1003 ;;
   dtls-audio) DURATION=8; MIN_DECODED=0; VIDEO=() ;;
   dtls-video) ;;
-  dtls-hold) MIN_DECODED=100; HOLD=(--hold-at 8 --hold-for 2) ;;
+  # After the resume come the ACK and a new handshake, and only then sound: up to 0.4 s of the 2 s may go by.
+  dtls-hold) MIN_DECODED=100; MIN_RESUMED=80; HOLD=(--hold-at 8 --hold-for 2) ;;
   optional-dtls) ENCRYPTION=optional ;;
   optional-dtls-plain) ENCRYPTION=optional; CALLER_EXT=1001; CALLEE_EXT=1003 ;;
   *) MODE="" ;;
@@ -208,7 +210,7 @@ side() {
   if (( ${#HOLD[@]} > 0 )); then
     after="$(grep -oE ' rtp_received_after_resume=[0-9]+' <<<"$line" | cut -d= -f2)"
     decoded="$(grep -oE ' video_decoded_after_resume=[0-9]+' <<<"$line" | cut -d= -f2)"
-    if (( ${after:-0} < 90 || ${decoded:-0} < 10 )); then
+    if (( ${after:-0} < MIN_RESUMED || ${decoded:-0} < 10 )); then
       STAGE_REASON="$1: too little after the resume: $line"
       return 1
     fi

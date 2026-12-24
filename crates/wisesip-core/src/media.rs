@@ -547,6 +547,8 @@ pub(crate) enum MediaCommand {
     },
     /// Our hold goes out, or was refused.
     Holding(bool),
+    /// The far end has our answer to its re-INVITE.
+    Acknowledged,
     /// Answer with the stream's counters as they are now.
     Snapshot(oneshot::Sender<StreamStats>),
 }
@@ -650,6 +652,11 @@ impl MediaHandle {
     /// Our hold goes out, or was refused: see [`Protection::holding`].
     pub(crate) fn holding(&self, held: bool) {
         let _ = self.commands.send(MediaCommand::Holding(held));
+    }
+
+    /// The far end has our answer to its re-INVITE: see [`Protection::acknowledged`].
+    pub(crate) fn acknowledged(&self) {
+        let _ = self.commands.send(MediaCommand::Acknowledged);
     }
 
     /// The stream's counters now. `None` when the task is gone.
@@ -838,6 +845,7 @@ impl Run {
                         });
                     }
                     MediaCommand::Holding(held) => self.protection.holding(held),
+                    MediaCommand::Acknowledged => self.protection.acknowledged(),
                     MediaCommand::Snapshot(reply) => {
                         let _ = reply.send(self.stream.stats());
                     }

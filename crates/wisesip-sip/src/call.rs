@@ -722,8 +722,9 @@ impl Call {
         matches!(self.state, State::Answering { .. })
     }
 
-    /// Incoming: the ACK for our 2xx arrived. One for another dialog changes nothing.
-    pub fn handle_ack(&mut self, ack: &Request) {
+    /// Incoming: the ACK for our 2xx arrived. One for another dialog changes nothing. True when it
+    /// is the first one for our 2xx to a re-INVITE: the far end has that answer now.
+    pub fn handle_ack(&mut self, ack: &Request) -> bool {
         match &self.state {
             State::Answering { dialog, .. } if dialog.matches(ack) => {
                 if let State::Answering { dialog, .. } =
@@ -741,10 +742,12 @@ impl Call {
                     .is_some_and(|s| ack.headers.cseq().is_ok_and(|c| c.seq == s.cseq))
                 {
                     self.incoming_reinvite.sent = None;
+                    return true;
                 }
             }
             _ => {}
         }
+        false
     }
 
     /// Incoming: the 2xx again, when it is due (T1, doubling up to T2; RFC 3261 section

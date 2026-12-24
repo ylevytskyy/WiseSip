@@ -40,13 +40,29 @@ fn stream_keys(
     direction: Direction,
     patience: Duration,
     held: bool,
+    unacknowledged: bool,
 ) -> Option<StreamKeys> {
     Some(StreamKeys {
         agreed: agreed?.clone(),
         patience: matches!(direction, Direction::SendRecv | Direction::RecvOnly)
             .then_some(patience),
         held,
+        unacknowledged,
     })
+}
+
+/// Take an ACK of the far end to `call`. When it is for our answer to a re-INVITE, the streams may
+/// begin a new handshake from now on.
+pub(crate) fn acknowledge(
+    call: &mut Call,
+    ack: &Request,
+    media: &MediaHandle,
+    video: Option<&VideoHandle>,
+) {
+    if call.handle_ack(ack) {
+        media.acknowledged();
+        video.inspect(|video| video.acknowledged());
+    }
 }
 
 /// A number that varies from call to call, for the wait after a 491 (RFC 3261 section 14.1).
@@ -675,14 +691,14 @@ impl Reoffers {
                 }
                 let own = match sent.sent {
                     Sent::Refresh => {
-                        self.direct(agreed.as_ref(), media, video).await;
+                        self.direct(agreed.as_ref(), false, media, video).await;
                         self.refreshes_sent += 1;
                         Own::Nothing
                     }
                     Sent::Own(Step::Hold) => {
                         // Holding from here on: no stream sends, whatever the answer says.
                         self.own.held_since = Some((at, 0));
-                        let mark = self.direct(agreed.as_ref(), media, video).await;
+                        let mark = self.direct(agreed.as_ref(), false, media, video).await;
                         self.own.held_since = Some((at, mark.sent));
                         self.own.count += 1;
                         // Asked for on command, the hold has no resume of its own.
@@ -696,7 +712,7 @@ impl Reoffers {
                     }
                     Sent::Own(Step::Resume) => {
                         let held_since = self.own.held_since.take();
-                        let mark = self.direct(agreed.as_ref(), media, video).await;
+                        let mark = self.direct(agreed.as_ref(), false, media, video).await;
                         if let Some((since, sent_then)) = held_since {
                             self.own.ms += at.duration_since(since).as_millis() as u64;
                             self.own.rtp_sent += mark.sent.saturating_sub(sent_then);
@@ -726,10 +742,12 @@ impl Reoffers {
     /// Point each stream where `agreed` says: send only where the far end lets us and we are not
     /// holding, to the address it names. Without a description we could read, the streams keep
     /// their addresses and what the far end allowed before. Returns the counters (RTP sent,
-    /// received and decoded) at the moment the changes took effect.
+    /// received and decoded) at the moment the changes took effect. `unacknowledged` says that this
+    /// is by an answer of ours, which has yet to go out.
     async fn direct(
         &mut self,
         agreed: Option<&CallNegotiated>,
+        unacknowledged: bool,
         media: &MediaHandle,
         video: Option<&VideoHandle>,
     ) -> Mark {
@@ -761,6 +779,7 @@ impl Reoffers {
                         agreed.audio.direction,
                         AUDIO_LOST_AFTER,
                         holding,
+                        unacknowledged,
                     )
                 }),
             )
@@ -772,7 +791,13 @@ impl Reoffers {
                     video_sends && !holding,
                     video_agreed.map(|v| v.remote),
                     video_agreed.and_then(|v| {
-                        stream_keys(v.crypto.as_ref(), v.direction, VIDEO_LOST_AFTER, holding)
+                        stream_keys(
+                            v.crypto.as_ref(),
+                            v.direction,
+                            VIDEO_LOST_AFTER,
+                            holding,
+                            unacknowledged,
+                        )
                     }),
                     self.crypto.is_some(),
                 )
@@ -853,7 +878,7 @@ impl Reoffers {
             .answer_reinvite_with(answer.to_bytes().into(), &[], Instant::now())
             .ok()?;
         let was_sending = self.sending;
-        let mark = self.direct(Some(&negotiated), media, video).await;
+        let mark = self.direct(Some(&negotiated), true, media, video).await;
         let change = match (was_sending, self.sending) {
             (true, false) => {
                 self.remote.count += 1;

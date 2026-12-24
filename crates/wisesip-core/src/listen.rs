@@ -5,7 +5,7 @@ use crate::client::{Account, Client, Ids, RegisterError, RegistrationHandle, sle
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_bye};
 use crate::gate::Ends;
-use crate::hold::{Change, Heard, Own, Reoffers, Step};
+use crate::hold::{Change, Heard, Own, Reoffers, Step, acknowledge};
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
     MediaHandle, MediaSession, SilenceGuard,
@@ -820,7 +820,8 @@ impl Client {
                     }
                     Some(Incoming::Ack { request, .. }) => {
                         if let Some(call) = &mut active {
-                            call.call.handle_ack(&request);
+                            let video = call.video.as_ref();
+                            acknowledge(&mut call.call, &request, &call.media, video);
                         }
                     }
                     // A CANCEL is its own transaction: it never goes through `handle_request`.

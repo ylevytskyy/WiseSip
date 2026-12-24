@@ -22,7 +22,7 @@ pub(crate) const AUDIO_LOST_AFTER: Duration = Duration::from_millis(60);
 /// The same for video: three pictures at 15 a second.
 pub(crate) const VIDEO_LOST_AFTER: Duration = Duration::from_millis(200);
 
-/// For how long after a re-INVITE that is looked for.
+/// For how long after a re-INVITE, or the ACK of one that is the far end's, that is looked for.
 const LOST_WITHIN: Duration = Duration::from_secs(5);
 
 /// How many packets or pictures those are.
@@ -252,7 +252,7 @@ struct DtlsPath {
     /// Ours and theirs. Nothing passes before they are there.
     sessions: Option<[Box<dyn SrtpSession>; 2]>,
     /// For how long we have listened, and heard nothing, since the far end last sent, was told by a
-    /// re-INVITE that it is to send, or got the keys for it.
+    /// re-INVITE that it is to send, acknowledged our answer to its own, or got the keys for it.
     silence: Duration,
     /// When that was last counted, or began.
     looked: Instant,
@@ -266,6 +266,8 @@ struct DtlsPath {
     kept: Option<Vec<u8>>,
     /// Until when silence of the far end means that it has lost the association.
     watched_until: Option<Instant>,
+    /// As in [`StreamKeys`], until [`Protection::acknowledged`].
+    unacknowledged: bool,
     /// A handshake that we began anew, as the client, and its deadline. It takes the place of
     /// the other if it gives keys, and until then changes nothing.
     renewal: Option<(Box<dyn DtlsHandshake>, Instant)>,
@@ -280,10 +282,13 @@ pub(crate) struct StreamKeys {
     pub(crate) patience: Option<Duration>,
     /// We hold the call.
     pub(crate) held: bool,
+    /// They are our answer to a re-INVITE of the far end, which may not have it yet.
+    pub(crate) unacknowledged: bool,
 }
 
 impl DtlsPath {
-    /// Begin anew if the far end is silent since a re-INVITE that has it send. Asterisk, without
+    /// Begin anew if the far end is silent since a re-INVITE that has it send; since its ACK, if the
+    /// re-INVITE was its own. Asterisk, without
     /// ICE, forgets the association with each re-INVITE, though it says `connection:existing`; as
     /// the server it then waits for a hello, and can send nothing.
     ///
@@ -374,6 +379,18 @@ impl Protection {
             path.held = new.held;
             // It may have forgotten a hello of ours that it has not answered yet.
             path.renewal = None;
+            path.unacknowledged = new.unacknowledged;
+            path.watched_until = (!new.unacknowledged).then(|| path.looked + LOST_WITHIN);
+        }
+    }
+
+    /// The far end has our answer to its re-INVITE. Asterisk loses the association when it reads
+    /// that answer: a hello of ours that came before would be lost with it, and there is no other.
+    pub(crate) fn acknowledged(&mut self) {
+        if let State::Dtls(path) = &mut self.state
+            && std::mem::take(&mut path.unacknowledged)
+        {
+            path.heard();
             path.watched_until = Some(path.looked + LOST_WITHIN);
         }
     }
@@ -417,6 +434,7 @@ impl Protection {
                 hold_is_out: false,
                 kept: None,
                 watched_until: None,
+                unacknowledged: false,
                 renewal: None,
             }),
             Err(e) => {
@@ -809,6 +827,7 @@ mod tests {
             agreed,
             patience: Some(AUDIO_LOST_AFTER),
             held: false,
+            unacknowledged: false,
         };
         protection.reinvited(&keys, false, remote);
         protection
@@ -841,6 +860,39 @@ mod tests {
         assert_eq!(protection.handshake(Some((&[22], remote)), at(205)), []);
         assert!(protection.is_ready());
         assert_eq!(protection.handshake(None, at(220)), []);
+    }
+
+    /// The far end may lose the association only when it has our answer to its re-INVITE.
+    #[test]
+    fn silence_counts_from_the_ack_of_our_answer() {
+        let mut protection = reinvited(true);
+        let State::Dtls(path) = &protection.state else {
+            panic!("no DTLS");
+        };
+        let keys = StreamKeys {
+            agreed: AgreedKeys::Dtls(path.peer.clone()),
+            patience: Some(AUDIO_LOST_AFTER),
+            held: false,
+            unacknowledged: true,
+        };
+        let remote = path.remote;
+        protection.reinvited(&keys, false, remote);
+        let look_from = |protection: &mut Protection, begin: Instant, looks: u32| {
+            let times = (1..=looks).map(|n| begin + Duration::from_millis(20) * n);
+            times
+                .take_while(|now| protection.handshake(None, *now).is_empty())
+                .count()
+        };
+        let begin = Instant::now();
+        assert_eq!(look_from(&mut protection, begin, 500), 500);
+        protection.acknowledged();
+        assert_eq!(look_from(&mut protection, Instant::now(), 500), 3);
+        // One that comes again, or for nothing, brings no other.
+        protection.acknowledged();
+        if let State::Dtls(path) = &mut protection.state {
+            path.renewal = None;
+        }
+        assert_eq!(look_from(&mut protection, Instant::now(), 500), 500);
     }
 
     /// Its packets may wait behind a datagram of the handshake: only the next look tells.

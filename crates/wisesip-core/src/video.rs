@@ -352,6 +352,8 @@ enum VideoCommand {
     },
     /// Our hold goes out, or was refused.
     Holding(bool),
+    /// The far end has our answer to its re-INVITE.
+    Acknowledged,
     /// Answer with the stream's counters as they are now.
     Snapshot(oneshot::Sender<VideoStats>),
 }
@@ -395,6 +397,11 @@ impl VideoHandle {
     /// Our hold goes out, or was refused: see [`Protection::holding`].
     pub(crate) fn holding(&self, held: bool) {
         let _ = self.commands.send(VideoCommand::Holding(held));
+    }
+
+    /// The far end has our answer to its re-INVITE: see [`Protection::acknowledged`].
+    pub(crate) fn acknowledged(&self) {
+        let _ = self.commands.send(VideoCommand::Acknowledged);
     }
 
     /// The stream's counters now. `None` when the thread is gone.
@@ -534,6 +541,7 @@ impl Run {
             while let Ok(command) = self.commands.try_recv() {
                 match command {
                     VideoCommand::Holding(held) => self.protection.holding(held),
+                    VideoCommand::Acknowledged => self.protection.acknowledged(),
                     VideoCommand::Snapshot(reply) => {
                         let _ = reply.send(self.stream.stats());
                     }
