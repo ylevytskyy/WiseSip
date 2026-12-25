@@ -16,8 +16,8 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 
 > **Status: pre-1.0.** Voice and video calls, several accounts and encrypted chat work today, tested against
 > Asterisk. Calls can be encrypted ([SRTP](docs/srtp.md), off by default). [NAT traversal](docs/nat.md) has only begun: STUN
-> and ICE for audio calls are in the CLI, not in the SDKs, and there is no TURN. The SDKs are built from this checkout rather
-> than installed from a registry. See the [roadmap](#roadmap).
+> and ICE take audio calls through a router in the CLI (tested with Linux ones), not in the SDKs, and there is no TURN. The
+> SDKs are built from this checkout rather than installed from a registry. See the [roadmap](#roadmap).
 
 ## Why WiseSip
 
@@ -209,8 +209,8 @@ are in [conformance/](conformance/README.md) (its chat scenarios run on Swift an
 
 Planned for v1:
 
-- **NAT traversal** (under way, [what works today](docs/nat.md)): public addresses from STUN in calls, TURN relays, ICE for video
-  and DTLS calls, and the settings in every SDK.
+- **NAT traversal** (under way, [what works today](docs/nat.md)): TURN relays, ICE for video and
+  DTLS calls, and the settings in every SDK.
 - **More codecs:** Opus; VP8 and H.265 later; hardware codecs (VideoToolbox, MediaCodec, Media Foundation, VA-API).
 - **Call transfer:** blind and attended (REFER).
 - **More platforms:** a Web SDK (wasm Core for signalling, browser WebRTC for media, [ADR 0003](docs/adr/0003-web-uses-browser-webrtc.md)),

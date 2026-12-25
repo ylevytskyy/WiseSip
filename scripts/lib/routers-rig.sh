@@ -1,0 +1,66 @@
+# shellcheck shell=bash
+# Two clients behind a router of their own each, in Docker; outside, a STUN server, our test proxy and a PBX of this
+# run's own. Sourced after scripts/lib/nat-rig.sh and scripts/lib/ice-rig.sh, whose names, images and extensions it uses.
+#
+# A router forgets a UDP flow after 30 s of silence, as the strictest usual ones do. What comes from outside to an outer
+# port without a flow is dropped without an answer: Linux would otherwise remember it as a flow of the router itself, and
+# move the client's own packets to that address to another port.
+#
+# Docker's gateway passes packets on between its networks. The internet does not know the way to a private address, so
+# nothing on the outer network has a default route.
+routers_rig_up() {
+  local side
+  docker image inspect "$PBX_IMAGE" >/dev/null || return 1
+  docker build --quiet -t "$NAT_IMAGE" docker/nat >/dev/null || return 1
+  for side in in in2 out; do docker network create "$NAT-$side" >/dev/null || return 1; done
+  docker run -d --rm --name "$NAT-server" --network "$NAT-out" "$COTURN_IMAGE" \
+    -n --stun-only --listening-port=3478 --no-tls --log-file=stdout >/dev/null || return 1
+  linux_run -d --name "$NAT-proxy" --network "$NAT-out" "$LINUX_IMAGE" \
+    /work/target/release/wisesip-testproxy --port 5060 >/dev/null || return 1
+  pbx_create "$NAT-out" && docker start "$NAT-pbx" >/dev/null || return 1
+  router_up "$NAT-router" "$NAT-in" && router_up "$NAT-router2" "$NAT-in2" || return 1
+  client_up client "$NAT-in" "$NAT-router" && client_up other "$NAT-in2" "$NAT-router2" || return 1
+  for side in router router2 server proxy pbx; do
+    docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-$side" "$NAT_IMAGE" \
+      sh -c 'ip route del default; ip route add blackhole default' || return 1
+  done
+  ROUTER_OUT="$(nat_ip "$NAT-router" "$NAT-out")"
+  ROUTER2_OUT="$(nat_ip "$NAT-router2" "$NAT-out")"
+  SERVER_IP="$(nat_ip "$NAT-server" "$NAT-out")"
+  PROXY_IP="$(nat_ip "$NAT-proxy" "$NAT-out")"
+  PBX_IP="$(nat_ip "$NAT-pbx" "$NAT-out")"
+  CLIENT_IP="$(nat_ip "$NAT-client" "$NAT-in")"
+  OTHER_IP="$(nat_ip "$NAT-other" "$NAT-in2")"
+  [[ -n "$ROUTER_OUT" && -n "$ROUTER2_OUT" && -n "$SERVER_IP" && -n "$PROXY_IP" && -n "$PBX_IP" ]] || return 1
+  [[ -n "$CLIENT_IP" && -n "$OTHER_IP" ]] || return 1
+  pbx_ready
+}
+
+router_up() {  # <name> <inner network>
+  local ip outer
+  docker run -d --rm --init --name "$1" --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
+    --sysctl net.netfilter.nf_conntrack_udp_timeout=30 --sysctl net.netfilter.nf_conntrack_udp_timeout_stream=30 \
+    --network "$NAT-out" "$NAT_IMAGE" sleep infinity >/dev/null && docker network connect "$2" "$1" || return 1
+  ip="$(nat_ip "$1" "$NAT-out")"
+  outer="$(docker exec "$1" ip -o -4 addr show | awk -v ip="$ip" 'index($4, ip "/") == 1 { print $2 }')"
+  [[ -n "$outer" ]] || return 1
+  docker exec "$1" sh -ec "
+    iptables -P FORWARD DROP
+    iptables -A FORWARD ! -i $outer -j ACCEPT
+    iptables -A FORWARD -i $outer -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    iptables -A INPUT -i $outer -p udp -j DROP
+    iptables -t nat -A POSTROUTING -o $outer -j MASQUERADE"
+}
+
+client_up() {  # <name> <inner network> <its router>
+  linux_run -d --name "$NAT-$1" --network "$2" "$LINUX_IMAGE" sleep infinity >/dev/null || return 1
+  docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-$1" "$NAT_IMAGE" \
+    ip route replace default via "$(nat_ip "$3" "$2")"
+}
+
+routers_rig_down() {
+  local name names=()
+  for name in client other router router2 server proxy pbx capture capture2 capture3 capture4; do names+=("$NAT-$name"); done
+  docker rm -f -v "${names[@]}" >/dev/null 2>&1 || true
+  docker network rm "$NAT-in" "$NAT-in2" "$NAT-out" >/dev/null 2>&1 || true
+}

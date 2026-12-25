@@ -1,18 +1,21 @@
 //! Taking calls: stay registered, answer each incoming INVITE, one call at a time.
 
 use crate::call::{CallReport, EndReason, NO_STATUS, SILENT_BYE_WAIT, last_heard};
-use crate::client::{Account, Client, Ids, RegisterError, RegistrationHandle, sleep_until};
+use crate::client::{
+    Account, Client, Gathering, Ids, RegisterError, RegistrationHandle, sleep_until,
+};
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_bye};
 use crate::gate::Ends;
 use crate::hold::{Change, Heard, Own, Reoffers, Step, acknowledge};
-use crate::ice::IcePair;
+use crate::ice::{IcePair, add_public};
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
     MediaHandle, MediaSession, SilenceGuard, new_pair,
 };
 use crate::peer::after_angle;
 use crate::state::CallId;
+use crate::stun::Public;
 use crate::video::{VideoHandle, VideoOptions, VideoSession};
 use std::{
     fmt, io,
@@ -24,7 +27,8 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_ice::Role;
 use wisesip_sdp::{
-    AudioFormat, CallNegotiated, LocalAudio, LocalVideo, SessionDescription, answer_call,
+    AgreedKeys, AudioFormat, CallNegotiated, LocalAudio, LocalVideo, SessionDescription,
+    answer_call,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage, Uri,
@@ -304,6 +308,18 @@ struct Ringing {
     end: RingEnd,
     /// The id the call was given when it began to ring.
     id: Option<CallId>,
+    /// Our public address is still being looked for: no answer goes out before that ends.
+    gathering: Option<Gathering>,
+    /// The answer, with video or without, that a command gave meanwhile.
+    accepted: Option<bool>,
+}
+
+/// What the search for the public address of the call that rings gives; never ready without one.
+async fn gathered(ringing: &mut Option<Ringing>) -> Option<Public> {
+    match ringing.as_mut().and_then(|r| r.gathering.as_mut()) {
+        Some(gathering) => gathering.await,
+        None => std::future::pending().await,
+    }
 }
 
 /// What the final response will be.
@@ -326,6 +342,24 @@ struct Prepared {
     local: LocalAudio,
     local_video: Option<LocalVideo>,
     cname: String,
+}
+
+impl Prepared {
+    /// Say in the answer to `offer` that we receive at `public`.
+    fn name(mut self, public: Public, offer: &[u8]) -> Prepared {
+        if let Some(ice) = &mut self.local.ice {
+            add_public(ice, public.addresses);
+        }
+        let agreed = wisesip_sdp::parse(offer)
+            .ok()
+            .and_then(|offer| answer_call(&offer, &self.local, self.local_video.as_ref()).ok());
+        if let Some((answer, negotiated)) = agreed {
+            (self.answer, self.negotiated) = (answer, negotiated);
+        }
+        let ice = self.local.ice.clone();
+        self.media = self.media.with_ice(ice, Role::Controlled).keeping(public);
+        self
+    }
 }
 
 type Requests = mpsc::UnboundedReceiver<Incoming>;
@@ -713,7 +747,10 @@ impl Client {
                 active.as_ref().map(|a| a.media.pair.clone()),
                 active.as_ref().and_then(|a| a.pair),
             );
-            let ring_due = ringing.as_ref().and_then(|r| r.due);
+            let ring_due = ringing
+                .as_ref()
+                .filter(|r| r.gathering.is_none())
+                .and_then(|r| r.due);
             tokio::select! {
                 () = &mut shutdown => {
                     if let Some(mut call) = ringing.take() {
@@ -727,7 +764,14 @@ impl Client {
                 }
                 command = control.next() => match command {
                     CallCommand::Answer { video: with_video } => {
-                        if let Some(call) = ringing.take_if(|r| matches!(r.end, RingEnd::Manual(_))) {
+                        // An answer with video names our own address, whatever the search gives.
+                        let waits = |r: &Ringing| {
+                            r.gathering.is_some()
+                                && matches!(&r.end, RingEnd::Manual(p) if !with_video || p.negotiated.video.is_none())
+                        };
+                        if let Some(call) = ringing.as_mut().filter(|r| waits(r)) {
+                            call.accepted = Some(with_video);
+                        } else if let Some(call) = ringing.take_if(|r| matches!(r.end, RingEnd::Manual(_))) {
                             self.answer_manual(call, with_video, &settings, progress, &mut active, &mut ended);
                         }
                     }
@@ -926,7 +970,8 @@ impl Client {
                             // No wait: the final response follows the 180 at once.
                             if ringing
                                 .as_ref()
-                                .is_some_and(|r| r.due.is_some_and(|due| due <= tokio::time::Instant::now()))
+                                .is_some_and(|r| r.gathering.is_none()
+                                    && r.due.is_some_and(|due| due <= tokio::time::Instant::now()))
                                 && let Some(call) = ringing.take()
                             {
                                 self.end_ringing(call, &settings, progress, &mut active, &mut ended);
@@ -940,6 +985,28 @@ impl Client {
                 () = sleep_until(ring_due) => {
                     if let Some(call) = ringing.take() {
                         self.end_ringing(call, &settings, progress, &mut active, &mut ended);
+                    }
+                }
+                public = gathered(&mut ringing) => {
+                    if let Some(mut call) = ringing.take() {
+                        call.gathering = None;
+                        if let Some(public) = public {
+                            call.end = match call.end {
+                                RingEnd::Answer(p) => {
+                                    RingEnd::Answer(Box::new(p.name(public, call.call.offer())))
+                                }
+                                RingEnd::Manual(p) => {
+                                    RingEnd::Manual(Box::new(p.name(public, call.call.offer())))
+                                }
+                                refuse => refuse,
+                            };
+                        }
+                        match call.accepted {
+                            Some(video) => {
+                                self.answer_manual(call, video, &settings, progress, &mut active, &mut ended);
+                            }
+                            None => ringing = Some(call),
+                        }
                     }
                 }
                 pair = pair => {
@@ -1097,6 +1164,8 @@ impl Client {
                 due: Some(now + options.reject_after),
                 end: RingEnd::Refuse(refusal),
                 id: None,
+                gathering: None,
+                accepted: None,
             });
         }
         // The sockets, and the source and sink (checked once already when listening began).
@@ -1149,6 +1218,10 @@ impl Client {
             invite.headers.call_id().unwrap_or_default().to_string(),
             id,
         );
+        // A call with DTLS or video goes without ICE; a command may still refuse the video.
+        let dtls = matches!(negotiated.audio.crypto, Some(AgreedKeys::Dtls(_)));
+        let without_ice = dtls || (negotiated.video.is_some() && !manual);
+        let gathering = self.find_public(&media).filter(|_| !without_ice);
         let prepared = Box::new(Prepared {
             media,
             video: video_session,
@@ -1171,6 +1244,8 @@ impl Client {
                 RingEnd::Answer(prepared)
             },
             id,
+            gathering,
+            accepted: None,
         })
     }
 
@@ -1192,6 +1267,7 @@ impl Client {
             due,
             end,
             id,
+            ..
         } = ringing;
         let RingEnd::Manual(mut prepared) = end else {
             return;
@@ -1219,6 +1295,8 @@ impl Client {
             due,
             end: RingEnd::Answer(prepared),
             id,
+            gathering: None,
+            accepted: None,
         };
         self.end_ringing(ringing, settings, progress, active, ended);
     }

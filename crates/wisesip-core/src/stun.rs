@@ -7,10 +7,15 @@ use std::{
     hash::BuildHasher,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, time::timeout_at};
-use wisesip_ice::{Binding, BindingError, Step, TransactionId};
+use tokio::{
+    net::UdpSocket,
+    task::JoinHandle,
+    time::{timeout, timeout_at},
+};
+use wisesip_ice::{Binding, BindingError, Builder, Class, Step, TransactionId, stun::BINDING};
 
 pub use wisesip_ice::Timing;
 
@@ -92,6 +97,78 @@ pub async fn public_address_from(
     public_address(&UdpSocket::bind(any).await?, server, timing).await
 }
 
+/// How long the public address may hold up an offer or an answer, the server's name included.
+const GATHERING: Duration = Duration::from_secs(1);
+
+/// A router forgets a flow that nothing goes through; no usual one does so sooner than 30 s.
+const KEPT_ALIVE_EVERY: Duration = Duration::from_secs(15);
+
+/// The public addresses of the sockets for RTP and for RTCP. While it lives, the router keeps them.
+#[derive(Debug)]
+pub(crate) struct Public {
+    pub(crate) addresses: [SocketAddr; 2],
+    keeping: JoinHandle<()>,
+}
+
+impl Drop for Public {
+    fn drop(&mut self) {
+        self.keeping.abort();
+    }
+}
+
+/// Ask the STUN server at `host` for the public addresses of `sockets`. `None` when one of them
+/// does not come in time: a far end could not be told of only one.
+pub(crate) async fn find_public(
+    sockets: [Arc<UdpSocket>; 2],
+    host: String,
+    port: u16,
+) -> Option<Public> {
+    let ask = async {
+        let ipv4 = sockets[0].local_addr()?.is_ipv4();
+        let servers = lookup(&host, port).await?;
+        let server = servers.into_iter().find(|a| a.is_ipv4() == ipv4);
+        let server = server.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no address of the socket's family")
+        })?;
+        let timing = Timing::default();
+        let (rtp, rtcp) = tokio::try_join!(
+            public_address(&sockets[0], server, timing),
+            public_address(&sockets[1], server, timing),
+        )?;
+        Ok::<_, StunQueryError>((server, [rtp, rtcp]))
+    };
+    let (server, addresses) = match timeout(GATHERING, ask).await {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => {
+            tracing::warn!("no public address for this call: {e}");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("no public address for this call: the STUN server took too long");
+            return None;
+        }
+    };
+    // In a description these would mean a call on hold or a stream that is refused.
+    let usable =
+        |a: &SocketAddr| !a.ip().is_unspecified() && !a.ip().is_multicast() && a.port() != 0;
+    if !addresses.iter().all(usable) {
+        tracing::warn!("no public address for this call: the STUN server gave {addresses:?}");
+        return None;
+    }
+    let keeping = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(KEPT_ALIVE_EVERY).await;
+            for socket in &sockets {
+                let indication = Builder::new(Class::Indication, BINDING, random_transaction());
+                if let Ok(indication) = indication.finish(None, true) {
+                    let _ = socket.send_to(&indication, server).await;
+                }
+            }
+        }
+    });
+    Some(Public { addresses, keeping })
+}
+
 /// 96 bits that nobody outside can guess, without a crypto crate. std takes the 128-bit key of a
 /// `RandomState` from the operating system's random numbers, once per thread, and counts it up for
 /// each new one; its hash (SipHash) is made not to reveal the key or what it gives for another.
@@ -106,8 +183,8 @@ pub(crate) fn random_transaction() -> TransactionId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashSet, time::Duration};
-    use wisesip_ice::{Builder, Class, Message, stun::attr};
+    use std::collections::HashSet;
+    use wisesip_ice::{Message, stun::attr};
 
     const QUICK: Timing = Timing {
         first_wait: Duration::from_millis(100),

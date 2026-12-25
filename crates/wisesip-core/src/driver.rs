@@ -931,10 +931,19 @@ fn with_our_via(
 ) -> (Request, String) {
     let sent_by = sent_by(local_addr, to);
     let branch = branches.next();
+    // Behind a NAT that address is not where the response has to go (RFC 3581).
+    let rport = if branches.protocol == "UDP" {
+        ";rport"
+    } else {
+        ""
+    };
     let mut headers = Headers::new();
     headers.push(
         "Via",
-        format!("SIP/2.0/{} {sent_by};branch={branch}", branches.protocol),
+        format!(
+            "SIP/2.0/{} {sent_by}{rport};branch={branch}",
+            branches.protocol
+        ),
     );
     for (name, value) in request.headers.iter() {
         if !is_via(name) {

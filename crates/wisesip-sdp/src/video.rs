@@ -68,7 +68,7 @@ pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription 
                 .as_ref(),
         ),
     ];
-    describe(local, lines)
+    describe(local, local.address, lines)
 }
 
 fn video_line(
@@ -294,7 +294,7 @@ pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> Sess
         match keep {
             Some((keep, rtcp_mux)) => {
                 if agreed.audio.ice.is_none() {
-                    ice::remove(media);
+                    ice::remove(media, rtcp_mux);
                 } else if rtcp_mux {
                     ice::remove_rtcp(media);
                 }

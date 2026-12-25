@@ -225,6 +225,10 @@ struct AccountArgs {
     /// Look for the way to the far end with ICE, for calls with audio only and without DTLS.
     #[arg(long, value_enum, default_value_t)]
     ice: IceArg,
+    /// STUN server to ask for this device's public address before a call, as `host` or
+    /// `host:port` (default port: 3478). Needs `--ice on`.
+    #[arg(long, value_parser = stun_server)]
+    stun: Option<(String, u16)>,
 }
 
 #[derive(Args)]
@@ -469,6 +473,7 @@ async fn main() -> ExitCode {
                 ca_file,
                 encryption: Default::default(),
                 ice: Default::default(),
+                stun: None,
             };
             register(account).await
         }
@@ -622,6 +627,10 @@ async fn chat(_args: ChatArgs) -> ExitCode {
 }
 
 async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
+    if args.stun.is_some() && matches!(args.ice, IceArg::Off) {
+        eprintln!("--stun needs --ice on");
+        return Err(ExitCode::from(2));
+    }
     let setup = |what: &str, e: std::io::Error| {
         eprintln!("{what}: {e}");
         ExitCode::from(2)
@@ -666,7 +675,10 @@ async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
         IceArg::Off => Ice::Off,
         IceArg::On => Ice::On,
     };
-    let client = Client::new(driver).with_ice(ice);
+    let mut client = Client::new(driver).with_ice(ice);
+    if let Some((host, port)) = args.stun {
+        client = client.with_stun_server(host, port);
+    }
     let client = args.encryption.apply(client).map_err(|why| {
         eprintln!("{why}");
         ExitCode::from(2)

@@ -65,7 +65,8 @@ pub struct LocalAudio {
     /// the same, with `UDP/TLS/RTP/SAVP` and a fingerprint.
     pub crypto: Option<LocalKey>,
     /// Our side of ICE: offered, and taken when the far end has it. Not yet with DTLS or video:
-    /// a call that has one of them goes without.
+    /// a call that has one of them goes without. A server-reflexive candidate in it is where we
+    /// receive for a far end without ICE too, instead of `address` and `port`.
     pub ice: Option<IceDescription>,
 }
 
@@ -111,8 +112,12 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
         .iter()
         .map(|f| (f.payload_type(), *f))
         .collect();
+    let dtls = local.crypto.as_ref().and_then(|c| c.dtls);
+    let ice = local.ice.as_ref();
+    let ice = ice.filter(|_| !dtls.is_some_and(|dtls| dtls.offered));
+    let ours = ours_at(local, ice);
     let mut line = audio_line(
-        local.port,
+        ours.port(),
         &formats,
         Some(OFFERED_EVENT_PAYLOAD_TYPE),
         Direction::SendRecv,
@@ -123,13 +128,10 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
             .map(|c| KeyLines::offered(&c.key, c.dtls.as_ref()))
             .as_ref(),
     );
-    let dtls = local.crypto.as_ref().and_then(|c| c.dtls);
-    if let Some(ours) = &local.ice
-        && !dtls.is_some_and(|dtls| dtls.offered)
-    {
-        ice::add(&mut line, ours, true, true);
+    if let Some(ice) = ice {
+        ice::add(&mut line, ice, true, true);
     }
-    describe(local, vec![line])
+    describe(local, ours.ip(), vec![line])
 }
 
 /// Answer `offer`: take its first audio stream that shares a format with us, in the offerer's
@@ -221,6 +223,9 @@ pub(crate) fn answer_audio_at(
     let remote = remote_of(offer, media)?;
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
+    let ours = local.ice.as_ref();
+    let ours = ours.filter(|_| !matches!(crypto, Some(AgreedKeys::Dtls(_))));
+    let named = ours_at(local, ours);
 
     let mut answered: Vec<Media> = offer
         .media
@@ -229,7 +234,7 @@ pub(crate) fn answer_audio_at(
         .map(|(i, m)| {
             if i == index {
                 audio_line(
-                    local.port,
+                    named.port(),
                     &[(payload_type, format)],
                     event_payload_type,
                     direction,
@@ -250,26 +255,24 @@ pub(crate) fn answer_audio_at(
         })
         .collect();
     let line = &mut answered[index];
-    let ice = match &local.ice {
-        Some(ours) if !matches!(crypto, Some(AgreedKeys::Dtls(_))) => {
-            let muxed = has_mux(media);
-            match ice::of(offer, media, muxed) {
-                FarIce::Usable(theirs) => {
-                    ice::add(line, ours, muxed, false);
-                    Some(theirs)
-                }
-                FarIce::Rewritten => {
-                    ice::add_mismatch(line);
-                    None
-                }
-                FarIce::None => None,
-            }
+    let ice = ours.and_then(|ours| {
+        let muxed = has_mux(media);
+        let theirs = ice::of(offer, media, muxed);
+        if let FarIce::Usable(theirs) = theirs {
+            ice::add(line, ours, muxed, false);
+            return Some(theirs);
         }
-        _ => None,
-    };
+        if !has_mux(line) {
+            ice::add_rtcp(line, ours);
+        }
+        if let FarIce::Rewritten = theirs {
+            ice::add_mismatch(line);
+        }
+        None
+    });
     let rtcp_mux = has_mux(line);
     Ok((
-        describe(local, answered),
+        describe(local, named.ip(), answered),
         Negotiated {
             format,
             payload_type,
@@ -466,7 +469,18 @@ pub(crate) fn audio_line(
     }
 }
 
-pub(crate) fn describe(local: &LocalAudio, media: Vec<Media>) -> SessionDescription {
+/// Where we say that we receive: the public address among the candidates of `ice`, if there is one.
+fn ours_at(local: &LocalAudio, ice: Option<&IceDescription>) -> SocketAddr {
+    ice.and_then(|ice| ice::named(ice, 1))
+        .unwrap_or_else(|| SocketAddr::new(local.address, local.port))
+}
+
+/// The session of `local` with these lines, which receive at `address`.
+pub(crate) fn describe(
+    local: &LocalAudio,
+    address: IpAddr,
+    media: Vec<Media>,
+) -> SessionDescription {
     SessionDescription {
         origin: Origin {
             username: "wisesip".to_string(),
@@ -476,7 +490,7 @@ pub(crate) fn describe(local: &LocalAudio, media: Vec<Media>) -> SessionDescript
             address: local.address.to_string(),
         },
         session_name: "-".to_string(),
-        connection: Some(Connection::new(local.address)),
+        connection: Some(Connection::new(address)),
         timing: (0, 0),
         attributes: Vec::new(),
         media,

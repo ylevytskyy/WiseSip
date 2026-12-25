@@ -81,6 +81,7 @@ class Side:
             found = re.search(pattern, sdp, re.M)
             return found.group(1) if found else default
         self.address = (one(r"^c=IN IP4 (\S+)"), int(one(r"^m=audio (\d+)", 0)))
+        self.ports = {int(port) for port in re.findall(r"^a=candidate:.* (\d+) typ host", sdp, re.M)}
         self.ufrag, self.password = one(r"^a=ice-ufrag:(\S+)"), one(r"^a=ice-pwd:(\S+)")
         self.muxed = bool(re.search(r"^a=rtcp-mux\r?$", sdp, re.M))
         self.candidates = {(ip, int(port)): int(component) for component, ip, port in
@@ -104,7 +105,7 @@ def main():
         unusable("no offer with ICE and its answer")
 
     # Everything else of the client's sockets, whatever its address there.
-    ports = {ours.address[1], ours.address[1] + 1}
+    ports = ours.ports
     sent, received, checks = [], [], 0
     is_checked, checked_by, answered = set(), set(), set()
     for source, target, payload in packets:

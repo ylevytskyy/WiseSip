@@ -291,3 +291,114 @@ fn video_and_dtls_go_without_ice() {
 fn the_password_is_not_in_debug_output() {
     assert!(!format!("{:?}", local("192.0.2.1", 4000)).contains(PASSWORD));
 }
+
+/// `local`, seen from the internet as `rtp` and `rtcp` of 203.0.113.5.
+fn behind_a_router(ip: &str, port: u16, rtp: u16, rtcp: u16) -> LocalAudio {
+    let mut local = local(ip, port);
+    let ice = local.ice.as_mut().unwrap();
+    for (component, public) in [(1, rtp), (2, rtcp)] {
+        ice.candidates.push(IceCandidate {
+            foundation: "2".into(),
+            component,
+            priority: 1_694_498_816 - u32::from(component),
+            address: format!("203.0.113.5:{public}").parse().unwrap(),
+            kind: IceKind::ServerReflexive,
+            related: Some(ice.candidates[usize::from(component) - 1].address),
+        });
+    }
+    local
+}
+
+#[test]
+fn the_public_address_is_the_one_named_first() {
+    let caller = behind_a_router("192.168.1.2", 4000, 61000, 62000);
+    let offer = audio_offer(&caller);
+    let on_wire = text(&offer);
+    for line in [
+        "c=IN IP4 203.0.113.5\r\n",
+        "m=audio 61000 ",
+        "a=rtcp:62000\r\n",
+        "a=candidate:1 1 UDP 2130706431 192.168.1.2 4000 typ host\r\n",
+        "a=candidate:2 1 UDP 1694498815 203.0.113.5 61000 typ srflx raddr 192.168.1.2 rport 4000\r\n",
+        "a=candidate:2 2 UDP 1694498814 203.0.113.5 62000 typ srflx raddr 192.168.1.2 rport 4001\r\n",
+    ] {
+        assert!(on_wire.contains(line), "{line:?} in {on_wire}");
+    }
+    // The far end finds that address among the candidates: nobody has rewritten it.
+    for mux in ["a=rtcp-mux\r\n", ""] {
+        let offer = sent(&offer, "a=rtcp-mux\r\n", mux);
+        let callee = behind_a_router("192.168.7.7", 5000, 51000, 52000);
+        let (answer, agreed) = answer_audio(&offer, &callee).unwrap();
+        assert!(agreed.ice.is_some());
+        assert_eq!(agreed.remote, "203.0.113.5:61000".parse().unwrap());
+        let on_wire = text(&answer);
+        assert!(on_wire.contains("m=audio 51000 ") && on_wire.contains("c=IN IP4 203.0.113.5"));
+        assert_eq!(on_wire.contains("a=rtcp:52000\r\n"), mux.is_empty());
+        let taken = accept_answer(&audio_offer(&caller), &whole(&answer)).unwrap();
+        assert!(taken.ice.is_some());
+    }
+}
+
+/// The far end takes RTCP to be on the next port unless told.
+#[test]
+fn a_far_end_without_ice_is_told_where_the_public_rtcp_is() {
+    let mut plain = local("192.0.2.1", 4000);
+    plain.ice = None;
+    for (rtcp, told) in [(51001, false), (52000, true)] {
+        let callee = behind_a_router("192.168.7.7", 5000, 51000, rtcp);
+        let (answer, agreed) = answer_audio(&audio_offer(&plain), &callee).unwrap();
+        assert_eq!(agreed.ice, None);
+        let on_wire = text(&answer);
+        assert!(on_wire.contains("c=IN IP4 203.0.113.5\r\n") && on_wire.contains("m=audio 51000 "));
+        assert_eq!(
+            on_wire.contains(&format!("a=rtcp:{rtcp}\r\n")),
+            told,
+            "{on_wire}"
+        );
+        assert!(!on_wire.contains("candidate") && !on_wire.contains("ice-"));
+
+        // As the one that called: what is repeated later says it too.
+        let offer = audio_offer(&callee);
+        let (answer, _) = answer_audio(&whole(&offer), &plain).unwrap();
+        let audio = accept_answer(&offer, &whole(&answer)).unwrap();
+        let agreed = CallNegotiated { audio, video: None };
+        let again = text(&reoffer(
+            &agreed_offer(&offer, &agreed),
+            Direction::SendOnly,
+            None,
+        ));
+        assert!(again.contains("c=IN IP4 203.0.113.5\r\n") && again.contains("m=audio 51000 "));
+        assert_eq!(
+            again.contains(&format!("a=rtcp:{rtcp}\r\n")),
+            told,
+            "{again}"
+        );
+        assert!(!again.contains("candidate") && !again.contains("ice-"));
+    }
+}
+
+#[test]
+fn an_rtcp_mapping_on_another_address_is_named_whole() {
+    let mut caller = behind_a_router("192.168.1.2", 4000, 61000, 62000);
+    caller.ice.as_mut().unwrap().candidates[3].address = "203.0.113.6:62000".parse().unwrap();
+    let offer = audio_offer(&caller);
+    assert!(text(&offer).contains("a=rtcp:62000 IN IP4 203.0.113.6\r\n"));
+    let offer = sent(&offer, "a=rtcp-mux\r\n", "");
+    let (_, agreed) = answer_audio(&offer, &local("192.0.2.2", 5000)).unwrap();
+    assert!(agreed.ice.is_some(), "taken for a rewritten one");
+}
+
+/// When ICE begins again it is answered without, and the public address stays.
+#[test]
+fn an_offer_taken_without_its_ice_gets_the_public_address() {
+    let offer = whole(&audio_offer(&local("192.0.2.1", 4000)));
+    let callee = behind_a_router("192.168.7.7", 5000, 51000, 51001);
+    let (answer, agreed) = answer_audio(&without_ice(&offer), &callee).unwrap();
+    assert_eq!(agreed.ice, None);
+    let on_wire = text(&answer);
+    assert!(
+        on_wire.contains("m=audio 51000 ") && !on_wire.contains("candidate"),
+        "{on_wire}"
+    );
+    assert!(!on_wire.contains("ice-mismatch"));
+}

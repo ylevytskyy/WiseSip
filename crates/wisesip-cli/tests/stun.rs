@@ -73,3 +73,15 @@ fn a_server_that_is_no_address_is_a_usage_error() {
         assert_eq!(code, Some(2), "{bad:?}: {stderr}");
     }
 }
+
+#[test]
+fn a_stun_server_for_calls_needs_ice() {
+    let out = Command::new(env!("CARGO_BIN_EXE_wisesip"))
+        .args(["call", "1", "--duration", "1", "--stun", "127.0.0.1"])
+        .args(["--user", "1", "--password", "1", "--domain", "127.0.0.1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("--stun needs --ice on"), "{said}");
+}

@@ -8,7 +8,7 @@ use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
 use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
-use crate::ice::IcePair;
+use crate::ice::{IcePair, add_public};
 use crate::live::VideoIo;
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
@@ -466,32 +466,6 @@ impl Client {
         resolve(host, port, self.driver.local_addr()).await
     }
 
-    /// [`look_up`](Self::look_up), unless the call is ended first: a hang-up, a stop and a lost
-    /// registration are read at once, and win when they are there with the answer of the lookup.
-    /// The call is then ended as a hang-up before any answer ends it.
-    async fn look_up_unless_ended(
-        &self,
-        host: &str,
-        port: u16,
-        control: &mut Control<'_>,
-    ) -> Result<SocketAddr, CallError> {
-        let lookup = self.look_up(host, port);
-        tokio::pin!(lookup);
-        loop {
-            tokio::select! {
-                biased;
-                command = control.next() => {
-                    if matches!(command, CallCommand::HangUp | CallCommand::Stop) {
-                        control.stop |= matches!(command, CallCommand::Stop);
-                        return Err(CallError::Cancelled);
-                    }
-                    // Nothing else can be asked of a call that is not up yet.
-                }
-                found = &mut lookup => return found.map_err(CallError::Transport),
-            }
-        }
-    }
-
     /// The call itself, once registered.
     #[allow(clippy::too_many_arguments)]
     async fn call_registered(
@@ -508,11 +482,8 @@ impl Client {
         let (host, port) = account.server();
         // It may take long, and the phone dials by now: requests are answered meanwhile, and a
         // hang-up, a stop or a lost registration ends the call, with nothing sent.
-        let mut queue = control.queue.take();
-        let lookup = self.look_up_unless_ended(&host, port, control);
-        let proxy = refusing(queue.as_deref_mut(), lookup).await;
-        control.queue = queue;
-        let proxy = proxy?;
+        let proxy = unless_ended(control, self.look_up(&host, port)).await?;
+        let proxy = proxy.map_err(CallError::Transport)?;
         let contact = self.driver.contact_addr(proxy);
         let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
         let (video_session, local_video) = self
@@ -530,7 +501,15 @@ impl Client {
         if ice.is_some() && without_ice {
             tracing::warn!("no ICE: a call with video or DTLS cannot use it yet");
         }
-        let ice = ice.filter(|_| !without_ice);
+        let mut ice = ice.filter(|_| !without_ice);
+        let mut media = media;
+        if let Some(ice) = &mut ice
+            && let Some(gathering) = self.find_public(&media)
+            && let Some(public) = unless_ended(control, gathering).await?
+        {
+            add_public(ice, public.addresses);
+            media = media.keeping(public);
+        }
         let media = media.with_ice(ice.clone(), Role::Controlling);
         let local = LocalAudio {
             address: contact.ip(),
@@ -1185,6 +1164,35 @@ pub(crate) fn last_heard(media: &MediaHandle, video: Option<&VideoHandle>) -> Op
         .into_iter()
         .flatten()
         .max()
+}
+
+/// Do `work` before a call of ours has its INVITE, unless the call is ended first: a hang-up, a
+/// stop and a lost registration are read at once, and win when they are there with the output.
+/// The call is then ended as a hang-up before any answer ends it. Requests are answered meanwhile.
+async fn unless_ended<T>(
+    control: &mut Control<'_>,
+    work: impl Future<Output = T>,
+) -> Result<T, CallError> {
+    let mut queue = control.queue.take();
+    let watched = async {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                command = control.next() => {
+                    if matches!(command, CallCommand::HangUp | CallCommand::Stop) {
+                        control.stop |= matches!(command, CallCommand::Stop);
+                        return Err(CallError::Cancelled);
+                    }
+                    // Nothing else can be asked of a call that is not up yet.
+                }
+                output = &mut work => return Ok(output),
+            }
+        }
+    };
+    let output = refusing(queue.as_deref_mut(), watched).await;
+    control.queue = queue;
+    output
 }
 
 /// Run `work`, before a call of ours has its INVITE: what is in `queue`, and what comes, is

@@ -20,6 +20,7 @@ use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
     AgreedKeys, CallNegotiated, Direction, InlineKey, LocalAudio, LocalVideo, SessionDescription,
     accept_call_answer, answer_call_limited, as_offer, has_unusable_video_keys, reoffer,
+    without_ice,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage,
@@ -948,15 +949,18 @@ impl Reoffers {
                 }
             }
         }
-        let answer = |local: &LocalAudio, video: Option<&LocalVideo>| {
+        let answer = |offer, local: &LocalAudio, video: Option<&LocalVideo>| {
             answer_call_limited(offer, local, video, direction, Some(&self.last_sent)).ok()
         };
-        let mut agreed = answer(&local, local_video.as_ref())?;
+        let plain;
+        let mut taken = offer;
+        let mut agreed = answer(taken, &local, local_video.as_ref())?;
         // ICE that begins, or begins again, is answered without: the audio then goes to the address
         // in the description.
         if agreed.1.audio.ice.is_some() && ice_of(&agreed.1) != self.ice {
-            local.ice = None;
-            agreed = answer(&local, local_video.as_ref())?;
+            plain = without_ice(offer);
+            taken = &plain;
+            agreed = answer(taken, &local, local_video.as_ref())?;
         }
         let new = &agreed.1;
         // Video that is declined for keys of a kind we do not take is refused, not dropped.
@@ -984,7 +988,7 @@ impl Reoffers {
                     *key? = self.new_key()?;
                 }
             }
-            agreed = answer(&local, local_video.as_ref())?;
+            agreed = answer(taken, &local, local_video.as_ref())?;
             if let (Some(ours), Some(new)) = (&mut self.local.crypto, local.crypto) {
                 ours.key = new.key;
             }

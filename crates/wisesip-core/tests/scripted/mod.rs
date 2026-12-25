@@ -264,12 +264,14 @@ pub async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Optio
 
 /// The call and its far end, both to their end.
 pub async fn both<A, B>(call: impl Future<Output = A>, far: impl Future<Output = B>) -> (A, B) {
+    let (call, far) = (Box::pin(call), Box::pin(far));
     to_its_end(async { tokio::join!(call, far) }).await
 }
 
 /// What `call` gives at its end, which must come.
 pub async fn to_its_end<T>(call: impl Future<Output = T>) -> T {
-    let ended = within(Duration::from_secs(20), call).await;
+    // On the heap: a debug build would copy a whole call to the thread's small stack each time.
+    let ended = within(Duration::from_secs(20), Box::pin(call)).await;
     ended.expect("the call has no end")
 }
 
@@ -712,13 +714,13 @@ pub async fn listen_by<T>(
     progress: mpsc::UnboundedSender<ListenProgress>,
     script: impl Future<Output = T>,
 ) -> T {
-    let listening = client.listen_with_video(
+    let listening = Box::pin(client.listen_with_video(
         server.account(),
         options,
         camera(),
         std::future::pending(),
         progress,
-    );
+    ));
     tokio::select! {
         ended = listening => panic!("stopped listening: {ended:?}"),
         done = script => done,

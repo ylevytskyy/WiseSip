@@ -6,23 +6,36 @@
 # media gets through there: a call has sound only over the second candidate, the PBX's address on the other network.
 PBX_IMAGE="${WISESIP_PBX_IMAGE:-wisesip-asterisk:latest}"
 
-ice_rig_up() {
+pbx_create() {  # <network>: the PBX, not started yet
   local name conf
-  docker image inspect "$PBX_IMAGE" >/dev/null || return 1
-  docker build --quiet -t "$NAT_IMAGE" docker/nat >/dev/null || return 1
-  docker network create "$NAT-in" >/dev/null && docker network create "$NAT-out" >/dev/null || return 1
   conf="$(mktemp -d)"
   cp docker/asterisk/config/pjsip.conf "$conf/"
   for name in 1251:yes 1252:no; do
     ice_endpoint "${name%:*}" "${name#*:}" >>"$conf/pjsip.conf"
   done
   printf '[general]\n[logfiles]\nconsole => notice,warning,error,debug,verbose\n' >"$conf/logger.conf"
-  docker create --name "$NAT-pbx" --network "$NAT-in" "$PBX_IMAGE" >/dev/null \
+  docker create --name "$NAT-pbx" --network "$1" "$PBX_IMAGE" >/dev/null \
     && docker cp -q "$conf/pjsip.conf" "$NAT-pbx:/etc/asterisk/" \
-    && docker cp -q "$conf/logger.conf" "$NAT-pbx:/etc/asterisk/" \
-    && docker network connect "$NAT-out" "$NAT-pbx" \
-    && docker start "$NAT-pbx" >/dev/null || return 1
+    && docker cp -q "$conf/logger.conf" "$NAT-pbx:/etc/asterisk/" || return 1
   rm -rf "$conf"
+}
+
+pbx_ready() {
+  for _ in $(seq 60); do
+    if docker exec "$NAT-pbx" asterisk -rx 'pjsip show endpoint 1252' 2>/dev/null | grep -q 'Endpoint: *1252'; then
+      docker exec "$NAT-pbx" asterisk -rx 'core set debug 5 res_rtp_asterisk.so' && return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+ice_rig_up() {
+  local name
+  docker image inspect "$PBX_IMAGE" >/dev/null || return 1
+  docker build --quiet -t "$NAT_IMAGE" docker/nat >/dev/null || return 1
+  docker network create "$NAT-in" >/dev/null && docker network create "$NAT-out" >/dev/null || return 1
+  pbx_create "$NAT-in" && docker network connect "$NAT-out" "$NAT-pbx" && docker start "$NAT-pbx" >/dev/null || return 1
   for name in client other; do
     linux_run -d --name "$NAT-$name" --network "$NAT-in" "$LINUX_IMAGE" sleep infinity >/dev/null \
       && docker network connect "$NAT-out" "$NAT-$name" || return 1
@@ -32,13 +45,7 @@ ice_rig_up() {
   CLIENT_IP="$(nat_ip "$NAT-client" "$NAT-in")"
   OTHER_IP="$(nat_ip "$NAT-other" "$NAT-in")"
   [[ -n "$PBX_IP" && -n "$PBX_SECOND" && -n "$CLIENT_IP" && -n "$OTHER_IP" ]] || return 1
-  for _ in $(seq 60); do
-    if docker exec "$NAT-pbx" asterisk -rx 'pjsip show endpoint 1252' 2>/dev/null | grep -q 'Endpoint: *1252'; then
-      docker exec "$NAT-pbx" asterisk -rx 'core set debug 5 res_rtp_asterisk.so' && return 0
-    fi
-    sleep 0.5
-  done
-  return 1
+  pbx_ready
 }
 
 ice_endpoint() {  # <user> <rtcp_mux yes|no>: rtp_symmetric is off, so that the PBX does not follow our packets by itself

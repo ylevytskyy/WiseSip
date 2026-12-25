@@ -6,6 +6,10 @@
 #     ice-audio        a call to Asterisk takes ICE's pair while the SDP's address is dead; two of our clients connect
 #     ice-audio-nomux  the first again, with RTCP on a port and a pair of its own
 #     ice-fallback     a call with ICE to an extension without it is an ordinary one
+#     nat-pbx          from behind a router: a call to Asterisk, which sends only where ICE or the SDP says
+#     nat-direct       two clients behind a router each: the audio goes from one router to the other
+#     nat-incoming     the same after 60 s of ringing, with routers that forget a flow after 30; and a STUN server that
+#                      never answers holds nothing up
 #
 # Exit 0: all passed. 1: one failed. 2: a check could not run. Logs and captures: .logs/nat/<stage>/.
 # WISESIP_NAT_CLI: a Linux CLI to test instead of building one, as a path under the repository.
@@ -14,11 +18,12 @@ cd "$(dirname "$0")/.."
 source scripts/lib/linux-cli.sh
 source scripts/lib/nat-rig.sh
 source scripts/lib/ice-rig.sh
+source scripts/lib/routers-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -29,9 +34,10 @@ fail() { echo "FAIL $STAGE: $*"; exit 1; }
 docker info >/dev/null 2>&1 || setup_error "Docker is not running"
 RIG=""
 cleanup() {
-  [[ "$RIG" != ice ]] || docker logs "$NAT-pbx" >"$LOGS/asterisk.log" 2>&1 || true
+  [[ "$RIG" != ice && "$RIG" != routers ]] || docker logs "$NAT-pbx" >"$LOGS/asterisk.log" 2>&1 || true
   nat_rig_down
   ice_rig_down
+  routers_rig_down
 }
 trap cleanup EXIT
 if [[ -n "${WISESIP_NAT_CLI:-}" ]]; then
@@ -40,7 +46,7 @@ else
   build_linux_cli >"$LOGS/build.log" 2>&1 || setup_error "the Linux build failed: $(tail -n 1 "$LOGS/build.log")"
 fi
 
-rig() {  # nat|ice: have that one up, and not the other
+rig() {  # nat|ice|routers: have that one up, and no other
   [[ "$RIG" != "$1" ]] || return 0
   cleanup
   RIG="$1"
@@ -99,26 +105,33 @@ for _ in range(3): s.sendto(b'unasked', ('$CLIENT_IP', 7))"
 
 # call <mode of ice-capture-check.py> <user> <password> <server> <port> <target>: 8 s with a tone of 440 Hz from the
 # client, which must come back or, from another client, be one of 880 Hz. Everything is recorded in $LOG_DIR.
+# STUN: more options of the client. CALL_CHECK=later: only record; `call_check` judges.
+STUN=()
 call() {
-  local mode="$1" hz="${7:-440}" out="$LOG_DIR/$6.out" share line verdict=0
+  local out="$LOG_DIR/$6.out"
   docker run -d --rm --init --cap-add NET_ADMIN --network "container:$NAT-client" --name "$NAT-capture" \
     -v "$PWD/$LOG_DIR:/logs" "$NAT_IMAGE" tcpdump -i any -U -s 0 -w "/logs/$6.pcap" udp >/dev/null
   docker logs -f "$NAT-capture" >"$LOG_DIR/$6-tcpdump.log" 2>&1 &
   wait_for "$LOG_DIR/$6-tcpdump.log" "listening on" "the capture did not start"
-  docker exec "$NAT-client" "$LINUX_BIN" call "$6" --user "$2" --password "$3" --domain "$4" --port "$5" --ice on \
+  docker exec "$NAT-client" "$LINUX_BIN" call "$6" --user "$2" --password "$3" --domain "$4" --port "$5" --ice on ${STUN[@]+"${STUN[@]}"} \
     --duration 8 --audio-source tone:440 --audio-sink "file:/work/$LOG_DIR/$6.wav" >"$out" 2>&1 \
     || fail "the call to $6: $(tail -n 1 "$out")"
   sleep 1.5  # tcpdump gets packets from the kernel in blocks, up to a second late
   docker stop -t 2 "$NAT-capture" >/dev/null
   wait_for "$LOG_DIR/$6-tcpdump.log" "dropped by kernel" "the capture did not end"
   grep -q "^0 packets dropped by kernel" "$LOG_DIR/$6-tcpdump.log" || setup_error "the capture has gaps"
+  [[ "${CALL_CHECK:-}" == later ]] || call_check "$1" "$6" "${7:-440}"
+}
+
+call_check() {  # <mode> <target> <hz>
+  local share line verdict=0 out="$LOG_DIR/$2.out"
   line="$(grep '^ICE ' "$out" || true)"
-  python3 -I scripts/ice-capture-check.py "$mode" "$LOG_DIR/$6.pcap" "$CLIENT_IP" "$line" >"$LOG_DIR/$6-check.txt" || verdict=$?
-  (( verdict != 2 )) || setup_error "$(cat "$LOG_DIR/$6-check.txt")"
-  (( verdict == 0 )) || fail "$(cat "$LOG_DIR/$6-check.txt")"
-  share="$(python3 -I scripts/lib/tone-share.py "$LOG_DIR/$6.wav" "$hz")" || fail "the sound of $6: $share"
-  (( share >= 90 )) || fail "only $share % of the sound of $6 is the tone of $hz Hz"
-  echo "  $6: $(cat "$LOG_DIR/$6-check.txt"); $share % of the sound is the tone"
+  python3 -I scripts/ice-capture-check.py "$1" "$LOG_DIR/$2.pcap" "$CLIENT_IP" "$line" >"$LOG_DIR/$2-check.txt" || verdict=$?
+  (( verdict != 2 )) || setup_error "$(cat "$LOG_DIR/$2-check.txt")"
+  (( verdict == 0 )) || fail "$(cat "$LOG_DIR/$2-check.txt")"
+  share="$(python3 -I scripts/lib/tone-share.py "$LOG_DIR/$2.wav" "$3")" || fail "the sound of $2: $share"
+  (( share >= 90 )) || fail "only $share % of the sound of $2 is the tone of $3 Hz"
+  echo "  $2: $(cat "$LOG_DIR/$2-check.txt"); $share % of the sound is the tone"
 }
 
 pbx_completed() {  # <lines of the PBX's log before the call>: the PBX says that ICE completed
@@ -152,10 +165,127 @@ stage_ice_direct() {
   (( $(python3 -I scripts/lib/tone-share.py "$LOG_DIR/listener.wav" 440) >= 90 )) || fail "the listener did not hear the caller"
 }
 
+# record <container> <name>: everything UDP in its network, on every interface, until `recorded <name>`.
+record() {
+  docker run -d --rm --init --cap-add NET_ADMIN --network "container:$NAT-$1" --name "$NAT-$2" \
+    -v "$PWD/$LOG_DIR:/logs" "$NAT_IMAGE" tcpdump -i any -U -s 0 -w "/logs/$2.pcap" udp >/dev/null
+  docker logs -f "$NAT-$2" >"$LOG_DIR/$2-tcpdump.log" 2>&1 &
+  wait_for "$LOG_DIR/$2-tcpdump.log" "listening on" "the capture did not start"
+}
+
+recorded() {
+  sleep 1.5  # as in `call`
+  docker stop -t 2 "$NAT-$1" >/dev/null
+  wait_for "$LOG_DIR/$1-tcpdump.log" "dropped by kernel" "the capture did not end"
+  grep -q "^0 packets dropped by kernel" "$LOG_DIR/$1-tcpdump.log" || setup_error "the capture has gaps"
+}
+
+router_check() {  # <arguments of nat-capture-check.py>
+  local verdict=0 said
+  said="$(python3 -I scripts/nat-capture-check.py "$@")" || verdict=$?
+  (( verdict != 2 )) || setup_error "$said"
+  (( verdict == 0 )) || fail "$said"
+  echo "  $said"
+}
+
+heard() {  # <wav> <hz> <who>
+  local share
+  share="$(python3 -I scripts/lib/tone-share.py "$1" "$2" 2>&1)" || share=0
+  echo "  $3: $share % of the sound is the tone of $2 Hz"
+  (( share >= 90 ))
+}
+
+# plain_call <user> <password> <server> <port> <target> <hz>: the call as it was before, without ICE or STUN.
+plain_call() {
+  docker exec "$NAT-client" "$LINUX_BIN" call "$5" --user "$1" --password "$2" --domain "$3" --port "$4" \
+    --duration 8 --audio-source tone:440 --audio-sink "file:/work/$LOG_DIR/$5.wav" >"$LOG_DIR/$5.out" 2>&1 || true
+  grep -q '^ANSWERED' "$LOG_DIR/$5.out" || setup_error "the call was not answered: $(tail -n 1 "$LOG_DIR/$5.out")"
+}
+
+stage_nat_pbx() {
+  local before
+  if [[ "${WISESIP_NAT_BREAK:-}" == ice-off ]]; then
+    plain_call 1251 test1251 "$PBX_IP" 5070 9001
+    heard "$LOG_DIR/9001.wav" 440 "the echo" || fail "the caller does not hear the echo"
+    return
+  fi
+  before="$(pbx_lines)"
+  record router capture2
+  STUN=(--stun "$SERVER_IP")
+  call pair 1251 test1251 "$PBX_IP" 5070 9001
+  recorded capture2
+  pbx_completed "$before"
+  router_check media "$LOG_DIR/capture2.pcap" "$CLIENT_IP" "$ROUTER_OUT" "$PBX_IP"
+}
+
+# between_routers <seconds of ringing>: the client calls the other one, through the proxy.
+between_routers() {
+  local ours theirs options=(--ice on --stun "$SERVER_IP") ok=0
+  [[ "${WISESIP_NAT_BREAK:-}" != ice-off ]] || options=()
+  record router capture2
+  record router2 capture3
+  docker exec "$NAT-other" "$LINUX_BIN" listen --auto-answer --answer-after "$1" --max-calls 1 --user 1003 --password none \
+    --domain "$PROXY_IP" --port 5060 ${options[@]+"${options[@]}"} --audio-source tone:880 \
+    --audio-sink "file:/work/$LOG_DIR/listener.wav" >"$LOG_DIR/listener.out" 2>&1 &
+  wait_for "$LOG_DIR/listener.out" LISTENING "the listener did not start"
+  if (( $1 > 0 )); then
+    # What router 2 remembers, twice a second, each time with the time after it was read. Ends with the container.
+    docker exec -d "$NAT-router2" python3 -c "import subprocess, time
+with open('/tmp/table', 'w', buffering=1) as f:
+    while True:
+        table = subprocess.run(['conntrack', '-L', '-p', 'udp'], capture_output=True, text=True).stdout
+        f.write(table + f'at {time.time()}\\n')
+        time.sleep(0.5)"
+  fi
+  if [[ "${WISESIP_NAT_BREAK:-}" == ice-off ]]; then
+    plain_call 1001 none "$PROXY_IP" 5060 1003 880
+    wait_for "$LOG_DIR/listener.out" "^ENDED" "the listener did not end"
+    heard "$LOG_DIR/1003.wav" 880 "the caller" || ok=1
+    heard "$LOG_DIR/listener.wav" 440 "the listener" || ok=1
+    (( ok == 0 )) || fail "no audio in at least one direction"
+    return
+  fi
+  STUN=(--stun "$SERVER_IP")
+  CALL_CHECK=later call pair 1001 none "$PROXY_IP" 5060 1003 880
+  wait_for "$LOG_DIR/listener.out" "^ENDED" "the listener did not end"
+  recorded capture2
+  recorded capture3
+  if (( $1 > 0 )); then
+    docker exec "$NAT-router2" cat /tmp/table >"$LOG_DIR/table.txt"
+    router_check kept "$LOG_DIR/capture3.pcap" "$OTHER_IP" "$ROUTER2_OUT" "$SERVER_IP" "$LOG_DIR/table.txt" "$1"
+  fi
+  call_check pair 1003 880
+  router_check media "$LOG_DIR/capture2.pcap" "$CLIENT_IP" "$ROUTER_OUT" "$ROUTER2_OUT"
+  router_check media "$LOG_DIR/capture3.pcap" "$OTHER_IP" "$ROUTER2_OUT" "$ROUTER_OUT"
+  heard "$LOG_DIR/listener.wav" 440 "the listener" || fail "the listener did not hear the caller"
+  ours="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\1 \2/p' "$LOG_DIR/1003.out")"
+  theirs="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\2 \1/p' "$LOG_DIR/listener.out")"
+  [[ -n "$ours" && "$ours" == "$theirs" ]] || fail "the pairs differ: $ours and $theirs"
+}
+
+# A STUN server that never answers: nothing listens on that port of the proxy, and its refusals do not get through.
+stage_silent_stun() {
+  local silent="$PROXY_IP:9"
+  docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-proxy" "$NAT_IMAGE" \
+    iptables -I INPUT -p udp --dport 9 -j DROP
+  docker exec "$NAT-other" "$LINUX_BIN" listen --auto-answer --max-calls 2 --user 1004 --password none --domain "$PROXY_IP" \
+    --port 5060 --ice on --stun "$silent" >"$LOG_DIR/silent-listener.out" 2>&1 &
+  wait_for "$LOG_DIR/silent-listener.out" LISTENING "the second listener did not start"
+  docker exec "$NAT-proxy" python3 -I /work/scripts/silent-stun-caller.py "$PROXY_IP" 1004 >"$LOG_DIR/silent-caller.txt" \
+    || fail "$(tail -n 1 "$LOG_DIR/silent-caller.txt")"
+  sed 's/^/  /' "$LOG_DIR/silent-caller.txt"
+  record client capture4
+  docker exec "$NAT-client" "$LINUX_BIN" call 404 --user 1001 --password none --domain "$PROXY_IP" --port 5060 --ice on \
+    --stun "$silent" --duration 1 >"$LOG_DIR/silent-call.out" 2>&1 || true
+  recorded capture4
+  router_check offered "$LOG_DIR/capture4.pcap" "$CLIENT_IP" "$PROXY_IP"
+}
+
 for STAGE in "$@"; do
   LOG_DIR="$LOGS/$STAGE${WISESIP_NAT_BREAK:+-$WISESIP_NAT_BREAK}"
   rm -rf "$LOG_DIR"
   mkdir -p "$LOG_DIR"
+  STUN=()
   case "$STAGE" in
     stun)
       rig nat
@@ -174,6 +304,19 @@ for STAGE in "$@"; do
       rig ice
       call plain 1001 test1001 "$PBX_IP" 5070 9001
       ! grep -q '^ICE ' "$LOG_DIR/9001.out" || fail "the client says that it has a pair"
+      echo "PASS $STAGE" ;;
+    nat-pbx)
+      rig routers
+      stage_nat_pbx
+      echo "PASS $STAGE" ;;
+    nat-direct)
+      rig routers
+      between_routers 0
+      echo "PASS $STAGE" ;;
+    nat-incoming)
+      rig routers
+      between_routers 60
+      stage_silent_stun
       echo "PASS $STAGE" ;;
   esac
 done

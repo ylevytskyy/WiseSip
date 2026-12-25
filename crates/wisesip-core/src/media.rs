@@ -7,6 +7,7 @@ use crate::ice::{IcePair, Route, is_stun};
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use crate::state::CallId;
+use crate::stun::Public;
 use std::{
     fmt, io,
     net::{IpAddr, SocketAddr},
@@ -384,14 +385,16 @@ pub(crate) fn first_sequence(random: u64) -> u16 {
 /// The sockets of one call's audio, bound before the offer or answer names their port.
 #[derive(Debug)]
 pub struct MediaSession {
-    rtp: UdpSocket,
+    rtp: Arc<UdpSocket>,
     /// The socket of `rtp` once more, to read what is there now. The runtime only knows what was
     /// there when it looked last, and that is long ago when this process stood still since.
     waiting: std::net::UdpSocket,
-    rtcp: UdpSocket,
+    rtcp: Arc<UdpSocket>,
     srtp: Option<Srtp>,
     /// Our side of ICE, if we offered or answered with one.
     ice: Option<(IceDescription, Role)>,
+    /// Keeps the router's mappings of the sockets, once the far end is told of them.
+    _public: Option<Public>,
 }
 
 impl MediaSession {
@@ -410,11 +413,12 @@ impl MediaSession {
             match UdpSocket::bind(SocketAddr::new(local, port + 1)).await {
                 Ok(rtcp) => {
                     return Ok(MediaSession {
-                        rtp: UdpSocket::from_std(rtp)?,
+                        rtp: Arc::new(UdpSocket::from_std(rtp)?),
                         waiting,
-                        rtcp,
+                        rtcp: Arc::new(rtcp),
                         srtp: None,
                         ice: None,
+                        _public: None,
                     });
                 }
                 Err(e) => last = e,
@@ -439,6 +443,17 @@ impl MediaSession {
     /// Look for the way to the far end with `ice`, as our description has it, if theirs has one too.
     pub(crate) fn with_ice(mut self, ice: Option<IceDescription>, role: Role) -> MediaSession {
         self.ice = ice.map(|ice| (ice, role));
+        self
+    }
+
+    /// The sockets of RTP and of RTCP, to ask for their public addresses before the media starts.
+    pub(crate) fn sockets(&self) -> [Arc<UdpSocket>; 2] {
+        [self.rtp.clone(), self.rtcp.clone()]
+    }
+
+    /// Keep the mappings of `public` as long as the session lives.
+    pub(crate) fn keeping(mut self, public: Public) -> MediaSession {
+        self._public = Some(public);
         self
     }
 
@@ -467,8 +482,11 @@ impl MediaSession {
 
     /// The two sockets as blocking-free std sockets (RTP, RTCP), for a thread of their own.
     pub(crate) fn into_std(self) -> io::Result<(std::net::UdpSocket, std::net::UdpSocket)> {
-        let rtp = self.rtp.into_std()?;
-        let rtcp = self.rtcp.into_std()?;
+        let own = |socket| {
+            Arc::into_inner(socket).ok_or_else(|| io::Error::other("the socket is still in use"))
+        };
+        let rtp = own(self.rtp)?.into_std()?;
+        let rtcp = own(self.rtcp)?.into_std()?;
         rtp.set_nonblocking(true)?;
         rtcp.set_nonblocking(true)?;
         Ok((rtp, rtcp))

@@ -44,6 +44,24 @@ pub(crate) fn describe(address: IpAddr, rtp: u16, rtcp: u16) -> io::Result<IceDe
     })
 }
 
+/// Name in `ours` the `public` addresses of its sockets too. Without a NAT they are the same.
+pub(crate) fn add_public(ours: &mut IceDescription, public: [SocketAddr; 2]) {
+    let found = ours.candidates.iter().zip(public);
+    let found: Vec<_> = found
+        .map(|(host, address)| IceCandidate {
+            foundation: "2".to_string(),
+            priority: Kind::ServerReflexive.priority(u16::MAX, host.component),
+            address,
+            kind: IceKind::ServerReflexive,
+            related: Some(host.address),
+            ..host.clone()
+        })
+        .collect();
+    if found.iter().any(|c| c.related != Some(c.address)) {
+        ours.candidates.extend(found);
+    }
+}
+
 /// `length` characters of six random bits each, from the operating system.
 fn random_text(length: usize) -> io::Result<String> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

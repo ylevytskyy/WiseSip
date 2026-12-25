@@ -1,19 +1,12 @@
 //! ICE in a session description (RFC 8839): the credentials and candidates of one stream.
 
 use crate::crypto::attributes_for;
-use crate::session::{Attribute, Connection, Media, SessionDescription};
+use crate::session::{Attribute, Connection, Media, SessionDescription, address_type};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 /// Every attribute of a line that is only there for ICE.
-const ATTRIBUTES: [&str; 6] = [
-    "ice-ufrag",
-    "ice-pwd",
-    "ice-options",
-    "candidate",
-    "rtcp",
-    MISMATCH,
-];
+const ATTRIBUTES: [&str; 5] = ["ice-ufrag", "ice-pwd", "ice-options", "candidate", MISMATCH];
 const MISMATCH: &str = "ice-mismatch";
 
 /// How a candidate's address was found.
@@ -150,13 +143,11 @@ pub(crate) enum FarIce {
 /// in an offer the far end chooses, and both ways are there.
 pub(crate) fn add(media: &mut Media, ours: &IceDescription, muxed: bool, offer: bool) {
     let own_port = offer || !muxed;
-    let rtcp = ours.candidates.iter().find(|c| c.component == 2);
     if (muxed || offer) && !crate::crypto::has_mux(media) {
         media.attributes.push(attribute("rtcp-mux", None));
     }
-    if let Some(rtcp) = rtcp.filter(|_| own_port) {
-        let port = rtcp.address.port().to_string();
-        media.attributes.push(attribute("rtcp", Some(port)));
+    if own_port && let Some(rtcp) = named(ours, 2) {
+        media.attributes.push(rtcp_line(ours, rtcp));
     }
     media.attributes.extend([
         attribute("ice-ufrag", Some(ours.ufrag.clone())),
@@ -171,6 +162,47 @@ pub(crate) fn add(media: &mut Media, ours: &IceDescription, muxed: bool, offer: 
     );
 }
 
+/// The address of `component` that a far end without ICE goes by: the public one if we know it.
+pub(crate) fn named(ours: &IceDescription, component: u8) -> Option<SocketAddr> {
+    let of = |public: bool| {
+        ours.candidates
+            .iter()
+            .find(|c| c.component == component && (c.kind == IceKind::ServerReflexive) == public)
+    };
+    of(true).or_else(|| of(false)).map(|c| c.address)
+}
+
+/// Where RTCP comes, for a line that names the RTP address of `ours` (RFC 3605).
+fn rtcp_line(ours: &IceDescription, rtcp: SocketAddr) -> Attribute {
+    let mut value = rtcp.port().to_string();
+    if named(ours, 1).is_some_and(|rtp| rtp.ip() != rtcp.ip()) {
+        let kind = address_type(rtcp.ip());
+        value.push_str(&format!(" IN {kind} {}", rtcp.ip()));
+    }
+    attribute("rtcp", Some(value))
+}
+
+/// Say on `media`, an answer to a far end without ICE, where RTCP comes, unless that is the port
+/// after RTP's: what it expects.
+pub(crate) fn add_rtcp(media: &mut Media, ours: &IceDescription) {
+    if let (Some(rtp), Some(rtcp)) = (named(ours, 1), named(ours, 2))
+        && (rtcp.ip() != rtp.ip() || Some(rtcp.port()) != rtp.port().checked_add(1))
+    {
+        media.attributes.push(rtcp_line(ours, rtcp));
+    }
+}
+
+/// `offer` as if the far end had no ICE.
+pub fn without_ice(offer: &SessionDescription) -> SessionDescription {
+    let of_ice = |a: &Attribute| a.name.starts_with("ice-") || a.name == "candidate";
+    let mut offer = offer.clone();
+    offer.attributes.retain(|a| !of_ice(a));
+    for media in &mut offer.media {
+        media.attributes.retain(|a| !of_ice(a));
+    }
+    offer
+}
+
 /// Say on `media`, our answer, that the offer's ICE could not be used (section 4.2.5).
 pub(crate) fn add_mismatch(media: &mut Media) {
     media.attributes.push(attribute(MISMATCH, None));
@@ -181,11 +213,14 @@ pub(crate) fn remove_mismatch(media: &mut Media) {
     media.attributes.retain(|a| a.name != MISMATCH);
 }
 
-/// Take ICE from `media`, a line of ours.
-pub(crate) fn remove(media: &mut Media) {
-    media
-        .attributes
-        .retain(|a| !ATTRIBUTES.contains(&a.name.as_str()));
+/// Take ICE from `media`, a line of ours. The port of RTCP stays when the far end has to be told:
+/// it is not `muxed`, and not on the port after RTP's.
+pub(crate) fn remove(media: &mut Media, muxed: bool) {
+    let next = media.port.checked_add(1).map(|port| port.to_string());
+    media.attributes.retain(|a| match a.name.as_str() {
+        "rtcp" => !muxed && a.value != next,
+        name => !ATTRIBUTES.contains(&name),
+    });
 }
 
 /// Take the port of its own that RTCP was offered from `media`, a line of ours.

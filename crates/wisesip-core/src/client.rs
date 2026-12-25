@@ -5,6 +5,7 @@ use crate::dtls::DtlsProvider;
 use crate::ice::Ice;
 use crate::media::MediaSession;
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
+use crate::stun::Public;
 use crate::video::{VideoOptions, VideoSession};
 use std::{
     collections::hash_map::RandomState,
@@ -12,6 +13,7 @@ use std::{
     hash::{BuildHasher, Hash, Hasher},
     io,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -171,6 +173,8 @@ pub struct Client {
     /// `MediaEncryption::Optional`.
     plain_will_do: bool,
     ice: Ice,
+    /// Where the public address of a call's audio is asked for.
+    stun_server: Option<(String, u16)>,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -180,6 +184,9 @@ pub struct Client {
     #[cfg(test)]
     pub(crate) listen_gate: Option<std::sync::Arc<Checkpoint>>,
 }
+
+/// The search for the public addresses of a call's audio.
+pub(crate) type Gathering = Pin<Box<dyn Future<Output = Option<Public>> + Send>>;
 
 /// A place where a task waits in a test until it is let go, and says that it is there. A release
 /// is for the next task that has come or comes to wait and has not been released; one that was
@@ -235,6 +242,7 @@ impl Client {
             key_exchange: KeyExchange::default(),
             plain_will_do: false,
             ice: Ice::Off,
+            stun_server: None,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -265,6 +273,13 @@ impl Client {
         self
     }
 
+    /// Ask the STUN server at `host` and `port` for the public address of every call's audio, and
+    /// offer that too. Only with ICE; a call with video or with DTLS goes without.
+    pub fn with_stun_server(mut self, host: impl Into<String>, port: u16) -> Client {
+        self.stun_server = Some((host.into(), port));
+        self
+    }
+
     /// Our side of ICE for the audio on the sockets of `media`, which the far end finds at
     /// `address`. `None` when it is off.
     pub(crate) fn describe_ice(
@@ -276,6 +291,16 @@ impl Client {
         (self.ice == Ice::On)
             .then(|| crate::ice::describe(address, rtp, rtcp))
             .transpose()
+    }
+
+    /// Asks for the public addresses of `media`'s sockets. `None` when nobody is to be asked.
+    pub(crate) fn find_public(&self, media: &MediaSession) -> Option<Gathering> {
+        let (host, port) = self.stun_server.clone().filter(|_| self.ice == Ice::On)?;
+        Some(Box::pin(crate::stun::find_public(
+            media.sockets(),
+            host,
+            port,
+        )))
     }
 
     /// Encrypt the media of every call as `encryption` says, with SRTP from `srtp` and keys of its
