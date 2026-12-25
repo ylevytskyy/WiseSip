@@ -29,9 +29,11 @@ pub mod attr {
     pub const NONCE: u16 = 0x0015;
     pub const XOR_MAPPED_ADDRESS: u16 = 0x0020;
     pub const PRIORITY: u16 = 0x0024;
+    pub const USE_CANDIDATE: u16 = 0x0025;
     pub const SOFTWARE: u16 = 0x8022;
     pub const FINGERPRINT: u16 = 0x8028;
     pub const ICE_CONTROLLED: u16 = 0x8029;
+    pub const ICE_CONTROLLING: u16 = 0x802a;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

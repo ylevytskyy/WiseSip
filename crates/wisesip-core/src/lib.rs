@@ -12,6 +12,7 @@ pub mod dtls;
 pub mod e2e;
 mod gate;
 mod hold;
+pub mod ice;
 pub mod listen;
 pub mod live;
 mod lookup;
@@ -41,6 +42,7 @@ pub use e2e::{
     E2E_KEY_TIMEOUT, E2E_PENDING_MAX, E2E_TEXT_MAX, E2E_TEXT_MAX_UDP, E2E_WIRE_MAX, E2eEngine,
     E2eError, E2eEvent, E2eMessageId, E2eOutput, KEYS_CONTENT_TYPE, OLM_CONTENT_TYPE, WireId,
 };
+pub use ice::{Ice, IcePair};
 pub use listen::{
     ControlProgress, ListenError, ListenExit, ListenOptions, ListenProgress, Refusal,
 };

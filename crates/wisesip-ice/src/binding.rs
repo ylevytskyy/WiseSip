@@ -125,8 +125,8 @@ impl Binding {
             self.wait
         };
         self.wait = self.wait.saturating_mul(2);
-        // A wait past the end of the clock is as good as a day.
-        self.due = now.checked_add(wait).unwrap_or(now + DAY);
+        // A wait of more than a day is as good as a day, and no clock ends that soon.
+        self.due = now + wait.min(DAY);
         Step::Send(&self.request)
     }
 

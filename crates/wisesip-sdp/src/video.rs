@@ -4,6 +4,7 @@ use crate::crypto::{
     AgreedKeys, InlineKey, KeyLines, LocalDtls, OurKeys, accept_keys, answer_keys,
     asks_for_encryption, has_mux, remove_keys,
 };
+use crate::ice;
 use crate::negotiate::{
     LocalAudio, NegotiateError, Negotiated, OFFERED_EVENT_PAYLOAD_TYPE, accept_answer,
     answer_audio_at, answer_direction, audio_line, audio_offer, describe, is_known_profile,
@@ -195,6 +196,13 @@ fn answer_at(
     let Some((index, local_video, media, payload_type, remote, line, crypto)) = accepted else {
         return Ok((answer, CallNegotiated { audio, video: None }));
     };
+    if local.ice.is_some() {
+        let local = LocalAudio {
+            ice: None,
+            ..local.clone()
+        };
+        return answer_at(offer, &local, video, local_direction);
+    }
     let direction = answer_direction(offer.direction(media), local_direction);
     answer.media[index] = video_line(
         local_video.port,
@@ -261,7 +269,7 @@ pub fn accept_call_answer(
 /// re-offer keeps every media line of the session). The audio line the answer took keeps only
 /// the payload types that were agreed: the audio format and the events type, if there is one.
 /// The video line keeps only the agreed type, or is declined with port 0 when the answer
-/// declined it. A line keeps `a=rtcp-mux` if that was agreed for it. Every other line is
+/// declined it. A line keeps `a=rtcp-mux` and ICE if that was agreed for it. Every other line is
 /// declined. The origin is the offer's.
 pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> SessionDescription {
     let audio = offer.media.iter().position(is_live_audio);
@@ -285,6 +293,11 @@ pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> Sess
         };
         match keep {
             Some((keep, rtcp_mux)) => {
+                if agreed.audio.ice.is_none() {
+                    ice::remove(media);
+                } else if rtcp_mux {
+                    ice::remove_rtcp(media);
+                }
                 keep_payload_types(media, &keep);
                 // A session that is plain has no use for the key that was offered.
                 if agreed.audio.crypto.is_none() {

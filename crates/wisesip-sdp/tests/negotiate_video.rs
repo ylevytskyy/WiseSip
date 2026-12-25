@@ -12,6 +12,7 @@ fn local() -> LocalAudio {
         session_id: 77,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
         crypto: None,
+        ice: None,
     }
 }
 

@@ -95,7 +95,7 @@ pub async fn public_address_from(
 /// 96 bits that nobody outside can guess, without a crypto crate. std takes the 128-bit key of a
 /// `RandomState` from the operating system's random numbers, once per thread, and counts it up for
 /// each new one; its hash (SipHash) is made not to reveal the key or what it gives for another.
-fn random_transaction() -> TransactionId {
+pub(crate) fn random_transaction() -> TransactionId {
     let state = RandomState::new();
     let mut id = [0; 12];
     id[..8].copy_from_slice(&state.hash_one(0u8).to_be_bytes());
@@ -229,6 +229,23 @@ mod tests {
             let (answer, from) = tokio::join!(public_address_from(host, port, QUICK), serve);
             assert_eq!(answer.unwrap(), from);
         }
+    }
+
+    /// Longer than an Ethernet frame: the address comes after 1600 bytes of another attribute.
+    #[tokio::test]
+    async fn stun_reads_an_answer_of_more_than_1500_bytes() {
+        let ((client, address), (server, at)) = (bound().await, bound().await);
+        let serve = async {
+            let (id, from) = request(&server).await;
+            let answer = Builder::new(Class::Success, 1, id)
+                .attribute(attr::SOFTWARE, &[b'x'; 1600])
+                .xor_address(attr::XOR_MAPPED_ADDRESS, from)
+                .finish(None, true)
+                .unwrap();
+            server.send_to(&answer, from).await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(public_address(&client, at, QUICK), serve);
+        assert_eq!(answer.unwrap(), address);
     }
 
     #[test]

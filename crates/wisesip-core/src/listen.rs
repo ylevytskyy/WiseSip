@@ -6,9 +6,10 @@ use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_bye};
 use crate::gate::Ends;
 use crate::hold::{Change, Heard, Own, Reoffers, Step, acknowledge};
+use crate::ice::IcePair;
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
-    MediaHandle, MediaSession, SilenceGuard,
+    MediaHandle, MediaSession, SilenceGuard, new_pair,
 };
 use crate::peer::after_angle;
 use crate::state::CallId;
@@ -21,6 +22,7 @@ use std::{
     time::Instant,
 };
 use tokio::sync::mpsc;
+use wisesip_ice::Role;
 use wisesip_sdp::{
     AudioFormat, CallNegotiated, LocalAudio, LocalVideo, SessionDescription, answer_call,
 };
@@ -110,6 +112,8 @@ pub enum ListenProgress {
     Held,
     /// The caller accepted our resume: we send media again where it allows.
     Resumed,
+    /// ICE has found the way that the audio takes from now on.
+    IceConnected(IcePair),
     /// Our hold or resume failed with `status` (or the caller did not answer: 408): the call
     /// goes on as it was, or is hung up when the caller has no such call. `status` is
     /// [`NO_STATUS`] when nothing was sent because a re-INVITE of ours was still in flight.
@@ -276,6 +280,8 @@ struct Active {
     silence: SilenceGuard,
     /// What the far end's re-INVITEs need, and what they have done to the call.
     reoffers: Reoffers,
+    /// What was told of ICE.
+    pair: Option<IcePair>,
     /// When our digits go out, until they have been handed to the audio task.
     dtmf_due: Option<tokio::time::Instant>,
 }
@@ -703,6 +709,10 @@ impl Client {
                     .and_then(|a| a.video.as_ref())
                     .map(|v| v.keys_failed.clone()),
             );
+            let pair = new_pair(
+                active.as_ref().map(|a| a.media.pair.clone()),
+                active.as_ref().and_then(|a| a.pair),
+            );
             let ring_due = ringing.as_ref().and_then(|r| r.due);
             tokio::select! {
                 () = &mut shutdown => {
@@ -932,6 +942,12 @@ impl Client {
                         self.end_ringing(call, &settings, progress, &mut active, &mut ended);
                     }
                 }
+                pair = pair => {
+                    if let Some(call) = &mut active {
+                        call.pair = Some(pair);
+                        let _ = progress.send(ListenProgress::IceConnected(pair));
+                    }
+                }
                 () = sleep_until(dtmf_due) => {
                     if let Some(call) = &mut active {
                         call.dtmf_due = None;
@@ -1100,12 +1116,19 @@ impl Client {
             tx.respond(call.reject(500, "Server Internal Error"));
             return None;
         };
+        let ice = self
+            .describe_ice(&media, contact.ip())
+            .inspect_err(|e| tracing::warn!("no ICE: {e}"))
+            .ok()
+            .flatten();
+        let media = media.with_ice(ice.clone(), Role::Controlled);
         let local = LocalAudio {
             address: contact.ip(),
             port: media.local_port(),
             session_id: u64::from_str_radix(&ids.next(), 16).unwrap_or(1) >> 1,
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
             crypto,
+            ice,
         };
         let (video_session, local_video) = video_sockets.unzip();
         // No offer, an unreadable one, or one with nothing we support.
@@ -1358,6 +1381,7 @@ impl Client {
                     reoffers,
                     media: media.start_in_call(&negotiated.audio, source, sink, cname, gate),
                     video: video_handle,
+                    pair: None,
                     dtmf_due: (!settings.options.dtmf.is_empty()).then(|| {
                         tokio::time::Instant::from_std(answered_at + settings.options.dtmf_at)
                     }),
@@ -1513,6 +1537,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         };
         let agreed = CallNegotiated {
             audio: Negotiated {
@@ -1523,6 +1548,7 @@ mod tests {
                 event_payload_type: None,
                 crypto: None,
                 rtcp_mux: false,
+                ice: None,
             },
             video: None,
         };
@@ -1540,6 +1566,7 @@ mod tests {
             silence: SilenceGuard::new(Duration::ZERO, now),
             reoffers: Reoffers::new(local, None, offer, &agreed, None, Duration::ZERO),
             dtmf_due: None,
+            pair: None,
         };
         assert!(!gate.is_closed());
         let (_call, stopping) = active.leave(EndReason::LocalBye);

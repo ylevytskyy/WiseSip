@@ -2,6 +2,7 @@
 
 use crate::driver::{Driver, TxError};
 use crate::dtls::DtlsProvider;
+use crate::ice::Ice;
 use crate::media::MediaSession;
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
 use crate::video::{VideoOptions, VideoSession};
@@ -18,7 +19,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use wisesip_sdp::{LocalDtls, LocalKey, LocalVideo};
+use wisesip_sdp::{IceDescription, LocalDtls, LocalKey, LocalVideo};
 use wisesip_sip::digest::has_control_char;
 use wisesip_sip::registration::{Registration, RegistrationConfig, RegistrationEvent};
 use wisesip_sip::{Request, Response};
@@ -169,6 +170,7 @@ pub struct Client {
     key_exchange: KeyExchange,
     /// `MediaEncryption::Optional`.
     plain_will_do: bool,
+    ice: Ice,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -232,6 +234,7 @@ impl Client {
             srtp: None,
             key_exchange: KeyExchange::default(),
             plain_will_do: false,
+            ice: Ice::Off,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -254,6 +257,25 @@ impl Client {
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Client {
         self.keepalive_interval = interval;
         self
+    }
+
+    /// Look for a way to the far end of every call with ICE.
+    pub fn with_ice(mut self, ice: Ice) -> Client {
+        self.ice = ice;
+        self
+    }
+
+    /// Our side of ICE for the audio on the sockets of `media`, which the far end finds at
+    /// `address`. `None` when it is off.
+    pub(crate) fn describe_ice(
+        &self,
+        media: &MediaSession,
+        address: std::net::IpAddr,
+    ) -> io::Result<Option<IceDescription>> {
+        let (rtp, rtcp) = media.local_ports();
+        (self.ice == Ice::On)
+            .then(|| crate::ice::describe(address, rtp, rtcp))
+            .transpose()
     }
 
     /// Encrypt the media of every call as `encryption` says, with SRTP from `srtp` and keys of its

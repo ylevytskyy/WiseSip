@@ -295,6 +295,12 @@ fn remotes_of(agreed: &CallNegotiated) -> (SocketAddr, Option<SocketAddr>) {
     )
 }
 
+/// The far end's ICE user name, new with every start of ICE.
+fn ice_of(agreed: &CallNegotiated) -> Option<String> {
+    let ice = agreed.audio.ice.as_ref()?;
+    Some(ice.ufrag.clone())
+}
+
 /// The state a call needs to answer the far end's re-INVITEs and to send its own.
 pub(crate) struct Reoffers {
     local: LocalAudio,
@@ -314,6 +320,8 @@ pub(crate) struct Reoffers {
     /// The keys the audio and the video run on. Once there are keys the call stays encrypted.
     crypto: Option<AgreedKeys>,
     video_crypto: Option<AgreedKeys>,
+    /// The ICE user name of the far end while the audio goes where ICE says.
+    ice: Option<String>,
     /// Session refreshes of ours that were answered with a 2xx.
     refreshes_sent: u32,
     /// Re-INVITEs of the far end that changed nothing.
@@ -348,6 +356,7 @@ impl Reoffers {
             srtp: None,
             crypto: agreed.audio.crypto.clone(),
             video_crypto: agreed.video.as_ref().and_then(|v| v.crypto.clone()),
+            ice: ice_of(agreed),
             refreshes_sent: 0,
             refreshes_received: 0,
             refresh_after: None,
@@ -763,6 +772,9 @@ impl Reoffers {
         if let Some(agreed) = agreed {
             self.sending = audio_sends || video_sends;
             self.crypto = agreed.audio.crypto.clone();
+            if agreed.audio.ice.is_none() {
+                self.ice = None;
+            }
             // Video that is declined keeps its keys: it may come back with them.
             if let Some(video) = video_agreed {
                 self.video_crypto = video.crypto.clone();
@@ -775,6 +787,7 @@ impl Reoffers {
                 agreed.map(|agreed| FarEnd {
                     remote: agreed.audio.remote,
                     rtcp_mux: agreed.audio.rtcp_mux,
+                    ice: agreed.audio.ice.is_some(),
                 }),
                 agreed.and_then(|agreed| {
                     stream_keys(
@@ -795,6 +808,7 @@ impl Reoffers {
                     video_agreed.map(|v| FarEnd {
                         remote: v.remote,
                         rtcp_mux: v.rtcp_mux,
+                        ice: false,
                     }),
                     video_agreed.and_then(|v| {
                         stream_keys(
@@ -938,6 +952,12 @@ impl Reoffers {
             answer_call_limited(offer, local, video, direction, Some(&self.last_sent)).ok()
         };
         let mut agreed = answer(&local, local_video.as_ref())?;
+        // ICE that begins, or begins again, is answered without: the audio then goes to the address
+        // in the description.
+        if agreed.1.audio.ice.is_some() && ice_of(&agreed.1) != self.ice {
+            local.ice = None;
+            agreed = answer(&local, local_video.as_ref())?;
+        }
         let new = &agreed.1;
         // Video that is declined for keys of a kind we do not take is refused, not dropped.
         if new.video.is_none()
@@ -1024,6 +1044,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         };
         let agreed = CallNegotiated {
             audio: Negotiated {
@@ -1034,6 +1055,7 @@ mod tests {
                 event_payload_type: None,
                 crypto: None,
                 rtcp_mux: false,
+                ice: None,
             },
             video: None,
         };
@@ -1079,6 +1101,7 @@ mod tests {
                     video_active: true,
                 }),
             }),
+            ice: None,
         };
         let video = LocalVideo {
             port: 4002,
@@ -1166,6 +1189,7 @@ mod tests {
             event_payload_type: None,
             crypto: None,
             rtcp_mux: false,
+            ice: None,
         };
         let gate = SendGate::default();
         let media = MediaSession::bind(loopback.ip()).await.unwrap();
@@ -1177,6 +1201,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         }));
         let (held, is_held) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -1215,6 +1240,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         });
         let mut reoffers = reoffers(original.clone());
         reoffers.seeded_from(&original);
@@ -1230,6 +1256,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         });
         let mut seed = original.clone();
         seed.media[0].formats.retain(|f| f == "0");

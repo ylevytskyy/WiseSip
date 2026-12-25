@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod ice;
 pub mod negotiate;
 pub mod session;
 pub mod video;
@@ -11,6 +12,7 @@ pub mod video;
 pub use crypto::{
     AgreedKeys, CryptoSuite, DtlsPeer, InlineKey, LocalDtls, LocalKey, NegotiatedCrypto,
 };
+pub use ice::{IceCandidate, IceDescription, IceKind};
 pub use negotiate::{
     AudioFormat, LocalAudio, NegotiateError, Negotiated, accept_answer, answer_audio,
     answer_audio_limited, as_offer, audio_offer, reoffer,

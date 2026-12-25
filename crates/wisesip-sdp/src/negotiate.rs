@@ -4,6 +4,7 @@ use crate::crypto::{
     AgreedKeys, KeyLines, LocalKey, accept_keys, answer_keys, asks_for_encryption, has_mux,
     offer_setup,
 };
+use crate::ice::{self, FarIce, IceDescription};
 use crate::session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, SessionDescription, address_type,
 };
@@ -63,6 +64,9 @@ pub struct LocalAudio {
     /// is plain RTP when the far end has no key for it. Keys are taken on either profile. DTLS is
     /// the same, with `UDP/TLS/RTP/SAVP` and a fingerprint.
     pub crypto: Option<LocalKey>,
+    /// Our side of ICE: offered, and taken when the far end has it. Not yet with DTLS or video:
+    /// a call that has one of them goes without.
+    pub ice: Option<IceDescription>,
 }
 
 /// The agreed stream, from our side.
@@ -82,6 +86,8 @@ pub struct Negotiated {
     pub crypto: Option<AgreedKeys>,
     /// RTCP goes over the port of RTP too (RFC 5761), as it always does with DTLS.
     pub rtcp_mux: bool,
+    /// The far end's side of ICE; `None` means the stream goes to `remote`.
+    pub ice: Option<IceDescription>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -105,21 +111,25 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
         .iter()
         .map(|f| (f.payload_type(), *f))
         .collect();
-    describe(
-        local,
-        vec![audio_line(
-            local.port,
-            &formats,
-            Some(OFFERED_EVENT_PAYLOAD_TYPE),
-            Direction::SendRecv,
-            offered_profile(local),
-            local
-                .crypto
-                .as_ref()
-                .map(|c| KeyLines::offered(&c.key, c.dtls.as_ref()))
-                .as_ref(),
-        )],
-    )
+    let mut line = audio_line(
+        local.port,
+        &formats,
+        Some(OFFERED_EVENT_PAYLOAD_TYPE),
+        Direction::SendRecv,
+        offered_profile(local),
+        local
+            .crypto
+            .as_ref()
+            .map(|c| KeyLines::offered(&c.key, c.dtls.as_ref()))
+            .as_ref(),
+    );
+    let dtls = local.crypto.as_ref().and_then(|c| c.dtls);
+    if let Some(ours) = &local.ice
+        && !dtls.is_some_and(|dtls| dtls.offered)
+    {
+        ice::add(&mut line, ours, true, true);
+    }
+    describe(local, vec![line])
 }
 
 /// Answer `offer`: take its first audio stream that shares a format with us, in the offerer's
@@ -212,7 +222,7 @@ pub(crate) fn answer_audio_at(
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
 
-    let answered: Vec<Media> = offer
+    let mut answered: Vec<Media> = offer
         .media
         .iter()
         .enumerate()
@@ -239,7 +249,25 @@ pub(crate) fn answer_audio_at(
             }
         })
         .collect();
-    let rtcp_mux = has_mux(&answered[index]);
+    let line = &mut answered[index];
+    let ice = match &local.ice {
+        Some(ours) if !matches!(crypto, Some(AgreedKeys::Dtls(_))) => {
+            let muxed = has_mux(media);
+            match ice::of(offer, media, muxed) {
+                FarIce::Usable(theirs) => {
+                    ice::add(line, ours, muxed, false);
+                    Some(theirs)
+                }
+                FarIce::Rewritten => {
+                    ice::add_mismatch(line);
+                    None
+                }
+                FarIce::None => None,
+            }
+        }
+        _ => None,
+    };
+    let rtcp_mux = has_mux(line);
     Ok((
         describe(local, answered),
         Negotiated {
@@ -250,6 +278,7 @@ pub(crate) fn answer_audio_at(
             event_payload_type,
             crypto,
             rtcp_mux,
+            ice,
         },
     ))
 }
@@ -281,6 +310,12 @@ pub fn accept_answer(
     }
     let crypto = accept_keys(offered, answer, media).ok_or(NegotiateError::NoUsableKey)?;
     let rtcp_mux = has_mux(offered) && has_mux(media);
+    let ice = match ice::of(answer, media, rtcp_mux) {
+        FarIce::Usable(theirs) if offered.attributes.iter().any(|a| a.name == "ice-ufrag") => {
+            Some(theirs)
+        }
+        _ => None,
+    };
     // Events count only on a payload type the offer listed as events.
     let event_payload_type = event_payload_type_of(media)
         .filter(|pt| event_payload_types(offered).any(|offered_pt| offered_pt == *pt));
@@ -296,6 +331,7 @@ pub fn accept_answer(
         event_payload_type,
         crypto,
         rtcp_mux,
+        ice,
     })
 }
 
@@ -469,9 +505,12 @@ pub fn reoffer(
 }
 
 /// Make `description`, one that we sent, fit to be sent as an offer: only an answer names the
-/// role that we have in the DTLS handshake.
+/// role that we have in the DTLS handshake, or gives up on ICE.
 pub fn as_offer(description: &mut SessionDescription) {
-    description.media.iter_mut().for_each(offer_setup);
+    for media in &mut description.media {
+        offer_setup(media);
+        ice::remove_mismatch(media);
+    }
 }
 
 fn is_direction(attribute: &Attribute) -> bool {

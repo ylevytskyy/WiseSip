@@ -30,6 +30,7 @@ fn ours(optional: Option<bool>) -> (LocalAudio, LocalVideo) {
             optional,
             dtls: None,
         }),
+        ice: None,
     };
     let video = LocalVideo {
         port: 40002,

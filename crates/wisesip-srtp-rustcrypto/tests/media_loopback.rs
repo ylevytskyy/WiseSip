@@ -20,6 +20,7 @@ fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> Negotiated {
         event_payload_type: None,
         crypto: crypto.map(AgreedKeys::Sdes),
         rtcp_mux: false,
+        ice: None,
     }
 }
 

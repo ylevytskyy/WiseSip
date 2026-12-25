@@ -280,6 +280,7 @@ impl VideoSession {
             FarEnd {
                 remote: negotiated.remote,
                 rtcp_mux: negotiated.rtcp_mux,
+                ice: false,
             },
         );
         let (rtp, rtcp) = self.media.into_std()?;

@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "WiseSip's STUN messages and requests (RFC 8489), for finding a way through NATs."
+description = "WiseSip's ICE agent (RFC 8445) and STUN (RFC 8489), for finding a way through NATs."
 
 [dependencies]
 wisesip-crypto = { path = "../wisesip-crypto" }

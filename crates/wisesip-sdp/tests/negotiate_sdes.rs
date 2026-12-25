@@ -29,6 +29,7 @@ fn local(crypto: Option<InlineKey>) -> LocalAudio {
             optional: false,
             dtls: None,
         }),
+        ice: None,
     }
 }
 

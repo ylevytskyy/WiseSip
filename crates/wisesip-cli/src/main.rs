@@ -15,9 +15,9 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_core::{
     Account, AudioSinkSpec, AudioSourceSpec, CallError, CallOptions, CallProgress, CallReport,
-    Client, DEFAULT_ANSWER_TIMEOUT, DEFAULT_MEDIA_TIMEOUT, Driver, EndReason, ListenError,
-    ListenOptions, ListenProgress, Refusal, RegisterError, SessionTimerConfig, TcpTransport,
-    Transport, UdpTransport, VideoOptions, VideoSource,
+    Client, DEFAULT_ANSWER_TIMEOUT, DEFAULT_MEDIA_TIMEOUT, Driver, EndReason, Ice, IcePair,
+    ListenError, ListenOptions, ListenProgress, Refusal, RegisterError, SessionTimerConfig,
+    TcpTransport, Transport, UdpTransport, VideoOptions, VideoSource,
     stun::{DEFAULT_STUN_PORT, Timing, public_address_from},
 };
 
@@ -222,6 +222,9 @@ struct AccountArgs {
     ca_file: Option<PathBuf>,
     #[command(flatten)]
     encryption: encryption::EncryptionArgs,
+    /// Look for the way to the far end with ICE, for calls with audio only and without DTLS.
+    #[arg(long, value_enum, default_value_t)]
+    ice: IceArg,
 }
 
 #[derive(Args)]
@@ -393,11 +396,22 @@ impl VideoArgs {
     }
 }
 
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum IceArg {
+    #[default]
+    Off,
+    On,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum TransportArg {
     Udp,
     Tcp,
     Tls,
+}
+
+fn ice_line(pair: IcePair) -> String {
+    format!("ICE local={} remote={}", pair.local, pair.remote)
 }
 
 /// The port to connect to: the one asked for, else the transport's own (5060, 5061 for TLS).
@@ -454,6 +468,7 @@ async fn main() -> ExitCode {
                 transport,
                 ca_file,
                 encryption: Default::default(),
+                ice: Default::default(),
             };
             register(account).await
         }
@@ -647,7 +662,12 @@ async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
             Driver::start_tls(connection)
         }
     };
-    let client = args.encryption.apply(Client::new(driver)).map_err(|why| {
+    let ice = match args.ice {
+        IceArg::Off => Ice::Off,
+        IceArg::On => Ice::On,
+    };
+    let client = Client::new(driver).with_ice(ice);
+    let client = args.encryption.apply(client).map_err(|why| {
         eprintln!("{why}");
         ExitCode::from(2)
     })?;
@@ -735,6 +755,7 @@ async fn call(
                     println!("ANSWERED codec={}", format.name());
                     println!("{}", call_answered_line(unix_ms()));
                 }
+                CallProgress::IceConnected(pair) => println!("{}", ice_line(pair)),
                 CallProgress::RemoteHold => println!("REMOTE-HOLD"),
                 CallProgress::RemoteResume => println!("REMOTE-RESUME"),
                 CallProgress::Held => println!("HELD"),
@@ -903,6 +924,7 @@ async fn listen(options: ListenOptions, account: AccountArgs, video: VideoOption
                     println!("INCOMING from={}", one_line(&from))
                 }
                 ListenProgress::Answered { format } => println!("ANSWERED codec={}", format.name()),
+                ListenProgress::IceConnected(pair) => println!("{}", ice_line(pair)),
                 ListenProgress::RemoteHold => println!("REMOTE-HOLD"),
                 ListenProgress::RemoteResume => println!("REMOTE-RESUME"),
                 ListenProgress::Held => println!("HELD"),

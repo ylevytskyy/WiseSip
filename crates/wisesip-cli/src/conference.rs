@@ -251,6 +251,7 @@ async fn drive(args: &ConferenceArgs, steps: Vec<(u64, Step)>, bridge: &Bridge) 
             transport: args.transport,
             ca_file: args.ca_file.clone(),
             encryption: Default::default(),
+            ice: Default::default(),
         };
         let (client, account) = match connect(account).await {
             Ok(connected) => connected,

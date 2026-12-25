@@ -8,10 +8,11 @@ use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
 use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
+use crate::ice::IcePair;
 use crate::live::VideoIo;
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
-    MediaHandle, SilenceGuard,
+    MediaHandle, SilenceGuard, new_pair,
 };
 use crate::state::CallId;
 use crate::video::{VideoHandle, VideoOptions, VideoReport};
@@ -22,6 +23,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
+use wisesip_ice::Role;
 use wisesip_sdp::{
     AudioFormat, CallNegotiated, LocalAudio, LocalKey, NegotiateError, SessionDescription,
     accept_call_answer, agreed_offer, audio_offer, call_offer,
@@ -130,6 +132,8 @@ pub enum CallProgress {
     HoldFailed {
         status: u16,
     },
+    /// ICE has found the way that the audio takes from now on.
+    IceConnected(IcePair),
     /// A session refresh of ours (RFC 4028) ended the call: the far end answered `status` (481,
     /// or 408 for no answer) and the call is hung up.
     RefreshFailed {
@@ -518,12 +522,23 @@ impl Client {
             .unzip();
         let cname = format!("{}@{}", account.user, contact.ip());
         let ids = Ids::new();
+        let dtls = crypto.as_ref().and_then(|key| key.dtls);
+        let without_ice = local_video.is_some() || dtls.is_some_and(|dtls| dtls.offered);
+        let ice = self
+            .describe_ice(&media, contact.ip())
+            .map_err(CallError::Transport)?;
+        if ice.is_some() && without_ice {
+            tracing::warn!("no ICE: a call with video or DTLS cannot use it yet");
+        }
+        let ice = ice.filter(|_| !without_ice);
+        let media = media.with_ice(ice.clone(), Role::Controlling);
         let local = LocalAudio {
             address: contact.ip(),
             port: media.local_port(),
             session_id: session_id(&ids),
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
             crypto,
+            ice,
         };
         let describe = |local: &LocalAudio| match &local_video {
             Some(local_video) => call_offer(local, local_video),
@@ -654,6 +669,7 @@ impl Client {
         // Digits wait for their time, counted from the answer.
         let mut dtmf_due = (!options.dtmf.is_empty())
             .then(|| tokio::time::Instant::from_std(answered_at + options.dtmf_at));
+        let mut told = None;
         let ended = loop {
             // Counted at the sockets of every stream; not while the far end holds the call.
             let silent_at = silence
@@ -703,6 +719,10 @@ impl Client {
                     media.end_sending();
                     let _ = self.hang_up_silent(&mut call, proxy).await;
                     break Ok(EndReason::NoMediaKeys);
+                }
+                pair = new_pair(Some(media.pair.clone()), told) => {
+                    told = Some(pair);
+                    let _ = progress.send(CallProgress::IceConnected(pair));
                 }
                 () = sleep_until(dtmf_due) => {
                     dtmf_due = None;

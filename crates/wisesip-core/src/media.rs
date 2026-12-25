@@ -3,6 +3,7 @@
 
 use crate::client::Ids;
 use crate::gate::{OwnedGate, SendGate};
+use crate::ice::{IcePair, Route, is_stun};
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use crate::state::CallId;
@@ -28,7 +29,8 @@ use wisesip_audio::{
     tone::Tone,
     wav,
 };
-use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, Negotiated};
+use wisesip_ice::Role;
+use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, IceDescription, Negotiated};
 
 /// The only sample rate there is before other codecs arrive.
 const SAMPLE_RATE: u32 = 8000;
@@ -284,7 +286,7 @@ impl Heard {
 /// packet from the address the SDP names (`expected`) moves a lock that sits elsewhere to it,
 /// once; a PBX behind address translation sends its first packets from a socket of its own
 /// before it has heard us, and the stream it then sends from its named address is the call's.
-/// A spoofed valid packet from `expected` can take that lock too (SRTP and ICE are later). A
+/// A spoofed valid packet from `expected` can take that lock too, but for SRTP; ICE has none. A
 /// re-INVITE that moves the far end's address releases the lock, and the next valid packet
 /// sets it again.
 #[derive(Debug, Default)]
@@ -313,6 +315,23 @@ impl SourceLock {
         }
         self.foreign += 1;
         false
+    }
+
+    /// [`admit`](Self::admit), unless there is a `route`: then the far end's addresses are known,
+    /// and it may use any of them.
+    fn admit_by(
+        &mut self,
+        route: Option<&Route>,
+        from: SocketAddr,
+        expected: SocketAddr,
+        is_packet: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(route) = route else {
+            return self.admit(from, expected, is_packet);
+        };
+        let known = route.knows(from) && is_packet();
+        self.foreign += u64::from(!known);
+        known
     }
 
     /// The far end's address changed: the next valid packet sets the lock again.
@@ -371,6 +390,8 @@ pub struct MediaSession {
     waiting: std::net::UdpSocket,
     rtcp: UdpSocket,
     srtp: Option<Srtp>,
+    /// Our side of ICE, if we offered or answered with one.
+    ice: Option<(IceDescription, Role)>,
 }
 
 impl MediaSession {
@@ -393,6 +414,7 @@ impl MediaSession {
                         waiting,
                         rtcp,
                         srtp: None,
+                        ice: None,
                     });
                 }
                 Err(e) => last = e,
@@ -414,6 +436,12 @@ impl MediaSession {
         self
     }
 
+    /// Look for the way to the far end with `ice`, as our description has it, if theirs has one too.
+    pub(crate) fn with_ice(mut self, ice: Option<IceDescription>, role: Role) -> MediaSession {
+        self.ice = ice.map(|ice| (ice, role));
+        self
+    }
+
     /// What the stream's datagrams go through when `agreed` was negotiated for it with `far`.
     pub(crate) fn protection(&self, agreed: Option<&AgreedKeys>, far: FarEnd) -> Protection {
         let mut protection = Protection::new(agreed, self.srtp.as_ref(), far.remote);
@@ -429,6 +457,12 @@ impl MediaSession {
     /// The RTP port, for the session description.
     pub fn local_port(&self) -> u16 {
         self.rtp.local_addr().map_or(0, |a| a.port())
+    }
+
+    /// The ports of RTP and of RTCP.
+    pub(crate) fn local_ports(&self) -> (u16, u16) {
+        let rtcp = self.rtcp.local_addr().map_or(0, |a| a.port());
+        (self.local_port(), rtcp)
     }
 
     /// The two sockets as blocking-free std sockets (RTP, RTCP), for a thread of their own.
@@ -503,7 +537,23 @@ impl MediaSession {
             negotiated.direction,
             Direction::SendRecv | Direction::SendOnly
         );
+        let route = self.ice.as_ref().zip(negotiated.ice.as_ref());
+        let route = route.and_then(|((ours, role), far)| {
+            Route::new(ours, *role, far)
+                .inspect_err(|e| tracing::warn!("no ICE: {e}"))
+                .ok()
+        });
+        if self.ice.is_some() && route.is_none() {
+            tracing::info!(
+                "this call goes without ICE: the far end's audio is at {}",
+                negotiated.remote
+            );
+        }
+        let (paired, pair) = watch::channel(None);
         let run = Run {
+            route,
+            no_way: false,
+            paired,
             failed,
             heard: heard.clone(),
             sent: sent.clone(),
@@ -514,6 +564,7 @@ impl MediaSession {
                 FarEnd {
                     remote: negotiated.remote,
                     rtcp_mux: negotiated.rtcp_mux,
+                    ice: negotiated.ice.is_some(),
                 },
             ),
             session: self,
@@ -528,6 +579,7 @@ impl MediaSession {
         };
         MediaHandle {
             keys_failed: KeysFailed(keys_failed),
+            pair,
             stop,
             commands,
             heard,
@@ -620,6 +672,8 @@ pub struct MediaHandle {
     sent: Arc<AtomicU64>,
     gate: OwnedGate,
     pub(crate) keys_failed: KeysFailed,
+    /// What ICE has chosen.
+    pub(crate) pair: watch::Receiver<Option<IcePair>>,
     task: JoinHandle<MediaEnd>,
 }
 
@@ -704,6 +758,22 @@ impl MediaHandle {
 pub(crate) struct FarEnd {
     pub(crate) remote: SocketAddr,
     pub(crate) rtcp_mux: bool,
+    /// ICE says where, and not `remote`.
+    pub(crate) ice: bool,
+}
+
+/// The pair that ICE chose, when that is another one than `told`; never ready without one.
+pub(crate) async fn new_pair(
+    pair: Option<watch::Receiver<Option<IcePair>>>,
+    told: Option<IcePair>,
+) -> IcePair {
+    if let Some(mut pair) = pair
+        && let Ok(new) = pair.wait_for(|new| new.is_some() && *new != told).await
+        && let Some(new) = *new
+    {
+        return new;
+    }
+    std::future::pending().await
 }
 
 /// Where the reports of a stream go whose RTP goes to `remote`: there too when RTP and RTCP share
@@ -720,6 +790,11 @@ struct Run {
     commands: mpsc::UnboundedReceiver<MediaCommand>,
     session: MediaSession,
     protection: Protection,
+    /// With ICE: it says where the far end is, and `remote` does not.
+    route: Option<Route>,
+    /// ICE has given up, unless the far end begins again.
+    no_way: bool,
+    paired: watch::Sender<Option<IcePair>>,
     stream: AudioStream,
     source: AudioSource,
     sink: AudioSink,
@@ -735,7 +810,7 @@ struct Run {
 impl Run {
     /// Pause or resume the stream after a change of direction or keys.
     fn flow(&mut self) {
-        let flowing = self.sending && self.protection.is_ready();
+        let flowing = self.sending && self.protection.is_ready() && self.rtp_to().is_some();
         if self.flowing && !flowing {
             self.stream.pause(Instant::now());
         } else if !self.flowing && flowing {
@@ -746,6 +821,61 @@ impl Run {
             }
         }
         self.flowing = flowing;
+    }
+
+    /// Where RTP goes: with ICE, nowhere before it has found the way.
+    fn rtp_to(&self) -> Option<SocketAddr> {
+        match &self.route {
+            Some(route) => route.to(1),
+            None => Some(self.remote),
+        }
+    }
+
+    fn rtcp_to(&self) -> Option<SocketAddr> {
+        let muxed = self.protection.is_muxed();
+        match &self.route {
+            Some(route) => route.to(if muxed { 1 } else { 2 }),
+            None => Some(rtcp_address(self.remote, muxed)),
+        }
+    }
+
+    /// Go on with ICE, if there is any.
+    async fn look_for_a_way(&mut self) {
+        let Some(route) = &mut self.route else {
+            return;
+        };
+        while let Some((component, to, datagram)) = route.next() {
+            let socket = match component {
+                1 => &self.session.rtp,
+                _ => &self.session.rtcp,
+            };
+            let _ = socket.send_to(&datagram, to).await;
+        }
+        let pair = route.pair();
+        let new = self.paired.send_if_modified(|told| {
+            let new = pair != *told;
+            *told = pair;
+            new
+        });
+        if new && let Some(pair) = pair {
+            tracing::info!("ICE chose {} to {}", pair.local, pair.remote);
+        }
+        let failed = route.has_failed();
+        if failed && !self.no_way {
+            tracing::warn!("ICE found no way to the far end: no audio goes out");
+        }
+        self.no_way = failed;
+        self.flow();
+    }
+
+    /// Take a datagram of ICE's own, and say whether it was one.
+    async fn take_check(&mut self, component: u8, datagram: &[u8], from: SocketAddr) -> bool {
+        match &mut self.route {
+            Some(route) if is_stun(datagram) => route.receive(component, from, datagram),
+            _ => return false,
+        }
+        self.look_for_a_way().await;
+        true
     }
 
     /// Go on with the DTLS handshake, if there is one.
@@ -767,6 +897,9 @@ impl Run {
 
     /// Take what came on the RTP socket.
     async fn take(&mut self, datagram: &[u8], from: SocketAddr) {
+        if self.take_check(1, datagram, from).await {
+            return;
+        }
         match self.protection.kind_of(datagram) {
             Arrived::Rtp => self.take_rtp(datagram, from),
             Arrived::Rtcp => self.take_rtcp(datagram, from),
@@ -777,9 +910,11 @@ impl Run {
     fn take_rtp(&mut self, datagram: &[u8], from: SocketAddr) {
         // What does not decrypt is nobody's: it is not heard and takes no lock.
         if let Some(packet) = self.protection.open_rtp(datagram)
-            && self.rtp_lock.admit(from, self.remote, || {
-                wisesip_rtp::RtpPacket::parse(&packet).is_ok()
-            })
+            && self
+                .rtp_lock
+                .admit_by(self.route.as_ref(), from, self.remote, || {
+                    wisesip_rtp::RtpPacket::parse(&packet).is_ok()
+                })
         {
             self.heard.mark();
             let _ = self.stream.handle_rtp(&packet, Instant::now());
@@ -791,7 +926,9 @@ impl Run {
         if let Some(packet) = self.protection.open_rtcp(datagram)
             && self
                 .rtcp_lock
-                .admit(from, expected, || wisesip_rtp::parse_rtcp(&packet).is_ok())
+                .admit_by(self.route.as_ref(), from, expected, || {
+                    wisesip_rtp::parse_rtcp(&packet).is_ok()
+                })
         {
             self.heard.mark();
             let _ = self.stream.handle_rtcp(&packet, Instant::now());
@@ -801,6 +938,9 @@ impl Run {
     /// Send `frame`, or the digit that is due instead, unless the end of the call has begun:
     /// then it does not count as sent either.
     async fn send(&mut self, frame: &[i16; FRAME_SAMPLES]) {
+        let Some(to) = self.rtp_to() else {
+            return;
+        };
         // Made and encrypted once: a packet that has to wait for the socket goes out as it is.
         let mut packet = None;
         while self.session.rtp.writable().await.is_ok() {
@@ -809,7 +949,7 @@ impl Run {
                 let packet = packet
                     .get_or_insert_with(|| self.protection.seal_rtp(self.stream.send_frame(frame)));
                 match packet {
-                    Some(packet) => self.session.rtp.try_send_to(packet, self.remote),
+                    Some(packet) => self.session.rtp.try_send_to(packet, to),
                     None => Err(io::Error::other("the packet cannot be encrypted")),
                 }
             });
@@ -840,18 +980,25 @@ impl Run {
                         }
                     }
                     MediaCommand::Direct { sending, far, keys, applied } => {
-                        // A session refresh, or a hold, moves nothing: the lock stays.
-                        let moved = far.is_some_and(|new| new.remote != self.remote);
+                        // Without ICE from here on: the address in the description counts again.
+                        let ended = self.route.is_some() && far.is_some_and(|new| !new.ice);
+                        if ended {
+                            self.route = None;
+                        }
+                        // A session refresh, or a hold, moves nothing: the lock stays. Nor does an
+                        // address in a description when ICE has its own.
+                        let moved = self.route.is_none()
+                            && far.is_some_and(|new| new.remote != self.remote);
                         self.remote = far.map_or(self.remote, |new| new.remote);
                         if let Some(keys) = keys {
                             self.protection.reinvited(&keys, moved, self.remote);
                         }
                         let other_port =
                             far.is_some_and(|new| self.protection.share_port(new.rtcp_mux));
-                        if moved {
+                        if moved || ended {
                             self.rtp_lock.release();
                         }
-                        if moved || other_port {
+                        if moved || ended || other_port {
                             self.rtcp_lock.release();
                         }
                         self.sending = sending;
@@ -877,6 +1024,7 @@ impl Run {
                         };
                         self.take(&rtp[..n], from).await;
                     }
+                    self.look_for_a_way().await;
                     self.handshake(None).await;
                     let now = Instant::now();
                     let frame = self.source.next_frame();
@@ -887,10 +1035,12 @@ impl Run {
                     let received = self.stream.frame_arrival();
                     tap_received(received, || self.sink.write(&frame));
                     let report = self.stream.poll_rtcp(now);
-                    if let Some(report) = report.and_then(|r| self.protection.seal_rtcp(r)) {
+                    if let Some(to) = self.rtcp_to()
+                        && let Some(report) = report.and_then(|r| self.protection.seal_rtcp(r))
+                    {
                         let muxed = self.protection.is_muxed();
                         let socket = if muxed { &self.session.rtp } else { &self.session.rtcp };
-                        let _ = socket.send_to(&report, rtcp_address(self.remote, muxed)).await;
+                        let _ = socket.send_to(&report, to).await;
                     }
                 }
                 Ok((n, from)) = self.session.rtp.recv_from(&mut rtp) => {
@@ -898,7 +1048,9 @@ impl Run {
                 }
                 Ok((n, from)) = self.session.rtcp.recv_from(&mut rtcp) => {
                     // With one port for both, nothing of the call comes here.
-                    if !self.protection.is_muxed() {
+                    if !self.protection.is_muxed()
+                        && !self.take_check(2, &rtcp[..n], from).await
+                    {
                         self.take_rtcp(&rtcp[..n], from);
                     }
                 }
@@ -959,6 +1111,7 @@ mod tests {
             event_payload_type: None,
             crypto: None,
             rtcp_mux: false,
+            ice: None,
         };
         type Told = Vec<(Option<CallId>, Duration)>;
         let told: Arc<Mutex<Told>> = Arc::default();

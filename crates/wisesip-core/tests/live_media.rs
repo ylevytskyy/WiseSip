@@ -24,6 +24,7 @@ fn negotiated(remote_port: u16) -> Negotiated {
         event_payload_type: None,
         crypto: None,
         rtcp_mux: false,
+        ice: None,
     }
 }
 

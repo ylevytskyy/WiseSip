@@ -21,7 +21,8 @@ use tokio::{
 };
 use wisesip_core::{
     Account, AudioSinkSpec, AudioSourceSpec, CallOptions, CallProgress, CallReport, Client, Driver,
-    EndReason, ListenOptions, ListenProgress, Transport, UdpTransport, VideoOptions, VideoSource,
+    EndReason, Ice, IcePair, ListenOptions, ListenProgress, Transport, UdpTransport, VideoOptions,
+    VideoSource,
 };
 use wisesip_sip::{Headers, Method, Request, Response, SipMessage, parse, timers::Timers};
 
@@ -153,6 +154,7 @@ struct Side {
     hold_at: Option<Duration>,
     hold_for: Duration,
     video: bool,
+    ice: Ice,
     media_timeout: Duration,
 }
 
@@ -163,6 +165,7 @@ impl Side {
             hold_at: None,
             hold_for: Duration::from_secs(3),
             video: false,
+            ice: Ice::Off,
             media_timeout: wisesip_core::DEFAULT_MEDIA_TIMEOUT,
         }
     }
@@ -172,6 +175,13 @@ impl Side {
             hold_at: Some(Duration::from_secs(at_secs)),
             hold_for: Duration::from_secs(for_secs),
             ..Side::plain()
+        }
+    }
+
+    fn with_ice(self) -> Side {
+        Side {
+            ice: Ice::On,
+            ..self
         }
     }
 
@@ -189,6 +199,9 @@ struct Pair {
     ticks: u64,
     caller: CallReport,
     listener: CallReport,
+    /// What each side told of ICE.
+    caller_pairs: Vec<IcePair>,
+    listener_pairs: Vec<IcePair>,
     /// Of the call itself, its hold and its resume.
     caller_answered: Vec<Instant>,
     /// Of the hold and the resume.
@@ -208,7 +221,9 @@ async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
     ));
     let proxy = proxy().await;
     let (progress, mut steps) = mpsc::unbounded_channel();
-    let listening = client_with(&proxy, Timers::default()).await;
+    let listening = client_with(&proxy, Timers::default())
+        .await
+        .with_ice(listener.ice);
     let stop = Arc::new(Notify::new());
     let stopped = stop.clone();
     let listener_account = account("1003", &proxy);
@@ -243,9 +258,10 @@ async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
     ));
     assert_eq!(steps.recv().await, Some(ListenProgress::Listening));
 
-    let (call_progress, _ignored) = mpsc::unbounded_channel();
+    let (call_progress, mut call_steps) = mpsc::unbounded_channel();
     let caller_report = client_with(&proxy, Timers::default())
         .await
+        .with_ice(caller.ice)
         .call_with_video(
             account("1001", &proxy),
             CallOptions {
@@ -272,10 +288,18 @@ async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
         .expect("listen returns after its one call")
         .unwrap()
         .expect("listen ends cleanly");
-    let mut listener_report = None;
+    let (mut listener_report, mut listener_pairs) = (None, Vec::new());
     while let Ok(step) = steps.try_recv() {
-        if let ListenProgress::Ended(report) = step {
-            listener_report = Some(report);
+        match step {
+            ListenProgress::Ended(report) => listener_report = Some(report),
+            ListenProgress::IceConnected(pair) => listener_pairs.push(pair),
+            _ => {}
+        }
+    }
+    let mut caller_pairs = Vec::new();
+    while let Ok(step) = call_steps.try_recv() {
+        if let CallProgress::IceConnected(pair) = step {
+            caller_pairs.push(pair);
         }
     }
     // The listener's client was made first.
@@ -291,6 +315,8 @@ async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
         ticks,
         caller: caller_report,
         listener: listener_report.expect("the listener's call ended"),
+        caller_pairs,
+        listener_pairs,
         caller_answered: times(by_listener),
         listener_answered: times(by_caller),
     }
@@ -1654,4 +1680,35 @@ async fn the_ack_of_our_hold_goes_out_soon_after_the_far_ends_200_while_our_vide
         "the ACK came {:?} after the 200",
         ack_at.duration_since(answered_at)
     );
+}
+
+/// ICE connects once, and a hold and its resume, which repeat its credentials, keep the pair.
+#[tokio::test]
+async fn a_hold_keeps_the_pair_that_ice_chose() {
+    let holds = Side::holding(1, 1).with_ice();
+    let done = call_between(holds, Side::plain().with_ice(), 5).await;
+    let ([ours], [theirs]) = (&done.caller_pairs[..], &done.listener_pairs[..]) else {
+        panic!("{:?} {:?}", done.caller_pairs, done.listener_pairs);
+    };
+    assert_eq!((ours.local, ours.remote), (theirs.remote, theirs.local));
+    assert_held(&done.caller, 900);
+    assert_was_held(&done.listener);
+    assert_back_soon(&done, &done.caller_answered[1..]);
+}
+
+/// With ICE on one side only, or a call with video, everything is as it was without.
+#[tokio::test]
+async fn a_call_that_cannot_use_ice_goes_without() {
+    let (plain, ice) = (Side::plain(), Side::plain().with_ice());
+    for (caller, listener) in [
+        (ice, plain),
+        (plain, ice),
+        (ice.with_video(), ice.with_video()),
+    ] {
+        let done = call_between(caller, listener, 1).await;
+        assert!(done.caller_pairs.is_empty() && done.listener_pairs.is_empty());
+        for report in [&done.caller, &done.listener] {
+            assert!(report.stats.received > 0, "{report:?}");
+        }
+    }
 }

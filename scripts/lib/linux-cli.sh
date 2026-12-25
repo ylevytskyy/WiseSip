@@ -20,5 +20,5 @@ build_linux_cli() {
   docker build --quiet --platform linux/arm64 -t "$LINUX_IMAGE" docker/verify-python >/dev/null \
     && docker run --rm --platform linux/arm64 -v "$LINUX_VOLUME:/v" "$LINUX_IMAGE" sh -c \
       'cd /v && mkdir -p target cargo-registry cargo-git && chmod a+rwx . target cargo-registry cargo-git' \
-    && linux_run "$LINUX_IMAGE" cargo build --quiet --locked --release -p wisesip-cli --bin wisesip
+    && linux_run "$LINUX_IMAGE" cargo build --quiet --locked --release -p wisesip-cli -p wisesip-testproxy --bin wisesip --bin wisesip-testproxy
 }

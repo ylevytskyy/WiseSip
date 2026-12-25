@@ -1,0 +1,276 @@
+//! ICE in a session description (RFC 8839): the credentials and candidates of one stream.
+
+use crate::crypto::attributes_for;
+use crate::session::{Attribute, Connection, Media, SessionDescription};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+
+/// Every attribute of a line that is only there for ICE.
+const ATTRIBUTES: [&str; 6] = [
+    "ice-ufrag",
+    "ice-pwd",
+    "ice-options",
+    "candidate",
+    "rtcp",
+    MISMATCH,
+];
+const MISMATCH: &str = "ice-mismatch";
+
+/// How a candidate's address was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IceKind {
+    Host,
+    ServerReflexive,
+    PeerReflexive,
+    Relayed,
+}
+
+impl IceKind {
+    const ALL: [(IceKind, &'static str); 4] = [
+        (IceKind::Host, "host"),
+        (IceKind::ServerReflexive, "srflx"),
+        (IceKind::PeerReflexive, "prflx"),
+        (IceKind::Relayed, "relay"),
+    ];
+
+    fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(kind, _)| *kind == self)
+            .map_or("host", |(_, name)| name)
+    }
+
+    fn from_name(name: &str) -> Option<IceKind> {
+        Self::ALL
+            .iter()
+            .find(|(_, known)| known.eq_ignore_ascii_case(name))
+            .map(|(kind, _)| *kind)
+    }
+}
+
+/// A UDP address where a stream may be received: one `a=candidate` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceCandidate {
+    pub foundation: String,
+    /// 1 for RTP, or for both on one port; 2 for RTCP.
+    pub component: u8,
+    pub priority: u32,
+    pub address: SocketAddr,
+    pub kind: IceKind,
+    /// For one that is not a host's: the address it was made from.
+    pub related: Option<SocketAddr>,
+}
+
+impl IceCandidate {
+    fn attribute(&self) -> Attribute {
+        let mut value = format!(
+            "{} {} UDP {} {} {} typ {}",
+            self.foundation,
+            self.component,
+            self.priority,
+            self.address.ip(),
+            self.address.port(),
+            self.kind.name(),
+        );
+        if let Some(related) = self.related {
+            value.push_str(&format!(" raddr {} rport {}", related.ip(), related.port()));
+        }
+        attribute("candidate", Some(value))
+    }
+
+    /// `None` for one we have no use for: not UDP, a host name, another component.
+    fn parse(value: &str) -> Option<IceCandidate> {
+        let mut words = value.split_ascii_whitespace();
+        let foundation = words.next().filter(|f| is_ice_text(f, 1..=32))?;
+        let component = words.next()?.parse().ok().filter(|c| matches!(c, 1 | 2))?;
+        words.next().filter(|t| t.eq_ignore_ascii_case("udp"))?;
+        let priority = words.next()?.parse().ok()?;
+        let ip: IpAddr = words.next()?.parse().ok()?;
+        let port: u16 = words.next()?.parse().ok()?;
+        words.next().filter(|t| *t == "typ")?;
+        let kind = IceKind::from_name(words.next()?)?;
+        if ip.is_unspecified() || port == 0 {
+            return None;
+        }
+        // Then pairs of a name and a value, of which we know two.
+        let (mut related_ip, mut related_port) = (None, None);
+        while let (Some(name), Some(value)) = (words.next(), words.next()) {
+            match name {
+                "raddr" => related_ip = value.parse::<IpAddr>().ok(),
+                "rport" => related_port = value.parse::<u16>().ok(),
+                _ => {}
+            }
+        }
+        Some(IceCandidate {
+            foundation: foundation.to_string(),
+            component,
+            priority,
+            address: SocketAddr::new(ip, port),
+            kind,
+            related: related_ip
+                .zip(related_port)
+                .map(|(ip, port)| SocketAddr::new(ip, port)),
+        })
+    }
+}
+
+/// One side's part of ICE for a stream.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IceDescription {
+    pub ufrag: String,
+    pub password: String,
+    pub candidates: Vec<IceCandidate>,
+    /// The far end only answers checks. We never say so of ourselves.
+    pub lite: bool,
+}
+
+/// The password stays out of logs and error output.
+impl fmt::Debug for IceDescription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceDescription")
+            .field("ufrag", &self.ufrag)
+            .field("password", &"<hidden>")
+            .field("candidates", &self.candidates)
+            .field("lite", &self.lite)
+            .finish()
+    }
+}
+
+/// What a line of the far end says of ICE.
+pub(crate) enum FarIce {
+    /// Nothing, or nothing usable: the stream goes to the address of the line.
+    None,
+    /// It has ICE, but somebody on the way changed the address of the line: ICE would check
+    /// addresses that the far end may not have at all.
+    Rewritten,
+    Usable(IceDescription),
+}
+
+/// Put `ours` on `media`, our line. RTCP has the port of RTP when `muxed`, one of its own when not;
+/// in an offer the far end chooses, and both ways are there.
+pub(crate) fn add(media: &mut Media, ours: &IceDescription, muxed: bool, offer: bool) {
+    let own_port = offer || !muxed;
+    let rtcp = ours.candidates.iter().find(|c| c.component == 2);
+    if (muxed || offer) && !crate::crypto::has_mux(media) {
+        media.attributes.push(attribute("rtcp-mux", None));
+    }
+    if let Some(rtcp) = rtcp.filter(|_| own_port) {
+        let port = rtcp.address.port().to_string();
+        media.attributes.push(attribute("rtcp", Some(port)));
+    }
+    media.attributes.extend([
+        attribute("ice-ufrag", Some(ours.ufrag.clone())),
+        attribute("ice-pwd", Some(ours.password.clone())),
+        attribute("ice-options", Some("ice2".to_string())),
+    ]);
+    media.attributes.extend(
+        ours.candidates
+            .iter()
+            .filter(|c| c.component == 1 || own_port)
+            .map(IceCandidate::attribute),
+    );
+}
+
+/// Say on `media`, our answer, that the offer's ICE could not be used (section 4.2.5).
+pub(crate) fn add_mismatch(media: &mut Media) {
+    media.attributes.push(attribute(MISMATCH, None));
+}
+
+/// Only an answer says that.
+pub(crate) fn remove_mismatch(media: &mut Media) {
+    media.attributes.retain(|a| a.name != MISMATCH);
+}
+
+/// Take ICE from `media`, a line of ours.
+pub(crate) fn remove(media: &mut Media) {
+    media
+        .attributes
+        .retain(|a| !ATTRIBUTES.contains(&a.name.as_str()));
+}
+
+/// Take the port of its own that RTCP was offered from `media`, a line of ours.
+pub(crate) fn remove_rtcp(media: &mut Media) {
+    media.attributes.retain(|a| match a.name.as_str() {
+        "rtcp" => false,
+        "candidate" => a
+            .value
+            .as_deref()
+            .and_then(IceCandidate::parse)
+            .is_none_or(|c| c.component == 1),
+        _ => true,
+    });
+}
+
+/// What `media`, a line of the far end, says of ICE. `muxed`: RTCP has the port of RTP.
+pub(crate) fn of(session: &SessionDescription, media: &Media, muxed: bool) -> FarIce {
+    let one = |name| attributes_for(session, media, name).next();
+    let (Some(ufrag), Some(password)) = (one("ice-ufrag"), one("ice-pwd")) else {
+        return FarIce::None;
+    };
+    let given_up = media.attributes.iter().any(|a| a.name == MISMATCH);
+    if given_up || !is_ice_text(ufrag, 4..=256) || !is_ice_text(password, 22..=256) {
+        return FarIce::None;
+    }
+    let candidates: Vec<IceCandidate> = media
+        .attributes
+        .iter()
+        .filter(|a| a.name == "candidate")
+        .filter_map(|a| IceCandidate::parse(a.value.as_deref()?))
+        .filter(|c| c.component == 1 || !muxed)
+        .collect();
+    let listed = |component, address: SocketAddr| {
+        (address.ip().is_unspecified() && address.port() == 9)
+            || candidates
+                .iter()
+                .any(|c| c.component == component && c.address == address)
+    };
+    let connection = session.connection_of(media).and_then(Connection::ip);
+    let mut intact = connection.is_none_or(|ip| listed(1, SocketAddr::new(ip, media.port)));
+    if !muxed {
+        let rtcp = media.attributes.iter().find(|a| a.name == "rtcp");
+        let named = rtcp.and_then(|a| rtcp_address(a.value.as_deref()?, connection));
+        let default = named.or_else(|| {
+            candidates
+                .iter()
+                .any(|c| c.component == 2)
+                .then(|| Some(SocketAddr::new(connection?, media.port.checked_add(1)?)))
+                .flatten()
+        });
+        intact &= default.is_none_or(|address| listed(2, address));
+    }
+    if candidates.is_empty() || !intact {
+        return FarIce::Rewritten;
+    }
+    FarIce::Usable(IceDescription {
+        ufrag: ufrag.to_string(),
+        password: password.to_string(),
+        candidates,
+        lite: session.attributes.iter().any(|a| a.name == "ice-lite"),
+    })
+}
+
+/// `a=rtcp:<port> [IN IP4 <address>]` (RFC 3605); without an address, that of the line.
+fn rtcp_address(value: &str, connection: Option<IpAddr>) -> Option<SocketAddr> {
+    let mut words = value.split_ascii_whitespace();
+    let port = words.next()?.parse().ok()?;
+    let ip = match words.nth(2) {
+        Some(address) => address.parse().ok(),
+        None => connection,
+    };
+    Some(SocketAddr::new(ip?, port))
+}
+
+/// `ice-char`s only, as many as `length` allows.
+fn is_ice_text(text: &str, length: std::ops::RangeInclusive<usize>) -> bool {
+    length.contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+fn attribute(name: &str, value: Option<String>) -> Attribute {
+    Attribute {
+        name: name.to_string(),
+        value,
+    }
+}

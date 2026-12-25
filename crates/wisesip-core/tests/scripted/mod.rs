@@ -683,7 +683,11 @@ pub async fn listen_with<T>(
     progress: mpsc::UnboundedSender<ListenProgress>,
     script: impl Future<Output = T>,
 ) -> T {
-    let options = ListenOptions {
+    listen_by(listen_options(), server, client, progress, script).await
+}
+
+pub fn listen_options() -> ListenOptions {
+    ListenOptions {
         auto_answer: true,
         answer_after: Duration::ZERO,
         reject: None,
@@ -697,7 +701,17 @@ pub async fn listen_with<T>(
         hold_at: None,
         hold_for: Duration::ZERO,
         session_expires: None,
-    };
+    }
+}
+
+/// [`listen_with`], by other options than the usual.
+pub async fn listen_by<T>(
+    options: ListenOptions,
+    server: &Server,
+    client: Client,
+    progress: mpsc::UnboundedSender<ListenProgress>,
+    script: impl Future<Output = T>,
+) -> T {
     let listening = client.listen_with_video(
         server.account(),
         options,

@@ -1214,7 +1214,9 @@ impl Reporter {
                 })
             }
             // The result of the call says the rest.
-            CallProgress::Registered { .. } | CallProgress::RefreshFailed { .. } => {}
+            CallProgress::Registered { .. }
+            | CallProgress::IceConnected(_)
+            | CallProgress::RefreshFailed { .. } => {}
         }
     }
 
@@ -1296,6 +1298,7 @@ impl Reporter {
                 // `Listening` comes each time the loop is entered.
                 ListenProgress::Registered { .. }
                 | ListenProgress::Listening
+                | ListenProgress::IceConnected(_)
                 | ListenProgress::Incoming { .. }
                 | ListenProgress::RefreshFailed { .. } => {}
             },
