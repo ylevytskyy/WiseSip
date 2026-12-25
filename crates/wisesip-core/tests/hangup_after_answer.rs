@@ -554,6 +554,8 @@ struct Far {
     invite_branch: String,
     /// The BYEs that [`acks_and_byes`] has counted.
     byes: Vec<Request>,
+    /// Whether the next refresh of a leased registration is refused, or granted.
+    refuses: Arc<AtomicBool>,
     /// Set once a refresh of the registration has been refused.
     refused: Arc<AtomicBool>,
 }
@@ -571,8 +573,8 @@ async fn far(wire: Wire) -> Far {
     far_leasing(wire, None).await
 }
 
-/// As [`far`]. With `lease` a registration lasts that many seconds, and is then refused: the
-/// phone refreshes it after 90% of them, and has lost it.
+/// As [`far`]. With `lease` a registration lasts that many seconds, and is then refused, unless
+/// `refuses` was cleared: the phone refreshes it after 90% of them, and has lost it.
 async fn far_leasing(wire: Wire, lease: Option<u32>) -> Far {
     let (heard, messages) = mpsc::unbounded_channel();
     let (out, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -581,9 +583,13 @@ async fn far_leasing(wire: Wire, lease: Option<u32>) -> Far {
     let mut leased = false;
     let refusals: Arc<AtomicBool> = Arc::default();
     let refusing = refusals.clone();
+    let refuses = Arc::new(AtomicBool::new(true));
+    let refuse = refuses.clone();
     let mut registered = move |message: &SipMessage| match message {
         SipMessage::Request(req) if req.method == Method::Register => {
-            let refused = lease.is_some() && std::mem::replace(&mut leased, true);
+            let refused = lease.is_some()
+                && std::mem::replace(&mut leased, true)
+                && refuse.load(Ordering::SeqCst);
             let answer = if refused {
                 refusing.store(true, Ordering::SeqCst);
                 Response::for_request(req, 403, "Forbidden")
@@ -680,6 +686,7 @@ async fn far_leasing(wire: Wire, lease: Option<u32>) -> Far {
         branches: 0,
         invite_branch: String::new(),
         byes: Vec::new(),
+        refuses,
         refused: refusals,
     }
 }
@@ -966,6 +973,18 @@ impl Stream {
 
     fn port(&self) -> u16 {
         self.socket.local_addr().unwrap().port()
+    }
+
+    /// Send the phone a packet of silence (PCMU).
+    fn speak(&self, seq: u16) {
+        let mut packet = vec![0x80, 0];
+        packet.extend(seq.to_be_bytes());
+        packet.extend((u32::from(seq) * 160).to_be_bytes());
+        packet.extend(7u32.to_be_bytes());
+        packet.extend([0xff; 160]);
+        self.socket
+            .send_to(&packet, ("127.0.0.1", self.from))
+            .unwrap();
     }
 
     /// How many packets of the phone's have come since the last look.
@@ -2870,7 +2889,37 @@ async fn an_invite_that_meets_our_dial_is_always_answered() {
                 let terminated = far.called_back(&id).await;
                 assert_eq!(terminated.status, 487, "{wire:?}");
                 far.refused(&id, &terminated);
-                phone.until(|e| end_of(e) == Some(CallEnd::Missed)).await;
+                let dial_over = std::cell::Cell::new(call.is_err());
+                phone
+                    .until(|e| {
+                        if matches!(e, PhoneEvent::Ended { call: c, .. } if Ok(*c) == call) {
+                            dial_over.set(true);
+                        }
+                        end_of(e) == Some(CallEnd::Missed)
+                    })
+                    .await;
+                // The phone may come to our dial only now, and then it dials: the next INVITE
+                // is not to meet this one.
+                let over = async {
+                    while !dial_over.get() {
+                        tokio::select! {
+                            event = phone.events.recv() => {
+                                let event = event.expect("the phone runs");
+                                dial_over.set(matches!(event, PhoneEvent::Ended { call: c, .. } if Ok(c) == call));
+                            }
+                            message = far.messages.recv() => {
+                                if let SipMessage::Request(r) = message.expect("the far end runs")
+                                    && r.method == Method::Invite
+                                {
+                                    far.respond(&r, 486, "Busy Here");
+                                }
+                            }
+                        }
+                    }
+                };
+                tokio::time::timeout(WAIT, over)
+                    .await
+                    .unwrap_or_else(|_| panic!("{wire:?}, {n}: the dial has no end"));
             } else {
                 dialled += 1;
                 assert_eq!(first.status, 480, "{wire:?}, {n}");
@@ -3219,6 +3268,8 @@ impl LiveCall {
     async fn start(case: Case, acked: bool) -> LiveCall {
         let lease = (case.ends == Ends::RegistrationLost).then_some(2);
         let mut far = far_leasing(case.wire, lease).await;
+        // However long it takes until the streams run, the registration is not lost before `end`.
+        far.refuses.store(false, Ordering::SeqCst);
         let (mut sound, mut pictures) = (Stream::bind().await, Stream::bind().await);
         let sdp = live_sdp(&sound, &pictures);
         let blocked = Arc::new(AtomicBool::new(false));
@@ -3247,8 +3298,12 @@ impl LiveCall {
         if let Some(leg) = &bridge_leg {
             setup.media.audio_feed = leg.feed.clone();
         }
-        // 64 * T1, after which a missing ACK is given up, is 3.2 s.
-        let timers = fast_timers();
+        // 64 * T1, after which a missing ACK is given up, is 3.2 s; or 32 s where a registration is
+        // to be lost, which must come before that.
+        let timers = match case.ends {
+            Ends::RegistrationLost => Timers::default(),
+            _ => fast_timers(),
+        };
         let mut phone = side_with(&far.user, far.addr, case.wire, timers, setup).await;
         phone
             .phone
@@ -3287,6 +3342,10 @@ impl LiveCall {
             let ports = far.answered(&mut leg).await;
             (sound.from, pictures.from) = (ports[0], ports[1]);
             if acked {
+                if case.ends == Ends::NoAck {
+                    // Late, so that the 200 has come again: it is not the one to the re-INVITE.
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
                 let ack = far.build(&leg, Method::Ack, 1, "");
                 far.send(ack);
             }
@@ -3307,8 +3366,13 @@ impl LiveCall {
             _bridge,
         };
         let deadline = Instant::now() + WAIT;
+        let mut seq = 0;
         while live.total.contains(&0) {
             assert!(Instant::now() < deadline, "{case:?}: a stream does not run");
+            // The far end falls silent only now: the limit of `Ends::MediaTimeout` counts from here
+            // on, and not from an answer that the first picture comes long after.
+            live.sound.speak(seq);
+            seq += 1;
             live.arrived();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3326,6 +3390,37 @@ impl LiveCall {
         now
     }
 
+    /// Wait for the 200 to the re-INVITE of [`Ends::NoAck`], which waits for the streams. That to
+    /// the call's INVITE may have come again meanwhile.
+    async fn reinvite_answered(&mut self) {
+        let answered = async {
+            loop {
+                if let SipMessage::Response(r) =
+                    self.far.messages.recv().await.expect("the far end runs")
+                    && r.status >= 200
+                    && r.headers.get("CSeq") == Some("2 INVITE")
+                {
+                    return r.status;
+                }
+            }
+        };
+        let status = tokio::time::timeout(WAIT, answered).await;
+        assert_eq!(status.expect("an answer to the re-INVITE"), 200);
+    }
+
+    /// Both streams go on: a packet of each is sent after this was called.
+    async fn go_on(&mut self, what: &str) {
+        self.arrived();
+        let deadline = Instant::now() + WAIT;
+        let mut come = [0, 0];
+        while come.contains(&0) {
+            assert!(Instant::now() < deadline, "{what}: {come:?} packets");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let now = self.arrived();
+            come = [come[0] + now[0], come[1] + now[1]];
+        }
+    }
+
     /// Keep the audio task in the phone's tap.
     async fn block(&mut self) {
         self.blocked.store(true, Ordering::SeqCst);
@@ -3341,8 +3436,10 @@ impl LiveCall {
             Ends::HangUp => self.phone.phone.hang_up(self.call).unwrap(),
             Ends::Command => self.phone.phone.hang_up_unchecked(self.call),
             Ends::Stop => self.phone.phone.stop(),
+            // At the next refresh, within 1.8 s.
+            Ends::RegistrationLost => self.far.refuses.store(true, Ordering::SeqCst),
             // By themselves.
-            Ends::MediaTimeout | Ends::RegistrationLost | Ends::Expired => {}
+            Ends::MediaTimeout | Ends::Expired => {}
             Ends::Gone => {
                 self.phone.phone.hold(self.call).unwrap();
                 let hold = self.far.request(Method::Invite).await;
@@ -3481,7 +3578,7 @@ async fn an_end_does_not_wait_for_a_callback_before_it_stops_the_pictures_and_te
             if ends == Ends::NoAck {
                 // The 200 that gets no ACK waits for the streams, so it comes first.
                 live.end(ends).await;
-                live.far.response(Method::Invite).await;
+                live.reinvite_answered().await;
                 live.block().await;
             } else {
                 live.block().await;
@@ -3561,13 +3658,18 @@ async fn a_lost_registration_stops_the_sending_though_the_loop_of_the_call_waits
         tokio::time::sleep(Duration::from_millis(100)).await;
         live.arrived();
         let deadline = Instant::now() + WAIT;
-        let mut pictures = 0;
+        while live.arrived()[1] == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{case:?}: control: the pictures go on until then"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        live.end(Ends::RegistrationLost).await;
         while !live.far.refused.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "{case:?}: no refresh");
             tokio::time::sleep(Duration::from_millis(5)).await;
-            pictures += live.arrived()[1];
         }
-        assert!(pictures > 0, "{case:?}: control: they go on until then");
         // The refusal is on its way to the phone: they stop at once, or never.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -3578,9 +3680,10 @@ async fn a_lost_registration_stops_the_sending_though_the_loop_of_the_call_waits
             }
             assert!(Instant::now() < deadline, "{case:?}: the pictures go on");
         }
-        assert!(!other.arrived().contains(&0), "{case:?}: the other phone's");
+        // For as long as the pictures of this one have been silent, and then some.
+        other.go_on("the other phone's").await;
         tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(!other.arrived().contains(&0), "{case:?}: the other phone's");
+        other.go_on("the other phone's, later").await;
         live.blocked.store(false, Ordering::SeqCst);
         let event = live.phone.until(|e| end_of(e).is_some()).await;
         let PhoneEvent::Ended {
@@ -3645,7 +3748,7 @@ async fn the_far_end_is_told_after_the_sending_stopped(case: Case) {
     if case.ends == Ends::NoAck {
         // The 200 that gets no ACK waits for the streams, so it comes first.
         live.end(case.ends).await;
-        live.far.response(Method::Invite).await;
+        live.reinvite_answered().await;
     }
     // Its streams, and then its loop, wait on their workers for the gate that is held.
     let _awake = Awake::keep();

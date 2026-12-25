@@ -10,3 +10,8 @@ publish = false
 # of wisesip-core fail in a debug build (T54, C35).
 [profile.dev.package.wisesip-h264]
 opt-level = 3
+
+# Its synthetic camera draws and reads every picture of the video tests, some of them on the thread
+# that runs the SIP too: unoptimized, a picture takes about 100 times as long.
+[profile.dev.package.wisesip-video]
+opt-level = 3

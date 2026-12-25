@@ -6,9 +6,11 @@ use bytes::Bytes;
 use std::{
     collections::{HashSet, VecDeque},
     net::SocketAddr,
+    ops::Range,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -39,16 +41,40 @@ fn fast_timers() -> Timers {
 /// other message to the registered party that did not send it.
 struct Proxy {
     addr: SocketAddr,
+    /// The clients made for it. It hears no other: ports are used again, and a phone of another
+    /// test that is still leaving may write to this one.
+    clients: Clients,
+    answers: Answers,
+}
+
+type Clients = Arc<Mutex<Vec<SocketAddr>>>;
+
+/// When the 200 to each INVITE first passed the proxy, who sent it, and its CSeq.
+type Answers = Arc<Mutex<Vec<(Instant, SocketAddr, String)>>>;
+
+/// Whether `from` is one of the `clients`. What another sends is shown when the test fails.
+async fn is_ours(clients: &Clients, from: SocketAddr, datagram: &[u8]) -> bool {
+    let ours = clients.lock().await.contains(&from);
+    if !ours {
+        let text = String::from_utf8_lossy(datagram);
+        println!("a stranger, {from}: {}", text.escape_debug());
+    }
+    ours
 }
 
 async fn proxy() -> Proxy {
     let sock = UdpSocket::bind(LOOPBACK).await.unwrap();
     let addr = sock.local_addr().unwrap();
+    let (clients, answers) = (Clients::default(), Answers::default());
+    let (known, answered) = (clients.clone(), answers.clone());
     tokio::spawn(async move {
         let mut parties: Vec<SocketAddr> = Vec::new();
         let mut buf = vec![0u8; 65535];
         loop {
             let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            if !is_ours(&known, from, &buf[..n]).await {
+                continue;
+            }
             let Ok(message) = parse(&buf[..n]) else {
                 continue;
             };
@@ -64,7 +90,16 @@ async fn proxy() -> Proxy {
                         .await
                         .unwrap();
                 }
-                _ => {
+                message => {
+                    if let SipMessage::Response(ok) = &message
+                        && ok.status == 200
+                        && let Some(cseq) = ok.headers.get("CSeq").filter(|c| c.ends_with("INVITE"))
+                    {
+                        let mut answers = answered.lock().await;
+                        if !answers.iter().any(|(_, by, c)| *by == from && c == cseq) {
+                            answers.push((Instant::now(), from, cseq.to_owned()));
+                        }
+                    }
                     if let Some(to) = parties.iter().find(|p| **p != from) {
                         sock.send_to(&buf[..n], to).await.unwrap();
                     }
@@ -72,7 +107,11 @@ async fn proxy() -> Proxy {
             }
         }
     });
-    Proxy { addr }
+    Proxy {
+        addr,
+        clients,
+        answers,
+    }
 }
 
 fn account(user: &str, proxy: &Proxy) -> Account {
@@ -86,9 +125,15 @@ fn account(user: &str, proxy: &Proxy) -> Account {
     }
 }
 
-async fn client() -> Client {
+/// A client for `proxy`, which hears it from now on.
+async fn client(proxy: &Proxy) -> Client {
+    client_with(proxy, fast_timers()).await
+}
+
+async fn client_with(proxy: &Proxy, timers: Timers) -> Client {
     let t = UdpTransport::bind(LOOPBACK.parse().unwrap()).await.unwrap();
-    Client::new(Driver::start_with_timers(t, fast_timers()))
+    proxy.clients.lock().await.push(t.local_addr().unwrap());
+    Client::new(Driver::start_with_timers(t, timers))
 }
 
 fn video_options(enabled: bool) -> VideoOptions {
@@ -138,17 +183,32 @@ impl Side {
     }
 }
 
-/// What a finished call left: both reports.
+/// What a finished call left: both reports, and when each side's INVITEs were answered.
 struct Pair {
+    /// How many ticks the caller had, one each 20 ms unless the machine is too busy.
+    ticks: u64,
     caller: CallReport,
     listener: CallReport,
+    /// Of the call itself, its hold and its resume.
+    caller_answered: Vec<Instant>,
+    /// Of the hold and the resume.
+    listener_answered: Vec<Instant>,
 }
 
-/// One call from 1001 to 1003 through a proxy, hung up by the caller after `seconds`.
+/// One call from 1001 to 1003 through a proxy, hung up by the caller after `seconds`, which
+/// leaves room for late answers to a hold and to its resume. Both sides have SIP's own timers: an
+/// answer to a hold waits for real video to stop, and with [`fast_timers`] the other side gives up
+/// on it after 1.28 s instead of 32 s.
 async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let heard = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "heard-{}-{}.wav",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
     let proxy = proxy().await;
     let (progress, mut steps) = mpsc::unbounded_channel();
-    let listening = client().await;
+    let listening = client_with(&proxy, Timers::default()).await;
     let stop = Arc::new(Notify::new());
     let stopped = stop.clone();
     let listener_account = account("1003", &proxy);
@@ -184,7 +244,7 @@ async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
     assert_eq!(steps.recv().await, Some(ListenProgress::Listening));
 
     let (call_progress, _ignored) = mpsc::unbounded_channel();
-    let caller_report = client()
+    let caller_report = client_with(&proxy, Timers::default())
         .await
         .call_with_video(
             account("1001", &proxy),
@@ -192,7 +252,7 @@ async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
                 target: "1003".into(),
                 duration: Duration::from_secs(seconds),
                 audio_source: AudioSourceSpec::Tone(440),
-                audio_sink: AudioSinkSpec::Null,
+                audio_sink: AudioSinkSpec::File(heard.clone()),
                 media_timeout: caller.media_timeout,
                 dtmf: String::new(),
                 dtmf_at: Duration::ZERO,
@@ -218,9 +278,21 @@ async fn call_between(caller: Side, listener: Side, seconds: u64) -> Pair {
             listener_report = Some(report);
         }
     }
+    // The listener's client was made first.
+    let listener_addr = proxy.clients.lock().await[0];
+    let answers = proxy.answers.lock().await;
+    let (by_listener, by_caller): (Vec<_>, Vec<_>) =
+        answers.iter().partition(|(_, by, _)| *by == listener_addr);
+    let times = |of: Vec<&(Instant, SocketAddr, String)>| of.iter().map(|(at, ..)| *at).collect();
+    // The file has 20 ms of 16-bit samples for each tick, after a header of 44 bytes.
+    let ticks = (std::fs::metadata(&heard).unwrap().len() - 44) / 320;
+    std::fs::remove_file(heard).unwrap();
     Pair {
+        ticks,
         caller: caller_report,
         listener: listener_report.expect("the listener's call ended"),
+        caller_answered: times(by_listener),
+        listener_answered: times(by_caller),
     }
 }
 
@@ -239,36 +311,59 @@ fn assert_was_held(held: &CallReport) {
     assert!(held.rtp_received_after_resume > 0, "{held:?}");
 }
 
+/// After a hold at second 1 and its resume the sound of the far end is back within 2 s, as it had to
+/// be when these calls lasted 4 s: of the packets due until the end, at the pace of the ticks, at most those of 2 s are missing.
+/// The hold lasts from the one to the other of its `answers`, as the proxy saw them pass: what the
+/// holder says itself would take in the time that it was late.
+fn assert_back_soon(done: &Pair, answers: &[Instant]) {
+    let [held, resumed] = answers else {
+        panic!("one hold and one resume: {answers:?}");
+    };
+    let hold_ms = (*resumed - *held).as_millis() as u64;
+    let whole = done.caller.duration.as_millis() as u64;
+    let left = whole.saturating_sub(1000 + hold_ms + 2000);
+    let due = done.ticks * left / whole;
+    for report in [&done.caller, &done.listener] {
+        assert!(
+            report.rtp_received_after_resume > due,
+            "{due} due after the resume: {report:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_caller_that_holds_at_one_second_for_one_second_counts_one_hold_and_sends_nothing_in_it()
 {
-    let done = call_between(Side::holding(1, 1), Side::plain(), 4).await;
+    let done = call_between(Side::holding(1, 1), Side::plain(), 8).await;
     assert_eq!(done.caller.reason, EndReason::LocalBye);
     assert_held(&done.caller, 1000);
     assert_was_held(&done.listener);
+    assert_back_soon(&done, &done.caller_answered[1..]);
     assert_eq!(done.caller.remote_holds, 0, "{:?}", done.caller);
     assert_eq!(done.listener.holds, 0, "{:?}", done.listener);
 }
 
 #[tokio::test]
 async fn a_listener_that_holds_counts_one_hold_and_the_caller_it_held_counts_one_remote_hold() {
-    let done = call_between(Side::plain(), Side::holding(1, 1), 4).await;
+    let done = call_between(Side::plain(), Side::holding(1, 1), 8).await;
     assert_eq!(done.caller.reason, EndReason::LocalBye);
     assert_held(&done.listener, 1000);
     assert_was_held(&done.caller);
+    assert_back_soon(&done, &done.listener_answered);
     assert_eq!(done.listener.remote_holds, 0, "{:?}", done.listener);
     assert_eq!(done.caller.holds, 0, "{:?}", done.caller);
 }
 
 /// What the video of a finished call shows: pictures decoded again after the resume, and
-/// counters that skip no more than 5 % of those between the first and the last.
-fn assert_video_resumed(report: &CallReport) {
+/// counters that skip no more than 5 % of those between the first and the last, nor of those that a
+/// call of `seconds` has: one that is longer to leave room for late answers may not lose more.
+fn assert_video_resumed(report: &CallReport, seconds: u64) {
     let video = report.video.as_ref().expect("video ran");
     let stats = video.stats;
     assert!(report.video_decoded_after_resume > 0, "{report:?}");
     let span = u64::from(stats.counter_last.unwrap()) - u64::from(stats.counter_first.unwrap()) + 1;
     assert!(
-        stats.counter_missing * 20 <= span,
+        stats.counter_missing * 20 <= span.min(seconds * u64::from(video.config.fps)),
         "{} of {span} counters missing: {stats:?}",
         stats.counter_missing
     );
@@ -280,25 +375,27 @@ async fn a_caller_with_video_that_holds_sends_no_picture_and_both_sides_decode_a
     let done = call_between(
         Side::holding(1, 1).with_video(),
         Side::plain().with_video(),
-        5,
+        8,
     )
     .await;
     assert_held(&done.caller, 1000);
     assert_was_held(&done.listener);
+    assert_back_soon(&done, &done.caller_answered[1..]);
     for report in [&done.caller, &done.listener] {
-        assert_video_resumed(report);
+        assert_video_resumed(report, 5);
     }
 }
 
 #[tokio::test]
 async fn both_sides_that_hold_at_the_same_second_each_hold_once_and_send_nothing_in_it() {
     // Both re-INVITEs go out at second 1 and meet: each side is answered 491 and tries once
-    // more after its wait (the listener, not the owner of the Call-ID, the sooner), so the
-    // holds end up one after the other or overlapping, depending on the draw.
+    // more after its wait: the listener, not the owner of the Call-ID, within 2 s, the caller
+    // after 2.1 to 4 s. The listener holds until the caller has held and resumed: a resume that
+    // met the caller's second try would refuse it for good.
     let done = call_between(
         Side::holding(1, 1).with_video(),
-        Side::holding(1, 1).with_video(),
-        10,
+        Side::holding(1, 6).with_video(),
+        12,
     )
     .await;
     for (holder, other) in [
@@ -307,7 +404,7 @@ async fn both_sides_that_hold_at_the_same_second_each_hold_once_and_send_nothing
     ] {
         assert_held(holder, 1000);
         assert_was_held(other);
-        assert_video_resumed(holder);
+        assert_video_resumed(holder, 12);
     }
 }
 
@@ -325,9 +422,10 @@ async fn a_hold_inside_the_far_ends_longer_hold_leaves_each_side_with_one_hold_a
     assert_held(&done.caller, 4000);
     assert_held(&done.listener, 1000);
     assert_was_held(&done.caller);
+    assert_back_soon(&done, &done.caller_answered[1..]);
     assert_was_held(&done.listener);
     for report in [&done.caller, &done.listener] {
-        assert_video_resumed(report);
+        assert_video_resumed(report, 9);
     }
 }
 
@@ -337,13 +435,14 @@ async fn a_listener_with_video_that_holds_sends_no_picture_and_both_sides_decode
     let done = call_between(
         Side::plain().with_video(),
         Side::holding(1, 1).with_video(),
-        5,
+        8,
     )
     .await;
     assert_held(&done.listener, 1000);
     assert_was_held(&done.caller);
+    assert_back_soon(&done, &done.listener_answered);
     for report in [&done.caller, &done.listener] {
-        assert_video_resumed(report);
+        assert_video_resumed(report, 5);
     }
 }
 
@@ -365,10 +464,54 @@ enum Reply {
     Silence,
 }
 
-/// A UDP socket for RTP and a log of when each datagram reached it.
+/// A sound file of 40 s in which each 20 ms carry their number. A client takes 20 ms from it at each
+/// tick, sent or not, so the numbers that come are its own clock and show what it left out.
+fn numbered_sound() -> AudioSourceSpec {
+    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let samples = (0..2000usize).flat_map(|number| {
+            let mut frame = [0i16; 160];
+            frame[0] = level(number / 100);
+            frame[1] = level(number % 100);
+            frame
+        });
+        let data: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+        let mut wav = Vec::from(*b"RIFF");
+        wav.extend((36 + data.len() as u32).to_le_bytes());
+        wav.extend(*b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(*b"\x02\0\x10\0data");
+        wav.extend((data.len() as u32).to_le_bytes());
+        wav.extend(data);
+        // Another copy of this program may be reading it: it is there whole or not at all.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let part = dir.join(format!("numbered-{}", std::process::id()));
+        let file = dir.join("numbered.wav");
+        std::fs::write(&part, wav).unwrap();
+        std::fs::rename(part, &file).unwrap();
+        file
+    });
+    AudioSourceSpec::File(file.clone())
+}
+
+/// The sample that PCMU sends as the byte `0x80 + digit`.
+fn level(digit: usize) -> i16 {
+    let code = 0x7F - digit as i16;
+    ((((code & 0x0F) << 3) + 0x84) << (code >> 4)) - 0x84
+}
+
+/// The number that [`numbered_sound`] gave the sound of this PCMU packet.
+fn number_of(packet: &[u8]) -> usize {
+    let digit = |at: usize| usize::from(packet[at] & 0x7F);
+    digit(12) * 100 + digit(13)
+}
+
+/// A UDP socket for RTP and a log of when each datagram reached it, and from where.
 struct Media {
     sock: Arc<UdpSocket>,
-    log: Arc<Mutex<Vec<Instant>>>,
+    /// When each datagram came, from whom, and the number of its sound (see [`numbered_sound`]).
+    log: Arc<Mutex<Vec<(Instant, SocketAddr, usize)>>>,
 }
 
 impl Media {
@@ -378,8 +521,9 @@ impl Media {
         let (socket, seen) = (sock.clone(), log.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
-            while socket.recv_from(&mut buf).await.is_ok() {
-                seen.lock().await.push(Instant::now());
+            while let Ok((_, sender)) = socket.recv_from(&mut buf).await {
+                let number = number_of(&buf);
+                seen.lock().await.push((Instant::now(), sender, number));
             }
         });
         Media { sock, log }
@@ -389,14 +533,40 @@ impl Media {
         self.sock.local_addr().unwrap().port()
     }
 
-    /// The datagrams that arrived in `[from, to)`.
-    async fn between(&self, from: Instant, to: Instant) -> usize {
+    /// The datagrams of `client` that arrived in `[from, to)`. A call of another test may have
+    /// had this port in its far end.
+    async fn between(&self, client: SocketAddr, from: Instant, to: Instant) -> usize {
         self.log
             .lock()
             .await
             .iter()
-            .filter(|at| **at >= from && **at < to)
+            .filter(|(at, sender, _)| *sender == client && *at >= from && *at < to)
             .count()
+    }
+
+    /// The number of the last sound of `client` that had come by `at`.
+    async fn last_number(&self, client: SocketAddr, at: Instant) -> usize {
+        let log = self.log.lock().await;
+        let earlier = log
+            .iter()
+            .filter(|(t, from, _)| *from == client && *t <= at);
+        earlier.map(|(.., number)| *number).max().expect("sound")
+    }
+
+    /// How many of the sounds `numbers` of `client` came.
+    async fn came(&self, client: SocketAddr, numbers: Range<usize>) -> usize {
+        let log = self.log.lock().await;
+        log.iter()
+            .filter(|(_, from, number)| *from == client && numbers.contains(number))
+            .count()
+    }
+
+    /// Of the second of sound that `client` had after `refused_at`, at least 40 packets of the 50
+    /// came. It is a second of the client's own ticks, which a loaded machine makes longer.
+    async fn assert_goes_on(&self, client: SocketAddr, refused_at: Instant) {
+        let last = self.last_number(client, refused_at).await;
+        let came = self.came(client, last + 1..last + 51).await;
+        assert!(came >= 40, "{came} of the 50 packets after the refusal");
     }
 }
 
@@ -427,8 +597,10 @@ struct Far {
     /// When each response to a re-INVITE went out, and its status.
     answered: Arc<Mutex<Vec<(Instant, u16)>>>,
     sock: Arc<UdpSocket>,
-    /// Where the client registered from.
-    client: Arc<Mutex<Option<SocketAddr>>>,
+    /// The client made for it: it hears no other, as [`Proxy`].
+    clients: Clients,
+    /// Where the client has its audio.
+    audio: Arc<Mutex<Option<SocketAddr>>>,
     /// Our INVITE and the 200 the far end sent to it.
     first: Arc<Mutex<Option<(Request, Response)>>>,
     /// The responses the client sent to the far end's own requests.
@@ -463,7 +635,7 @@ fn response(request: &Request, status: u16, contact: SocketAddr, body: String) -
     SipMessage::Response(reply).to_bytes().to_vec()
 }
 
-/// How late a [`Reply::LateStatus`] is: more than T1 (20 ms), less than 2 * T1 more.
+/// How late a [`Reply::LateStatus`] and the answer to our BYE are: more than T1 (20 ms), less than 2 * T1 more.
 const LATE_ANSWER: Duration = Duration::from_millis(30);
 
 /// A far end whose answers to our re-INVITEs are `script`, in order; the last one repeats.
@@ -485,10 +657,16 @@ async fn far_answering(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let answered = Arc::new(Mutex::new(Vec::new()));
     let sends = Arc::new(AtomicBool::new(true));
-    let client = Arc::new(Mutex::new(None));
+    let clients = Clients::default();
+    let audio = Arc::new(Mutex::new(None));
     let first = Arc::new(Mutex::new(None));
     let responses = Arc::new(Mutex::new(Vec::new()));
-    let shared = (client.clone(), first.clone(), responses.clone());
+    let shared = (
+        clients.clone(),
+        audio.clone(),
+        first.clone(),
+        responses.clone(),
+    );
     let task = (
         sock.clone(),
         media.clone(),
@@ -498,16 +676,23 @@ async fn far_answering(
     );
     tokio::spawn(async move {
         let (sock, media, requests, answered, sends) = task;
-        let (client, first, responses) = shared;
+        let (clients, audio, first, responses) = shared;
         let mut script = VecDeque::from(script);
         let mut version = 5;
         let mut audio_port = media.port();
         let mut buf = vec![0u8; 65535];
         loop {
             let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            if !is_ours(&clients, from, &buf[..n]).await {
+                continue;
+            }
             let req = match parse(&buf[..n]) {
                 Ok(SipMessage::Request(req)) => req,
                 Ok(SipMessage::Response(response)) => {
+                    if let Ok(answer) = wisesip_sdp::parse(&response.body) {
+                        let port = answer.media[0].port;
+                        *audio.lock().await = Some(SocketAddr::new(from.ip(), port));
+                    }
                     responses.lock().await.push((Instant::now(), response));
                     continue;
                 }
@@ -515,10 +700,10 @@ async fn far_answering(
             };
             requests.lock().await.push((Instant::now(), req.clone()));
             let mut answer_status = None;
-            let mut late = false;
+            // Our BYE is always answered late: it comes twice, as to a loaded far end.
+            let mut late = req.method == Method::Bye;
             let reply = match req.method {
                 Method::Register => {
-                    *client.lock().await = Some(from);
                     let mut ok = Response::for_request(&req, 200, "OK");
                     ok.headers.push("Expires", "300");
                     Some(SipMessage::Response(ok).to_bytes().to_vec())
@@ -527,6 +712,7 @@ async fn far_answering(
                 Method::Invite if !in_dialog(&req) => {
                     let offer = wisesip_sdp::parse(&req.body).expect("an offer");
                     let ours = SocketAddr::new(from.ip(), offer.media[0].port);
+                    *audio.lock().await = Some(ours);
                     let sends = sends.clone();
                     let media = media.clone();
                     tokio::spawn(async move {
@@ -577,10 +763,10 @@ async fn far_answering(
                 _ => None,
             };
             if let Some(bytes) = reply {
+                if late {
+                    tokio::time::sleep(LATE_ANSWER).await;
+                }
                 if let Some(status) = answer_status {
-                    if late {
-                        tokio::time::sleep(LATE_ANSWER).await;
-                    }
                     answered.lock().await.push((Instant::now(), status));
                 }
                 sock.send_to(&bytes, from).await.unwrap();
@@ -593,14 +779,34 @@ async fn far_answering(
         requests,
         answered,
         sock,
-        client,
+        clients,
+        audio,
         first,
         responses,
     }
 }
 
 impl Far {
-    /// The requests of `method` received so far, with their arrival times.
+    /// It as the registrar of its client.
+    fn proxy(&self) -> Proxy {
+        Proxy {
+            addr: self.addr,
+            clients: self.clients.clone(),
+            answers: Answers::default(),
+        }
+    }
+
+    /// Where its client is.
+    async fn client(&self) -> SocketAddr {
+        self.clients.lock().await[0]
+    }
+
+    /// Where its client has its audio.
+    async fn audio(&self) -> SocketAddr {
+        self.audio.lock().await.expect("a call")
+    }
+
+    /// The requests of `method` received so far, with their arrival times, the repeated ones too.
     async fn requests_of(&self, method: Method) -> Vec<(Instant, Request)> {
         self.requests
             .lock()
@@ -611,16 +817,43 @@ impl Far {
             .collect()
     }
 
-    /// The re-INVITEs received so far.
-    /// Our re-INVITEs, each once: a retransmission (the same top Via branch) is not another.
-    async fn reinvites(&self) -> Vec<(Instant, Request)> {
+    /// The requests of `method` received so far, each once: a retransmission (the same top Via
+    /// branch) is not another.
+    async fn new_requests_of(&self, method: Method) -> Vec<(Instant, Request)> {
         let mut seen = HashSet::new();
-        self.requests_of(Method::Invite)
+        self.requests_of(method)
             .await
             .into_iter()
-            .filter(|(_, r)| in_dialog(r))
             .filter(|(_, r)| seen.insert(top_branch(r)))
             .collect()
+    }
+
+    /// Our BYEs received so far, each once. The client has taken the answers.
+    async fn byes(&self) -> Vec<(Instant, Request)> {
+        let all = self.requests_of(Method::Bye).await;
+        let all: Vec<Request> = all.into_iter().map(|(_, r)| r).collect();
+        assert_answer_taken(&all);
+        self.new_requests_of(Method::Bye).await
+    }
+
+    /// Our re-INVITEs received so far, each once.
+    async fn reinvites(&self) -> Vec<(Instant, Request)> {
+        let mut all = self.new_requests_of(Method::Invite).await;
+        all.retain(|(_, r)| in_dialog(r));
+        all
+    }
+}
+
+/// A client may send a request again until it has read the answer, but no more often than this: one
+/// that never takes the answer sends it about 17 times (at T1, 3*T1, 7*T1, then every T2 up to
+/// 64*T1).
+const COPIES: usize = 14;
+
+fn assert_answer_taken(copies: &[Request]) {
+    for request in copies {
+        let branch = top_branch(request);
+        let sent = copies.iter().filter(|r| top_branch(r) == branch).count();
+        assert!(sent <= COPIES, "sent {sent} times: {request:?}");
     }
 }
 
@@ -677,14 +910,14 @@ async fn launch_far_with(
     body: fn(u64, u16, &str) -> String,
 ) -> Launched {
     let far = far_answering(script, resumes_sending, body).await;
-    let proxy = Proxy { addr: far.addr };
+    let proxy = far.proxy();
     let (progress, steps) = mpsc::unbounded_channel();
-    let caller = client().await;
+    let caller = client(&proxy).await;
     let account = account("1001", &proxy);
     let options = CallOptions {
         target: "1003".into(),
         duration: Duration::from_secs(seconds),
-        audio_source: AudioSourceSpec::Tone(440),
+        audio_source: numbered_sound(),
         audio_sink: AudioSinkSpec::Null,
         media_timeout: limit,
         dtmf: String::new(),
@@ -771,18 +1004,8 @@ async fn a_hold_the_far_end_refuses_with_488_leaves_the_media_flowing_and_is_rep
     assert_eq!(done.far.reinvites().await.len(), 1);
     let (refused_at, status) = done.far.answered.lock().await[0];
     assert_eq!(status, 488);
-    let flowing = done
-        .far
-        .media
-        .between(
-            refused_at + Duration::from_millis(100),
-            refused_at + Duration::from_millis(1100),
-        )
-        .await;
-    assert!(
-        flowing >= 40,
-        "{flowing} packets in the second after the 488"
-    );
+    let client = done.far.audio().await;
+    done.far.media.assert_goes_on(client, refused_at).await;
 }
 
 #[tokio::test]
@@ -834,15 +1057,8 @@ async fn a_hold_answered_491_twice_fails_and_leaves_the_media_flowing() {
     assert_eq!(done.report.holds, 0, "{:?}", done.report);
     assert_eq!(done.far.reinvites().await.len(), 2);
     let (last_refusal, _) = *done.far.answered.lock().await.last().unwrap();
-    let flowing = done
-        .far
-        .media
-        .between(last_refusal, last_refusal + Duration::from_secs(1))
-        .await;
-    assert!(
-        flowing >= 40,
-        "{flowing} packets in the second after the last 491"
-    );
+    let client = done.far.audio().await;
+    done.far.media.assert_goes_on(client, last_refusal).await;
 }
 
 /// A far end that answers after T1 has had our re-INVITE twice, as a loaded one does: a
@@ -895,7 +1111,7 @@ async fn a_far_end_that_never_answers_the_hold_gets_a_bye_and_the_call_ends() {
         "{:?}",
         done.events
     );
-    assert_eq!(done.far.requests_of(Method::Bye).await.len(), 1);
+    assert_eq!(done.far.byes().await.len(), 1);
     assert_eq!(done.report.holds, 0, "{:?}", done.report);
 }
 
@@ -924,7 +1140,7 @@ async fn a_hold_that_gets_only_100_trying_is_treated_as_unanswered_after_64_t1()
         "{:?}",
         done.events
     );
-    assert_eq!(done.far.requests_of(Method::Bye).await.len(), 1);
+    assert_eq!(done.far.byes().await.len(), 1);
     assert_eq!(done.report.holds, 0, "{:?}", done.report);
 }
 
@@ -973,20 +1189,28 @@ async fn media_goes_to_the_port_the_answer_to_our_resume_names() {
     let done = call_far(
         vec![Reply::Accept, Reply::AcceptAt(moved.port())],
         true,
-        5,
+        8,
         1,
         wisesip_core::DEFAULT_MEDIA_TIMEOUT,
     )
     .await;
     assert_eq!(done.report.holds, 1, "{:?}", done.report);
-    let resumed = done.far.answered.lock().await[1].0;
+    let (held, resumed) = {
+        let answered = done.far.answered.lock().await;
+        (answered[0].0, answered[1].0)
+    };
     // After the resume, a moment for the last packets to the old port to land.
     let from = resumed + Duration::from_millis(200);
     let until = from + Duration::from_secs(2);
-    let old = done.far.media.between(from, until).await;
-    let new = moved.between(from, until).await;
+    let client = done.far.audio().await;
+    let old = done.far.media.between(client, from, until).await;
+    // The new port has the sound of the 2 s after that too, by the client's own ticks: at least 80
+    // packets of 100, counted on from the last before the hold by the time between the answers.
+    let last = done.far.media.last_number(client, resumed).await;
+    let due = last + (resumed - held).as_millis() as usize / 20;
+    let new = moved.came(client, due + 11..due + 111).await;
     assert_eq!(old, 0, "{old} packets still to the old port");
-    assert!(new >= 80, "{new} packets to the new port in 2 s");
+    assert!(new >= 80, "{new} of 100 packets to the new port");
 }
 
 #[tokio::test]
@@ -1131,9 +1355,10 @@ async fn a_hold_due_while_the_far_ends_re_invite_is_unfinished_goes_out_after_it
         .await
         .clone()
         .expect("the call was answered");
-    let client = far.client.lock().await.expect("the client registered");
-    // The far end re-offers the same session at once and keeps the call waiting for its ACK
-    // for 1.1 s (the client gives up on an ACK after 64 * T1 = 1.28 s); our hold is due at second 1.
+    let client = far.client().await;
+    // Our hold is due at second 1. The far end re-offers the same session half a second before that
+    // and acknowledges the answer just after it: the client gives up on an ACK after 64 * T1 = 1.28 s.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let offer = sdp(100, far.media.port(), "sendrecv");
     far.sock
         .send_to(
@@ -1142,7 +1367,7 @@ async fn a_hold_due_while_the_far_ends_re_invite_is_unfinished_goes_out_after_it
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let acked_at = Instant::now();
     far.sock
         .send_to(&far_request(far, &invite, &ok, Method::Ack, 1, ""), client)
@@ -1216,9 +1441,9 @@ async fn listener_against_far(
     bye_after: Option<Duration>,
 ) -> (Far, Vec<ListenProgress>) {
     let far = far(script, true).await;
-    let proxy = Proxy { addr: far.addr };
+    let proxy = far.proxy();
     let (progress, mut steps) = mpsc::unbounded_channel();
-    let listening = client().await;
+    let listening = client(&proxy).await;
     let account = account("1003", &proxy);
     let options = ListenOptions {
         auto_answer: true,
@@ -1226,7 +1451,7 @@ async fn listener_against_far(
         reject: None,
         reject_after: Duration::ZERO,
         max_calls: Some(1),
-        audio_source: AudioSourceSpec::Tone(880),
+        audio_source: numbered_sound(),
         audio_sink: AudioSinkSpec::Null,
         media_timeout: wisesip_core::DEFAULT_MEDIA_TIMEOUT,
         dtmf: String::new(),
@@ -1241,7 +1466,7 @@ async fn listener_against_far(
             .await
     });
     while !matches!(steps.recv().await, Some(ListenProgress::Listening)) {}
-    let client_addr = far.client.lock().await.expect("the client registered");
+    let client_addr = far.client().await;
     let offer = sdp(5, far.media.port(), "sendrecv");
     let invite = caller_request(
         &far,
@@ -1311,17 +1536,22 @@ async fn a_listener_whose_hold_is_refused_with_488_reports_it_and_keeps_sending(
     assert_eq!(report.reason, EndReason::RemoteBye, "{report:?}");
     assert_eq!(report.holds, 0, "{report:?}");
     let (refused_at, _) = far.answered.lock().await[0];
-    let flowing = far
-        .media
-        .between(
-            refused_at + Duration::from_millis(100),
-            refused_at + Duration::from_millis(1100),
-        )
-        .await;
-    assert!(
-        flowing >= 40,
-        "{flowing} packets in the second after the 488"
+    let client = far.audio().await;
+    far.media.assert_goes_on(client, refused_at).await;
+}
+
+/// A phone of another test, whose proxy had this port, hangs up.
+async fn a_stranger_hangs_up(to: SocketAddr) {
+    let stranger = UdpSocket::bind(LOOPBACK).await.unwrap();
+    let from = stranger.local_addr().unwrap();
+    let bye = format!(
+        "BYE sip:1001@{to} SIP/2.0\r\nVia: SIP/2.0/UDP {from};branch=z9hG4bKstranger\r\n\
+         Max-Forwards: 70\r\nFrom: <sip:1002@{to}>;tag=stranger\r\nTo: <sip:1001@{to}>;tag=1\r\n\
+         Call-ID: stranger\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
     );
+    stranger.send_to(bye.as_bytes(), to).await.unwrap();
+    // It has been read by then, as the client's own.
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 #[tokio::test]
@@ -1332,7 +1562,9 @@ async fn a_listener_whose_hold_is_never_answered_hangs_up_with_a_bye() {
         "{events:?}"
     );
     assert_eq!(ended(&events).reason, EndReason::LocalBye);
-    assert_eq!(far.requests_of(Method::Bye).await.len(), 1);
+    a_stranger_hangs_up(far.addr).await;
+    let byes = far.byes().await;
+    assert_eq!(byes.len(), 1, "{byes:?}");
 }
 
 /// A far end that takes PCMA and events, and declines video (port 0).

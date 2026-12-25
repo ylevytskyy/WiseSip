@@ -1424,6 +1424,10 @@ mod tests {
                 let mut buf = vec![0u8; 65535];
                 let mut registers = 0;
                 while let Ok((n, from)) = reader.recv_from(&mut buf).await {
+                    // Ports are used again: a call of another test may still write to this one.
+                    if locked(&from_phone).is_some_and(|phone| phone != from) {
+                        continue;
+                    }
                     match parse(&buf[..n]) {
                         Ok(SipMessage::Request(request)) => {
                             locked(&noted)
@@ -1861,6 +1865,13 @@ mod tests {
         // The driver took it: it says 100 Trying (and not 480, as it does to a phone with nobody
         // to read).
         assert_eq!(registrar.statuses(|s| !s.is_empty()).await, [100]);
+        // The answer of another test's call, whose far end had this port.
+        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let theirs = b"SIP/2.0 500 Server Internal Error\r\nVia: SIP/2.0/UDP 127.0.0.1:9;branch=z9hG4bKx\r\n\
+            From: <sip:a@127.0.0.1>;tag=a\r\nTo: <sip:b@127.0.0.1>;tag=b\r\nCall-ID: other\r\n\
+            CSeq: 3 INVITE\r\nContent-Length: 0\r\n\r\n";
+        let here = ("127.0.0.1", registrar.port());
+        stranger.send_to(theirs, here).await.unwrap();
         let refused = Duration::from_millis(300);
         let late = registrar.seen_when(refused, |s| s.statuses.len() > 1).await;
         assert!(late.is_none(), "an answer to a call that is kept");
@@ -2087,16 +2098,29 @@ mod tests {
     async fn a_synthetic_picture_that_is_being_made_when_the_video_starts_is_not_sent() {
         let (camera, sending) = (VideoFeed::new(), VideoFeed::new());
         let inputs: Inputs = Arc::new(Mutex::new((AudioInput::Feed, VideoInput::Synthetic)));
-        let (feed, started) = (sending.clone(), AtomicBool::new(false));
+        let (feed, sent) = (sending.clone(), Arc::new(Mutex::new(Vec::new())));
+        let left = sent.clone();
         let make = move |counter| {
-            if !started.swap(true, Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-                feed.begin();
+            match counter {
+                0 => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    feed.begin();
+                }
+                // What the one before left to send, before this one takes its place.
+                _ => locked(&left).push(feed.take().1),
             }
             Camera::frame(counter)
         };
         let moving = tokio::spawn(move_pictures(camera, sending.clone(), inputs, make));
-        assert_eq!(next_in(&sending).await, Camera::frame(1));
+        let two = async {
+            while locked(&sent).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, two).await.expect("two more");
+        assert!(locked(&sent)[0].is_none(), "an old picture");
+        assert!(locked(&sent)[1] == Some(Camera::frame(1)), "not the next");
         moving.abort();
     }
 }

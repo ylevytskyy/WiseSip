@@ -1268,8 +1268,18 @@ mod tests {
 
         let mut queue = Queue::new(&client.driver);
         // One waits already, taken from the channel by the loop before.
-        ask("OPTIONS").await;
-        queue.ahead.extend(queue.channel.recv().await);
+        // Asked again every T1 until it has come, as a client does: a datagram can be lost.
+        let one = async {
+            loop {
+                ask("OPTIONS").await;
+                let come = tokio::time::timeout(Duration::from_millis(500), queue.channel.recv());
+                if let Ok(come) = come.await {
+                    return come;
+                }
+            }
+        };
+        let one = tokio::time::timeout(Duration::from_secs(10), one).await;
+        queue.ahead.extend(one.expect("no request"));
         let account = Account {
             user: "1001".into(),
             password: "pw".into(),
