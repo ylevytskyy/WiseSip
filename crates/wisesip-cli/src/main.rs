@@ -18,6 +18,7 @@ use wisesip_core::{
     Client, DEFAULT_ANSWER_TIMEOUT, DEFAULT_MEDIA_TIMEOUT, Driver, EndReason, ListenError,
     ListenOptions, ListenProgress, Refusal, RegisterError, SessionTimerConfig, TcpTransport,
     Transport, UdpTransport, VideoOptions, VideoSource,
+    stun::{DEFAULT_STUN_PORT, Timing, public_address_from},
 };
 
 /// The smallest session interval RFC 4028 allows on the wire.
@@ -34,6 +35,31 @@ fn seconds(s: &str) -> Result<u64, String> {
     } else {
         Err(format!("{seconds}: at most {MAX_SECONDS} seconds (a day)"))
     }
+}
+
+/// `host`, `host:port`, an IPv6 address, or `[address]:port`.
+fn stun_server(s: &str) -> Result<(String, u16), String> {
+    let wrong = || format!("{s:?}: not host or host:port");
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (host, port) = rest.split_once(']').ok_or_else(wrong)?;
+        match port {
+            "" => (host, None),
+            _ => (host, Some(port.strip_prefix(':').ok_or_else(wrong)?)),
+        }
+    } else if s.matches(':').count() > 1 {
+        (s, None)
+    } else {
+        s.split_once(':')
+            .map_or((s, None), |(host, port)| (host, Some(port)))
+    };
+    let port = match port {
+        None => DEFAULT_STUN_PORT,
+        Some(port) => port.parse().ok().filter(|p| *p != 0).ok_or_else(wrong)?,
+    };
+    if host.is_empty() {
+        return Err(wrong());
+    }
+    Ok((host.to_owned(), port))
 }
 
 #[derive(Parser)]
@@ -63,6 +89,13 @@ enum Command {
     },
     /// Register several accounts on one Bridge, answer every call and merge and split them on a timetable.
     Conference(conference::ConferenceArgs),
+    /// Ask a STUN server for the address this device has on the internet.
+    Stun {
+        /// The server as `host` or `host:port` (default port: 3478); an IPv6 address with a port
+        /// goes in brackets.
+        #[arg(value_parser = stun_server)]
+        server: (String, u16),
+    },
     /// Register an account with a SIP registrar.
     Register {
         #[arg(long)]
@@ -390,6 +423,18 @@ async fn main() -> ExitCode {
             to_ms,
             window_ms,
         } => tones(&file, &hz, from_ms, to_ms, window_ms),
+        Command::Stun {
+            server: (host, port),
+        } => match public_address_from(&host, port, Timing::default()).await {
+            Ok(address) => {
+                println!("public address {address}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Conference(args) => conference::run(args).await,
         Command::Message(args) => message::send(args).await,
         Command::Chat(args) => chat(args).await,
@@ -963,6 +1008,7 @@ mod tests {
             Command::Call { video, .. } | Command::Listen { video, .. } => video.options(),
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {
@@ -985,6 +1031,25 @@ mod tests {
                 port, transport, ..
             } => port_for(port, transport),
             _ => panic!("not register"),
+        }
+    }
+
+    #[test]
+    fn a_stun_server_is_a_host_with_or_without_a_port() {
+        for (given, host, port) in [
+            ("stun.example.org", "stun.example.org", 3478),
+            ("stun.example.org:5000", "stun.example.org", 5000),
+            ("192.0.2.1", "192.0.2.1", 3478),
+            ("192.0.2.1:5000", "192.0.2.1", 5000),
+            ("2001:db8::1", "2001:db8::1", 3478),
+            ("[2001:db8::1]", "2001:db8::1", 3478),
+            ("[2001:db8::1]:5000", "2001:db8::1", 5000),
+        ] {
+            assert_eq!(
+                super::stun_server(given),
+                Ok((host.to_owned(), port)),
+                "{given}"
+            );
         }
     }
 
@@ -1102,6 +1167,7 @@ mod tests {
             }
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {
@@ -1277,6 +1343,7 @@ mod tests {
             }
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {
@@ -1422,6 +1489,7 @@ mod tests {
             }
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {

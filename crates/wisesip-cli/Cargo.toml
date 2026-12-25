@@ -21,6 +21,9 @@ wisesip-dtls = { path = "../wisesip-dtls", optional = true }
 wisesip-srtp-rustcrypto = { path = "../wisesip-srtp-rustcrypto", optional = true }
 wisesip-tls-rustls = { path = "../wisesip-tls-rustls", optional = true }
 
+[dev-dependencies]
+wisesip-ice = { path = "../wisesip-ice" }
+
 [features]
 # SIP over TLS through the rustls plugin (spec tls-transport); off: TLS reports "no TLS provider in this build".
 default = ["tls", "e2e", "srtp", "dtls"]

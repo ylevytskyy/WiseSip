@@ -23,6 +23,7 @@ pub mod safety;
 pub mod secure;
 pub mod srtp;
 pub mod state;
+pub mod stun;
 pub mod tls;
 pub mod transport;
 pub mod video;
