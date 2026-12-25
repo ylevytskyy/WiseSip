@@ -43,6 +43,7 @@
 - Licence: AGPL-3.0 plus commercial; CLA for contributors; permissive dependencies only (ADR 0006).
 - MVP interop: video calls through the Docker Asterisk, WiseSip to WiseSip and WiseSip to SipSdk's `sip_cli` (baresip), each end decoding the other's video. FreeSWITCH and browser (JsSIP) interop wait for v1.
 
+- Media encryption: SRTP and DTLS-SRTP come only from plugins on third-party crypto (ADR 0011).
 - Several accounts: one Phone per account under an Accounts type, a Core Bridge for concurrent-call audio, calls merged only on request, video one-to-one (ADR 0008; spec `specs/multi-account/spec.md`).
 
 - .NET demo: Avalonia, replaces the Quickstart (ADR 0009; spec `specs/dotnet-demo/spec.md`).
@@ -50,4 +51,4 @@
 ## Open
 
 - Beyond Asterisk, FreeSWITCH and browsers, what else is in the v1 interop matrix?
-- What comes after the MVP, and in what order (TLS/SRTP, ICE, Opus, Platform SDKs)?
+- What comes after NAT traversal (STUN, TURN and ICE, under way: `docs/nat.md`), and in what order (Opus, call transfer, Web SDK)?

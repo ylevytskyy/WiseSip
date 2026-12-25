@@ -127,7 +127,7 @@ catch
   `accounts.Speaker`.
 - This package has no devices: `MediaOptions.Automatic` is refused with `PlatformNotSupportedException`. Feed the Bridge with
   `accounts.PushAudio` and read its speaker (mono, 8000 Hz) from `accounts.Speaker`, or use `WindowsAccounts.Create` of
-  `WiseSip.Windows`, which runs the machine's devices (tested with fake drivers only; not run on a Windows machine yet).
+  `WiseSip.Windows`, which runs the machine's devices (tested with fake drivers only, on Windows CI too; not with real devices yet).
 - `Phone.IsMuted` leaves out that phone's microphone only. `Phone.IsCameraEnabled` switches that phone's pictures.
 
 **Stop.** **Await `StopAsync` (or `await using`) before the process exits**: it hangs up and unregisters. `Accounts.StopAsync`
@@ -185,7 +185,8 @@ Make it `async` and await. `StopAsync` and `RemoveAsync` wait for the handlers t
 **The library.** `wisesip_native` must be the one that comes with the package. The first `Phone` or `Accounts` checks it and throws a
 `WiseSipException` that names the version or the functions that are missing, instead of failing at the first command.
 
-Nothing here was run on a Windows machine; the tests run in the Linux container.
+The tests run in the Linux container and, with `wisesip.dll`, on Windows CI (`.github/workflows/windows.yml`). No Windows machine with
+real devices was used.
 
 ## Windows: devices, call screens and toasts (`WiseSip.Windows`)
 

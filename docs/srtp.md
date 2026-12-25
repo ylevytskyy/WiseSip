@@ -64,7 +64,7 @@ That variable replaces the system's certificates for the whole process; see the 
 
 ## Limits
 
-- **DTLS and NAT.** There is no ICE yet. Asterisk without ICE sends its side of the handshake only to the address in the phone's
+- **DTLS and NAT.** Calls with DTLS go without ICE for now ([Calls through NAT](nat.md)). Asterisk without ICE sends its side of the handshake only to the address in the phone's
   offer or answer, so a phone behind NAT gets no keys and the call ends. Use SDES there.
 - **Suites.** `AES_CM_128_HMAC_SHA1_80` is what SDES offers name; `AES_CM_128_HMAC_SHA1_32` is taken too.
 - **SDES keys with a lifetime or an MKI are not taken.** A call with a phone that sends only such keys fails with Required. It mostly
@@ -124,7 +124,7 @@ encrypted. In the plain modes it checks instead that neither phone encrypted or 
 
 `scripts/verify-sdks.sh` has a stage for each SDK that makes one SDES and one DTLS video call from an app: `srtp-swift`,
 `srtp-kotlin`, `srtp-expo-ios`, `srtp-expo-android`, `srtp-dotnet` and `srtp-python`. Their DTLS calls use a helper beside Asterisk
-(`scripts/lib/dtls-reflector.py`) that stands in for the missing ICE.
+(`scripts/lib/dtls-reflector.py`) that stands in for ICE, which DTLS calls do not have yet.
 
 ## Builds
 

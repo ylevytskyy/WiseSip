@@ -10,7 +10,7 @@ Shared engineering core and task pipeline: `../../../agents/CORE.md`, `../../../
 is project facts only.
 
 ## Stack & tooling
-- Core: Cargo workspace `crates/wisesip-*` (SIP, SDP, RTP, H.264, audio, crypto, C ABI, JNI,
+- Core: Cargo workspace `crates/wisesip-*` (SIP, SDP, RTP, STUN and ICE in `wisesip-ice`, H.264, audio, crypto, C ABI, JNI,
   gateway, CLI); stable toolchain with clippy + rustfmt (`rust-toolchain.toml`); `cargo-deny`
   policy in `deny.toml`.
 - Platform SDKs over the C ABI: `platforms/swift` (SwiftPM + `WiseSipCore.xcframework`),
@@ -22,6 +22,7 @@ is project facts only.
 - Test the Core: `cargo test --workspace` (baseline not recorded)
 - Full MVP gate: `scripts/verify-mvp.sh`; other gates `scripts/verify-*.sh` (SDKs, macOS sample,
   Linux, Python, gateway image)
+- Live NAT and ICE checks, in Docker networks of their own: `scripts/verify-nat.sh <stage>...` (`docs/nat.md`)
 - Test PBX (Docker Asterisk on port 5070): `scripts/run-pbx.sh`
 - macOS demo: `scripts/run-macos-sample.sh` (`--pair --auto-call` for two instances);
   its gate `scripts/verify-macos-sample.sh` needs the PBX
@@ -40,7 +41,8 @@ is project facts only.
   Practical crates (tokio, serde, tracing) are allowed (ADR 0004).
 - Test PBX accounts `1001`/`test1001` and `1003`/`test1003`; `1002` is WebRTC-only.
   The messengers use `1221`–`1224` (`test<n>`) over TLS on port 5071 (CA `docker/asterisk/tls/ca.pem`, git-ignored).
-- `.github/workflows/windows.yml` was written on a Mac and has never run.
+- `.github/workflows/windows.yml` was written on a Mac; a run on GitHub is the only proof of the Windows parts. It starts by hand
+  (`gh workflow run windows.yml --ref <branch>`) and on a push to `feat/platform-sdks` or `feat/dotnet-demo`.
 - Push gateway secrets (APNs `.p8`, FCM) go into `docker/gateway/secrets/`, which is gitignored
   (`docs/push.md`).
 - The Expo sample (`platforms/expo/wise_sip_demo`) must have every feature of the macOS demo (`platforms/swift/Examples/WiseSipDemo`): a gap is a bug, not scope creep. Change Expo first or both. Making Expo the primary sample is undecided: ask before restructuring docs or scripts around it.
@@ -48,7 +50,7 @@ is project facts only.
 
 ## Delivery
 - Git: base branch and diff base `origin/main` (public repo `ylevytskyy/WiseSip`); work on a feature branch and merge into `main` through a PR, never commit to `main` directly
-- CI: GitHub Actions `.github/workflows/windows.yml` only, never run yet
+- CI: GitHub Actions `.github/workflows/windows.yml` only (the Core's C ABI, the .NET SDK and the .NET demo on Windows); last green on 2026-12-24 (`6e1e70d8`)
 - Release: unknown (no publishing config found)
 - Deploy target: push gateway Docker image (`docker/gateway`, `scripts/verify-gateway-image.sh`), host unknown; SDKs not published
 - Environments: local Docker test PBX (`docker/asterisk`); others unknown
