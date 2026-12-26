@@ -1228,6 +1228,9 @@ impl Reporter {
             // The result of the call says the rest.
             CallProgress::Registered { .. }
             | CallProgress::IceConnected(_)
+            | CallProgress::IceInterrupted(_)
+            | CallProgress::IceFailed(_)
+            | CallProgress::IceRestored(_)
             | CallProgress::RefreshFailed { .. } => {}
         }
     }
@@ -1320,6 +1323,9 @@ impl Reporter {
                 ListenProgress::Registered { .. }
                 | ListenProgress::Listening
                 | ListenProgress::IceConnected(_)
+                | ListenProgress::IceInterrupted(_)
+                | ListenProgress::IceFailed(_)
+                | ListenProgress::IceRestored(_)
                 | ListenProgress::Incoming { .. }
                 | ListenProgress::RefreshFailed { .. } => {}
             },

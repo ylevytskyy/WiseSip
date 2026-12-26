@@ -4,6 +4,9 @@
 //! Regular nomination, as `ice2` asks: the controlling side picks a pair that has worked and says so
 //! in one more check. The far end's answer to our candidates must be known at the start; checks that
 //! came before it wait in the socket.
+//!
+//! On a chosen pair the far end is asked every few seconds whether it still wants what we send
+//! (RFC 7675). The controlling side repeats its choice there, for a far end that has begun again.
 
 use crate::stun::{BINDING, attr};
 use crate::{Builder, Class, IntegrityError, Message, Timing, TransactionId};
@@ -20,6 +23,8 @@ pub const PACING: Duration = Duration::from_millis(50);
 const BETTER_PAIR: Duration = Duration::from_millis(300);
 /// The longest time a check takes to fail, and the shortest before ICE does (RFC 8863).
 const PATIENCE: Duration = Duration::from_millis(39_500);
+/// Media may be sent for so long after the far end's last answer (RFC 7675 section 5.1).
+const CONSENT: Duration = Duration::from_secs(30);
 /// The most pairs we keep (RFC 8445 section 6.1.2.5).
 const MAX_PAIRS: usize = 100;
 /// Answers that wait to be sent; the far end sends its check again if we drop one.
@@ -168,6 +173,8 @@ struct Check {
     chosen_by_far: bool,
     /// Our address in the answer, once there was one.
     mapped: Option<SocketAddr>,
+    /// When the latest answer came.
+    answered: Option<Instant>,
     /// Both sides know that this pair is chosen.
     nominated: bool,
 }
@@ -186,6 +193,23 @@ struct Transaction {
     cancelled: bool,
 }
 
+/// The consent of the far end to what we send on the chosen pair of this component.
+struct Consent {
+    component: u8,
+    /// When to ask for it again.
+    next: Instant,
+    /// It was withdrawn, or not renewed in time. Only another agent can get it back.
+    ended: bool,
+}
+
+/// A check for consent. It is sent once.
+struct Asked {
+    id: TransactionId,
+    check: usize,
+    role: Role,
+    at: Instant,
+}
+
 pub struct Agent {
     config: Config,
     far: Credentials,
@@ -201,6 +225,10 @@ pub struct Agent {
     /// When the first pair of a component worked.
     worked: Vec<(u8, Instant)>,
     failed: bool,
+    consents: Vec<Consent>,
+    asked: Vec<Asked>,
+    /// See [`Agent::has_contact`].
+    contact: bool,
 }
 
 /// A STUN server may see the address of an IPv6 packet with a scope or a flow label; those do not
@@ -234,6 +262,7 @@ impl Agent {
                         phase: Phase::Frozen,
                         chosen_by_far: false,
                         mapped: None,
+                        answered: None,
                         nominated: false,
                     });
                 }
@@ -270,7 +299,15 @@ impl Agent {
             next_check: now,
             worked: Vec::new(),
             failed: false,
+            consents: Vec::new(),
+            asked: Vec::new(),
+            contact: false,
         }
+    }
+
+    /// Our user name.
+    pub fn ufrag(&self) -> &str {
+        &self.config.credentials.ufrag
     }
 
     pub fn role(&self) -> Role {
@@ -308,6 +345,40 @@ impl Agent {
             local: check.mapped?,
             remote: check.remote,
         })
+    }
+
+    /// Whether we may send to the chosen pair of this component: there is one, and the far end has
+    /// answered on it in the last 30 s and not refused.
+    pub fn has_consent(&self, component: u8) -> bool {
+        let ended = |c: &Consent| c.component == component && c.ended;
+        self.chosen(component).is_some() && !self.consents.iter().any(ended)
+    }
+
+    /// When the far end last answered on the chosen pair of this component.
+    pub fn answered(&self, component: u8) -> Option<Instant> {
+        self.checks[self.chosen(component)?].answered
+    }
+
+    /// Whether the far end's agent has shown itself: it has made a check, or answered one of ours.
+    pub fn has_contact(&self) -> bool {
+        self.contact
+    }
+
+    /// Tell the far end what we chose once more, until it answers, if we are the one that chooses. It
+    /// may have begun again: some do when a description lists other candidates than the one before.
+    pub fn affirm(&mut self) {
+        if self.role != Role::Controlling {
+            return;
+        }
+        for i in 0..self.consents.len() {
+            let component = self.consents[i].component;
+            if self.has_consent(component)
+                && let Some(chosen) = self.chosen(component)
+                && !self.triggered.contains(&(chosen, true))
+            {
+                self.triggered.push_back((chosen, true));
+            }
+        }
     }
 
     /// Whether the far end is at `address`: one of its candidates, or where a check signed with the
@@ -353,12 +424,20 @@ impl Agent {
             self.next_check = now + PACING;
             return self.start(check, nominates, now);
         }
+        if let Some(step) = self.ask(now) {
+            return step;
+        }
         let connected = self.state() == State::Connected;
         if !connected && !self.busy() && now >= self.started + PATIENCE {
             self.failed = true;
         }
+        let consents = self.consents.iter().filter(|c| !c.ended);
+        let consents = consents.map(|c| match self.answered(c.component) {
+            Some(answered) => c.next.min(answered + CONSENT),
+            None => c.next,
+        });
         if self.failed && !self.busy() {
-            return Step::Wait(None);
+            return Step::Wait(consents.min());
         }
         let checks = self.has_next().then_some(self.next_check);
         let repeats = self.transactions.iter().map(|t| t.due);
@@ -367,19 +446,70 @@ impl Agent {
             (!connected && now < self.started + PATIENCE).then_some(self.started + PATIENCE);
         let next = checks
             .into_iter()
+            .chain(consents)
             .chain(repeats)
             .chain(choices)
             .chain(patience);
         Step::Wait(next.min())
     }
 
+    /// The next check for consent that is due.
+    fn ask(&mut self, now: Instant) -> Option<Step> {
+        self.asked.retain(|asked| now < asked.at + CONSENT);
+        let mut components: Vec<u8> = self.worked.iter().map(|(c, _)| *c).collect();
+        components.retain(|c| self.chosen(*c).is_some());
+        for component in components {
+            let known = self.consents.iter().position(|c| c.component == component);
+            let at = known.unwrap_or_else(|| {
+                self.consents.push(Consent {
+                    component,
+                    next: now + consent_wait((self.config.transactions)()),
+                    ended: false,
+                });
+                self.consents.len() - 1
+            });
+            if self.consents[at].ended {
+                continue;
+            }
+            if self
+                .answered(component)
+                .is_none_or(|answered| now >= answered + CONSENT)
+            {
+                self.consents[at].ended = true;
+            } else if now >= self.consents[at].next {
+                let check = self.chosen(component)?;
+                let nominates = self.role == Role::Controlling;
+                let (id, request) = self.request_for(check, nominates);
+                self.consents[at].next = now + consent_wait(id);
+                self.asked.push(Asked {
+                    id,
+                    check,
+                    role: self.role,
+                    at: now,
+                });
+                return Some(Step::Send {
+                    from: self.checks[check].base,
+                    to: self.checks[check].remote,
+                    datagram: request,
+                });
+            }
+        }
+        None
+    }
+
+    /// Whether this check tells the far end again what we chose.
+    fn affirms(&self, check: usize, nominates: bool) -> bool {
+        let check = &self.checks[check];
+        nominates && check.nominated && self.has_consent(check.component)
+    }
+
     /// Forget the checks that a chosen pair makes needless.
     fn drop_needless(&mut self) {
         let mut transactions = std::mem::take(&mut self.transactions);
-        transactions.retain(|t| self.matters(t.check));
+        transactions.retain(|t| self.matters(t.check) || self.affirms(t.check, t.nominates));
         self.transactions = transactions;
         let mut triggered = std::mem::take(&mut self.triggered);
-        triggered.retain(|(check, _)| self.matters(*check));
+        triggered.retain(|(check, chosen)| self.matters(*check) || self.affirms(*check, *chosen));
         self.triggered = triggered;
         // They must not keep the frozen pairs of another component waiting for them either.
         for i in 0..self.checks.len() {
@@ -438,6 +568,29 @@ impl Agent {
             .filter(|check| matches!(check.phase, Phase::Waiting | Phase::Trying));
         let timing = Timing::default();
         let wait = timing.first_wait.max(PACING * active.count() as u32);
+        let (id, request) = self.request_for(index, nominates);
+        let check = &self.checks[index];
+        let step = Step::Send {
+            from: check.base,
+            to: check.remote,
+            datagram: request.clone(),
+        };
+        self.transactions.push(Transaction {
+            id,
+            check: index,
+            role: self.role,
+            nominates,
+            request,
+            sent: 1,
+            wait: wait * 2,
+            due: now + wait,
+            cancelled: false,
+        });
+        step
+    }
+
+    /// A new check of this pair, and its transaction.
+    fn request_for(&mut self, index: usize, nominates: bool) -> (TransactionId, Vec<u8>) {
         let id = (self.config.transactions)();
         let check = &self.checks[index];
         let user = format!("{}:{}", self.far.ufrag, self.config.credentials.ufrag);
@@ -458,23 +611,7 @@ impl Agent {
         let request = request
             .finish(Some(self.far.password.as_bytes()), true)
             .expect("the names of both sides fit");
-        let step = Step::Send {
-            from: check.base,
-            to: check.remote,
-            datagram: request.clone(),
-        };
-        self.transactions.push(Transaction {
-            id,
-            check: index,
-            role: self.role,
-            nominates,
-            request,
-            sent: 1,
-            wait: wait * 2,
-            due: now + wait,
-            cancelled: false,
-        });
-        step
+        (id, request)
     }
 
     /// Send again what is due, and give up what was sent often enough.
@@ -601,7 +738,7 @@ impl Agent {
         }
         match message.class() {
             Class::Request => {
-                if let Some(answer) = self.request(base, from, &message)
+                if let Some(answer) = self.request(base, from, &message, now)
                     && self.answers.len() < MAX_ANSWERS
                 {
                     self.answers.push_back((base, from, answer));
@@ -617,6 +754,7 @@ impl Agent {
         base: SocketAddr,
         from: SocketAddr,
         message: &Message,
+        now: Instant,
     ) -> Option<Vec<u8>> {
         let component = self
             .config
@@ -668,9 +806,11 @@ impl Agent {
                 return refuse(487, "Role Conflict", true);
             }
             self.switch_role();
+            self.affirm();
         }
         // A check made for another call of the far end's is answered, but tells us nothing.
         if user[ours.len()..] == *self.far.ufrag.as_bytes() {
+            self.contact = true;
             let nominates = message.attribute(attr::USE_CANDIDATE).is_some();
             self.learn(
                 component,
@@ -678,6 +818,7 @@ impl Agent {
                 from,
                 u32::from_be_bytes(priority),
                 nominates,
+                now,
             );
         }
         Builder::new(Class::Success, BINDING, id)
@@ -694,6 +835,7 @@ impl Agent {
         from: SocketAddr,
         priority: u32,
         nominates: bool,
+        now: Instant,
     ) {
         let known = |check: &Check| check.base == base && check.remote == from;
         let index = match self.checks.iter().position(known) {
@@ -717,6 +859,7 @@ impl Agent {
                     phase: Phase::Waiting,
                     chosen_by_far: false,
                     mapped: None,
+                    answered: None,
                     nominated: false,
                 });
                 self.checks.len() - 1
@@ -725,7 +868,12 @@ impl Agent {
         if nominates && self.role == Role::Controlled {
             self.checks[index].chosen_by_far = true;
         }
-        if self.checks[index].phase == Phase::Succeeded {
+        // Chosen so long after our own check that we would have asked for consent since: we do first.
+        let check = &self.checks[index];
+        let stale = check.chosen_by_far
+            && !check.nominated
+            && check.answered.is_some_and(|at| now >= at + CONSENT_WAIT);
+        if check.phase == Phase::Succeeded && !stale {
             self.settle(index);
         } else if self.matters(index) {
             self.trigger(index);
@@ -743,7 +891,7 @@ impl Agent {
     fn response(&mut self, base: SocketAddr, from: SocketAddr, message: &Message, now: Instant) {
         let id = message.transaction();
         let Some(at) = self.transactions.iter().position(|t| t.id == id) else {
-            return;
+            return self.consent(base, from, message, now);
         };
         // Only the far end can sign it; without that, anyone who saw our check could have sent it.
         if message
@@ -752,6 +900,7 @@ impl Agent {
         {
             return;
         }
+        self.contact = true;
         let t = self.transactions.swap_remove(at);
         let check = &mut self.checks[t.check];
         let expected = (check.base, check.remote) == (base, from);
@@ -762,6 +911,7 @@ impl Agent {
             (Class::Success, Some(mapped)) => {
                 check.phase = Phase::Succeeded;
                 check.mapped = Some(mapped);
+                check.answered = Some(now);
                 if t.nominates {
                     check.nominated = true;
                 }
@@ -781,18 +931,81 @@ impl Agent {
             }
             (Class::Error, _) if expected && message.error_code().is_some_and(|e| e.0 == 487) => {
                 // Not if the far end's own check has made us switch already.
-                if t.role == self.role {
-                    self.switch_role();
-                    let new = (self.config.transactions)();
-                    self.config.tie_breaker =
-                        u64::from_be_bytes(new.0[4..].try_into().expect("eight bytes"));
-                }
+                self.yield_role(t.role);
                 self.trigger(t.check);
+            }
+            (Class::Error, _)
+                if expected
+                    && check.nominated
+                    && message.error_code().is_some_and(|e| e.0 == 403) =>
+            {
+                let component = check.component;
+                self.revoke(component);
             }
             _ if t.cancelled => {}
             _ => self.fail(t.check),
         }
     }
+
+    /// The far end keeps the role in which we made a check.
+    fn yield_role(&mut self, role: Role) {
+        if role == self.role {
+            self.switch_role();
+            let new = (self.config.transactions)();
+            self.config.tie_breaker =
+                u64::from_be_bytes(new.0[4..].try_into().expect("eight bytes"));
+            self.affirm();
+        }
+    }
+
+    /// The far end wants nothing more of us.
+    fn revoke(&mut self, component: u8) {
+        for consent in &mut self.consents {
+            consent.ended |= consent.component == component;
+        }
+    }
+
+    /// Take the answer to a check for consent (RFC 7675 section 5.1).
+    fn consent(&mut self, base: SocketAddr, from: SocketAddr, message: &Message, now: Instant) {
+        let id = message.transaction();
+        let Some(at) = self.asked.iter().position(|asked| asked.id == id) else {
+            return;
+        };
+        let Asked { check, role, .. } = self.asked[at];
+        let of = &mut self.checks[check];
+        if (of.base, of.remote) != (base, from)
+            || message
+                .check_integrity(self.far.password.as_bytes())
+                .is_err()
+            || !self
+                .consents
+                .iter()
+                .any(|c| c.component == of.component && !c.ended)
+        {
+            return;
+        }
+        match (message.class(), message.error_code()) {
+            (Class::Success, _) if message.unknown_required(&KNOWN_IN_ANSWER).is_empty() => {
+                of.answered = Some(now);
+            }
+            (Class::Error, Some((403, _))) => {
+                let component = of.component;
+                self.revoke(component);
+            }
+            (Class::Error, Some((487, _))) => self.yield_role(role),
+            _ => {}
+        }
+        self.asked.swap_remove(at);
+    }
+}
+
+/// The longest time between two checks for consent.
+const CONSENT_WAIT: Duration = Duration::from_secs(6);
+
+/// 4 to 6 s (RFC 7675 section 5.1), by the random transaction of the check before.
+fn consent_wait(id: TransactionId) -> Duration {
+    let random = u16::from_be_bytes([id.0[10], id.0[11]]);
+    CONSENT_WAIT - Duration::from_millis(u64::from(random) % 2001)
 }
 
 const KNOWN_IN_REQUEST: [u16; 3] = [attr::USERNAME, attr::PRIORITY, attr::USE_CANDIDATE];

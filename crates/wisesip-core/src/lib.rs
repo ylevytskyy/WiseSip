@@ -46,7 +46,7 @@ pub use e2e::{
     E2eError, E2eEvent, E2eMessageId, E2eOutput, KEYS_CONTENT_TYPE, OLM_CONTENT_TYPE, WireId,
 };
 pub use gather::{IceServers, TurnServer};
-pub use ice::{Ice, IcePair};
+pub use ice::{Ice, IcePair, IceStream};
 pub use listen::{
     ControlProgress, ListenError, ListenExit, ListenOptions, ListenProgress, Refusal,
 };

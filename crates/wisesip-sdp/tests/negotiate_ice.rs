@@ -574,3 +574,128 @@ fn an_offer_may_be_taken_without_the_ice_of_one_line() {
         assert_eq!([agreed.audio.ice.is_some(), video.ice.is_some()], has);
     }
 }
+
+/// The pairs that ICE chose: ours on `ports` of `ip`, the public address of 10.0.0.1.
+fn chosen(ip: &str, ports: &[u16], remote: Option<&[&str]>) -> IceChosen {
+    let ours = (1..).zip(ports).map(|(component, port)| IceCandidate {
+        foundation: "2".into(),
+        component,
+        priority: 1_694_498_816 - u32::from(component),
+        address: format!("{ip}:{port}").parse().unwrap(),
+        kind: IceKind::ServerReflexive,
+        related: Some("10.0.0.1:4000".parse().unwrap()),
+    });
+    IceChosen {
+        ours: ours.collect(),
+        remote: remote.map(|all| all.iter().map(|a| a.parse().unwrap()).collect()),
+    }
+}
+
+/// The lines of ICE and of the address in `session`, in order.
+fn ice_lines(session: &SessionDescription) -> Vec<String> {
+    let of_ice = ["c=", "m=", "a=rtcp:", "a=ice-", "a=candidate", "a=remote-"];
+    let all = text(session);
+    let lines = all.lines().map(str::to_string);
+    lines
+        .filter(|line| of_ice.iter().any(|start| line.starts_with(start)))
+        .collect()
+}
+
+#[test]
+fn an_offer_after_the_choice_names_the_chosen_pairs_only() {
+    let first = audio_offer(&local("10.0.0.1", 4000));
+    let chose = chosen(
+        "198.51.100.7",
+        &[6000, 6003],
+        Some(&["192.0.2.9:7000", "192.0.2.9:7005"]),
+    );
+    let mut offer = reoffer(&first, Direction::SendOnly, None);
+    say_chosen(&mut offer, MediaKind::Audio, &chose);
+    assert_eq!(
+        ice_lines(&offer),
+        [
+            "c=IN IP4 10.0.0.1",
+            "m=audio 6000 RTP/AVP 0 101",
+            "c=IN IP4 198.51.100.7",
+            "a=rtcp:6003",
+            "a=ice-ufrag:8hhY",
+            &format!("a=ice-pwd:{PASSWORD}"),
+            "a=ice-options:ice2",
+            "a=candidate:2 1 UDP 1694498815 198.51.100.7 6000 typ srflx raddr 10.0.0.1 rport 4000",
+            "a=candidate:2 2 UDP 1694498814 198.51.100.7 6003 typ srflx raddr 10.0.0.1 rport 4000",
+            "a=remote-candidates:1 192.0.2.9 7000 2 192.0.2.9 7005",
+        ]
+    );
+    assert_eq!(offer.origin.address, first.origin.address);
+    // Said once more, it is the same.
+    let mut again = offer.clone();
+    say_chosen(&mut again, MediaKind::Audio, &chose);
+    assert_eq!(text(&again), text(&offer));
+    // The far end takes it as what it is.
+    let (_, agreed) = answer_audio(&whole(&offer), &local("192.0.2.9", 7000)).unwrap();
+    let candidates = agreed.ice.unwrap().candidates;
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].address, agreed.remote);
+    // On the address of the session there is no need to say it again.
+    say_chosen(
+        &mut offer,
+        MediaKind::Audio,
+        &chosen("10.0.0.1", &[4000], None),
+    );
+    let lines = ice_lines(&offer);
+    assert_eq!(
+        lines[..2],
+        ["c=IN IP4 10.0.0.1", "m=audio 4000 RTP/AVP 0 101"]
+    );
+    assert_eq!(lines.iter().filter(|l| l.contains("candidate")).count(), 1);
+}
+
+#[test]
+fn an_answer_after_the_choice_names_our_side_of_it_only() {
+    let offer = audio_offer(&local("192.0.2.9", 7000));
+    let (mut answer, _) = answer_audio(&whole(&offer), &local("10.0.0.1", 4000)).unwrap();
+    say_chosen(
+        &mut answer,
+        MediaKind::Audio,
+        &chosen("198.51.100.7", &[6000], None),
+    );
+    let lines = ice_lines(&answer);
+    assert_eq!(
+        lines[1..3],
+        ["m=audio 6000 RTP/AVP 0 101", "c=IN IP4 198.51.100.7"]
+    );
+    assert_eq!(lines.iter().filter(|l| l.contains("candidate")).count(), 1);
+    assert!(
+        accept_answer(&offer, &whole(&answer))
+            .unwrap()
+            .ice
+            .is_some()
+    );
+}
+
+#[test]
+fn a_choice_is_said_on_a_live_line_with_ice_of_its_kind_only() {
+    let mut plain = local("10.0.0.1", 4000);
+    plain.ice = None;
+    let mut declined = audio_offer(&local("10.0.0.1", 4000));
+    declined.media[0].port = 0;
+    let video = audio_offer(&local("10.0.0.1", 4000));
+    for (session, kind) in [
+        (audio_offer(&plain), MediaKind::Audio),
+        (declined, MediaKind::Audio),
+        (video, MediaKind::Video),
+    ] {
+        let mut said = session.clone();
+        say_chosen(&mut said, kind, &chosen("198.51.100.7", &[6000], None));
+        assert_eq!(said, session);
+    }
+}
+
+#[test]
+fn the_far_ends_side_of_a_choice_goes_with_its_ice() {
+    let mut offer = audio_offer(&local("10.0.0.1", 4000));
+    let chose = chosen("10.0.0.1", &[4000, 4001], Some(&["192.0.2.9:7000"]));
+    say_chosen(&mut offer, MediaKind::Audio, &chose);
+    assert!(text(&offer).contains("a=remote-candidates:1 192.0.2.9 7000\r\n"));
+    assert!(!text(&without_ice(&offer, |_| false)).contains("candidate"));
+}

@@ -14,9 +14,9 @@ use std::{
 };
 use tokio::{net::UdpSocket, sync::mpsc};
 use wisesip_core::{
-    AudioFeed, CallEnd, CallError, CallOptions, CallProgress, Client, Ice, IceServers,
-    ListenProgress, MediaEncryption, Phone, PhoneConfig, PhoneEvent, PhoneMedia, TlsError,
-    TlsErrorKind, TlsProvider, TlsStream, Transport, TurnServer, VideoFeed,
+    AudioFeed, CallEnd, CallError, CallOptions, CallProgress, Client, EndReason, Ice, IceServers,
+    IceStream, ListenProgress, MediaEncryption, Phone, PhoneConfig, PhoneEvent, PhoneMedia,
+    TlsError, TlsErrorKind, TlsProvider, TlsStream, Transport, TurnServer, VideoFeed,
 };
 use wisesip_ice::{Role, turn::method::*};
 use wisesip_sip::Method;
@@ -268,6 +268,38 @@ async fn relay_only_answers_a_far_end_without_ice() {
         let to = SocketAddr::from(([127, 0, 0, 1], port_of(&answer, "audio")));
         assert!(!relay.clients().contains(&to), "our own address: {answer}");
         assert!(plain_talk(&server.media, to).await > 20);
+    };
+    listen_with(&server, client, progress, script).await;
+    relay.gives_back(2).await;
+}
+
+/// A server changed the address in our answer, so that the caller goes without ICE. We do so too, and
+/// still through the relay.
+#[tokio::test]
+async fn relay_only_reaches_a_caller_that_got_our_answer_rewritten() {
+    let far = Far::new(true).await;
+    let lines = far.lines("farend", true);
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (server, relay) = (server(None, Some(&lines)).await, Relay::new().await);
+    let client = client(&server, &relay, Ice::RelayOnly).await;
+    let (progress, _steps) = mpsc::unbounded_channel();
+    let script = async {
+        let ok = server.final_response().await;
+        let to = ok.headers.get("To").unwrap();
+        let ack = request(server.port, Method::Ack, 1, to, "");
+        server.send.send(ack).unwrap();
+        let to = relayed(&ok.body)[0];
+        let (mut buf, mut heard) = ([0u8; 2048], 0);
+        for sequence in 0..200 {
+            let packet = audio_packet(sequence, None);
+            server.media.send_to(&packet, to).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            while let Ok((_, from)) = server.media.try_recv_from(&mut buf) {
+                assert_eq!(from, to, "past the relay");
+                heard += u32::from(buf[0] >= 0x80);
+            }
+        }
+        assert!(heard > 10, "it hears {heard}");
     };
     listen_with(&server, client, progress, script).await;
     relay.gives_back(2).await;
@@ -875,4 +907,47 @@ async fn a_lost_connection_does_not_end_the_call() {
         let lost = log.text().matches("the relay of this call is lost").count();
         assert_eq!(lost, 1, "{}", log.text());
     }
+}
+
+/// Nothing but the relay leads to the far end, and the connection to the relay is lost: the app is
+/// told once, and the call ends.
+#[tokio::test]
+async fn a_call_that_needed_the_lost_relay_ends() {
+    let mut far = Far::new(true).await;
+    let lines = far.lines("farend", true);
+    let server = server_that(Some(Box::new(move |_| (200, lines.clone()))), None).await;
+    let relay = Relay::over(Transport::Tcp).await;
+    let client = client(&server, &relay, Ice::On).await;
+    let (progress, mut steps) = mpsc::unbounded_channel();
+    let options = CallOptions {
+        media_timeout: Duration::from_secs(20),
+        ..lasting(100)
+    };
+    let script = async {
+        server.answered_offer("audio").await;
+        let offer = server.requests(Method::Invite).remove(0).body;
+        far.hears_only = relayed(&offer);
+        let (time, ice) = (Duration::from_millis(1500), ice_in(&offer));
+        let before = far.talk(Role::Controlled, ice, None, time).await;
+        assert!(before.rtp > 10, "{before:?}");
+        relay.cut();
+        std::time::Instant::now()
+    };
+    let call = client.call(server.account(), options, progress);
+    let (report, cut) = both(call, script).await;
+    let lasted = cut.elapsed();
+    assert_eq!(report.unwrap().reason, EndReason::MediaTimeout);
+    assert!((18..24).contains(&lasted.as_secs()), "{lasted:?}");
+    let mut told = Vec::new();
+    while let Ok(step) = steps.try_recv() {
+        if let CallProgress::IceInterrupted(_)
+        | CallProgress::IceFailed(_)
+        | CallProgress::IceRestored(_) = step
+        {
+            told.push(step);
+        }
+    }
+    let [CallProgress::IceInterrupted(IceStream::Audio)] = told[..] else {
+        panic!("{told:?}");
+    };
 }

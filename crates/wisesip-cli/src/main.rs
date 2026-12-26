@@ -862,6 +862,9 @@ async fn call(
                     println!("{}", call_answered_line(unix_ms()));
                 }
                 CallProgress::IceConnected(pair) => println!("{}", ice_line(pair)),
+                CallProgress::IceInterrupted(stream) => println!("ICE interrupted stream={stream}"),
+                CallProgress::IceFailed(stream) => println!("ICE failed stream={stream}"),
+                CallProgress::IceRestored(stream) => println!("ICE restored stream={stream}"),
                 CallProgress::RemoteHold => println!("REMOTE-HOLD"),
                 CallProgress::RemoteResume => println!("REMOTE-RESUME"),
                 CallProgress::Held => println!("HELD"),
@@ -1036,6 +1039,11 @@ async fn listen(options: ListenOptions, account: AccountArgs, video: VideoOption
                 }
                 ListenProgress::Answered { format } => println!("ANSWERED codec={}", format.name()),
                 ListenProgress::IceConnected(pair) => println!("{}", ice_line(pair)),
+                ListenProgress::IceInterrupted(stream) => {
+                    println!("ICE interrupted stream={stream}")
+                }
+                ListenProgress::IceFailed(stream) => println!("ICE failed stream={stream}"),
+                ListenProgress::IceRestored(stream) => println!("ICE restored stream={stream}"),
                 ListenProgress::RemoteHold => println!("REMOTE-HOLD"),
                 ListenProgress::RemoteResume => println!("REMOTE-RESUME"),
                 ListenProgress::Held => println!("HELD"),

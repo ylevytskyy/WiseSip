@@ -1,10 +1,10 @@
 //! A far end that does ICE with the client.
 
 use super::{
-    H264, OUR_PRINT, TAG, THEIR_PRINT, audio_packet, client_key, dtls_lines, hello, pair,
+    H264, OUR_PRINT, TAG, THEIR_PRINT, audio_packet, client_key, dtls_lines, hello, pair, port_of,
     server_key,
 };
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, ops::Range, sync::Mutex, time::Duration};
 use tokio::{net::UdpSocket, time::Instant};
 use wisesip_ice::{
     Agent, AgentStep, Candidate, Config, Credentials, Kind, Remote, Role, TransactionId,
@@ -24,8 +24,14 @@ pub struct Far {
     pub kind: &'static str,
     /// The keys come from a handshake with it.
     pub shake: Option<Shake>,
-    /// For so long it takes no check, so that the client finds no way.
-    pub deaf: Duration,
+    /// Its ICE user name in [`Far::talk`], another for each stream.
+    pub ufrag: &'static str,
+    /// Then it takes no check and no answer to one, but talks on.
+    pub deaf: Range<Duration>,
+    /// Nothing gets through to its RTCP port, or from there.
+    pub rtcp_blocked: bool,
+    /// When the latest RTP came.
+    pub last_media: Mutex<Option<std::time::Instant>>,
 }
 
 /// Which side of the DTLS handshake it is.
@@ -67,13 +73,17 @@ impl Far {
             hears_only: Vec::new(),
             kind: "audio",
             shake: None,
-            deaf: Duration::ZERO,
+            ufrag: "farend",
+            deaf: Duration::ZERO..Duration::ZERO,
+            rtcp_blocked: false,
+            last_media: Mutex::default(),
         }
     }
 
     pub async fn video(muxed: bool) -> Far {
         Far {
             kind: "video",
+            ufrag: "farcam",
             ..Far::new(muxed).await
         }
     }
@@ -91,14 +101,6 @@ impl Far {
         match self.shake {
             Some(Shake::Client { .. }) => "active",
             _ => "passive",
-        }
-    }
-
-    /// Its ICE user name in [`Far::talk`], another for each stream.
-    pub fn ufrag(&self) -> &'static str {
-        match self.kind {
-            "video" => "farcam",
-            _ => "farend",
         }
     }
 
@@ -158,7 +160,7 @@ impl Far {
         let config = Config {
             role,
             credentials: Credentials {
-                ufrag: self.ufrag().into(),
+                ufrag: self.ufrag.into(),
                 password: PASSWORD.into(),
             },
             tie_breaker: 1,
@@ -217,7 +219,11 @@ impl Far {
                 self.rtp.send_to(&hello, to).await.unwrap();
             }
             while let AgentStep::Send { from, to, datagram } = agent.poll(now()) {
-                let socket = if from == ours { &self.rtp } else { &self.rtcp };
+                let socket = match from == ours {
+                    true => &self.rtp,
+                    false if self.rtcp_blocked => continue,
+                    false => &self.rtcp,
+                };
                 socket.send_to(&datagram, to).await.unwrap();
             }
             let (packet, base, from) = tokio::select! {
@@ -227,6 +233,9 @@ impl Far {
                 }
                 read = self.rtcp.recv_from(&mut two) => {
                     let (n, from) = read.unwrap();
+                    if self.rtcp_blocked {
+                        continue;
+                    }
                     (&two[..n], reports, from)
                 }
                 _ = tick.tick() => {
@@ -248,7 +257,7 @@ impl Far {
                 continue;
             }
             if packet[0] < 4 {
-                if start.elapsed() >= self.deaf {
+                if !self.deaf.contains(&start.elapsed()) {
                     agent.receive(base, from, packet, now());
                 }
                 continue;
@@ -281,6 +290,7 @@ impl Far {
                 assert_eq!(base, if self.muxed { ours } else { reports });
             } else {
                 heard.rtp += 1;
+                *self.last_media.lock().unwrap() = Some(now());
                 assert_eq!(base, ours);
             }
         }
@@ -327,4 +337,38 @@ pub fn ice_of(description: &[u8], kind: &str) -> IceDescription {
         .unwrap()
         .1;
     agreed.ice.unwrap_or_else(|| panic!("no ICE in {text}"))
+}
+
+/// `description` says of its line of this `kind` what RFC 8839 (section 4.4) wants once the pairs are
+/// chosen: the user name and password of `first`, and only our side of the pair for RTP, which is the
+/// address of the line too. In an offer of the controlling side also where it sends to, `remote`.
+pub fn says_the_pair(
+    description: &[u8],
+    kind: &str,
+    first: &IceDescription,
+    remote: Option<&UdpSocket>,
+) {
+    let text = String::from_utf8(description.to_vec()).unwrap();
+    let ours = ice_of(description, kind);
+    let credentials = |ice: &IceDescription| (ice.ufrag.clone(), ice.password.clone());
+    assert_eq!(credentials(&ours), credentials(first));
+    let local = first.candidates[0].address;
+    let named = ours.candidates.iter().map(|c| (c.component, c.address));
+    let named: Vec<_> = named.collect();
+    assert_eq!(named, [(1, local)], "{text}");
+    assert_eq!(port_of(&text, kind), local.port(), "{text}");
+    let line = &text[text.find(&format!("m={kind}")).unwrap()..];
+    let line = line[2..].find("m=").map_or(line, |end| &line[..end + 2]);
+    let says = line.lines().find(|line| line.starts_with("a=remote-cand"));
+    let to = remote.map(|far| format!("a=remote-candidates:1 127.0.0.1 {}", port(far)));
+    assert_eq!(says, to.as_deref(), "{text}");
+}
+
+/// Each stream of these lines only receives.
+pub fn hold(lines: &mut Vec<String>) {
+    let of_one = |line: String| {
+        let held = line.starts_with("m=").then(|| "a=recvonly".to_string());
+        std::iter::once(line).chain(held)
+    };
+    *lines = std::mem::take(lines).into_iter().flat_map(of_one).collect();
 }

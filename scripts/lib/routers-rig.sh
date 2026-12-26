@@ -78,6 +78,17 @@ no_udp() {
   esac
 }
 
+# path_cut <router> on|off: that router passes no UDP on but SIP to the PBX. Prints the time.
+# WISESIP_NAT_BREAK=one-way: it still passes on what comes to the client.
+path_cut() {
+  local flag=-I
+  local from=()
+  [[ "$2" == on ]] || flag=-D
+  [[ "${WISESIP_NAT_BREAK:-}" != one-way ]] || from=(-s "$CLIENT_IP")
+  docker exec "$NAT-$1" sh -ec "iptables $flag FORWARD ${from[*]-} -p udp -m multiport ! --ports 5070 -j DROP
+    python3 -c 'import time; print(time.time())'"
+}
+
 # servers_only on|off: the routers pass UDP on to the TURN server's own port and to the proxy, and nowhere else.
 servers_only() {
   local router

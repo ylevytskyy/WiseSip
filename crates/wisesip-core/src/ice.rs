@@ -2,14 +2,15 @@
 
 use crate::gather::{Gathered, Way};
 use std::{
-    io,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Instant,
 };
 use wisesip_ice::{
-    Agent, AgentStep, Allocation, Candidate, Config, Credentials, Kind, Remote, Role, State,
+    Agent, AgentStep, Allocation, Candidate, Config, Credentials, Kind, Message, Remote, Role,
+    State, stun::attr,
 };
-use wisesip_sdp::{IceCandidate, IceDescription, IceKind, LocalAudio, LocalVideo};
+use wisesip_sdp::{IceCandidate, IceChosen, IceDescription, IceKind, LocalAudio, LocalVideo};
 
 /// Whether calls look for a way to the far end with ICE.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,6 +33,22 @@ pub struct IcePair {
     pub remote: SocketAddr,
 }
 
+/// A stream of a call. Each has an ICE of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IceStream {
+    Audio,
+    Video,
+}
+
+impl fmt::Display for IceStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            IceStream::Audio => "audio",
+            IceStream::Video => "video",
+        })
+    }
+}
+
 /// Our side for sockets on ports `rtp` and `rtcp` of `address`, with a new password.
 pub(crate) fn describe(address: IpAddr, rtp: u16, rtcp: u16) -> io::Result<IceDescription> {
     let candidate = |component, port| IceCandidate {
@@ -47,6 +64,30 @@ pub(crate) fn describe(address: IpAddr, rtp: u16, rtcp: u16) -> io::Result<IceDe
         password: random_text(24)?,
         candidates: vec![candidate(1, rtp), candidate(2, rtcp)],
         lite: false,
+    })
+}
+
+/// ICE begins again for a stream, because the far end wants that: our side of it and its own.
+#[derive(Debug, Clone)]
+pub(crate) struct Restart {
+    pub(crate) ours: IceDescription,
+    pub(crate) theirs: IceDescription,
+}
+
+/// What a new description means for the ICE of a stream that has it.
+#[derive(Debug, Clone)]
+pub(crate) enum Turn {
+    Again(Box<Restart>),
+    /// The far end has taken the stream out of the call.
+    Over,
+}
+
+/// `ours` with a new password, for another start of ICE at the same addresses.
+pub(crate) fn renewed(ours: &IceDescription) -> io::Result<IceDescription> {
+    Ok(IceDescription {
+        ufrag: random_text(8)?,
+        password: random_text(24)?,
+        ..ours.clone()
     })
 }
 
@@ -135,8 +176,11 @@ pub(crate) struct Route {
     ours: [Option<SocketAddr>; 2],
     /// The relay's addresses for them.
     relayed: [Option<SocketAddr>; 2],
+    /// Our candidates, as our description names them.
+    named: Vec<IceCandidate>,
     /// Where the far end may be, by component.
     far: Vec<(u8, SocketAddr)>,
+    pub(crate) began: Instant,
 }
 
 impl Route {
@@ -173,11 +217,14 @@ impl Route {
             candidates: candidates(far).collect(),
             lite: far.lite,
         };
+        let began = Instant::now();
         Ok(Route {
-            agent: Agent::new(config, far, Instant::now()),
+            agent: Agent::new(config, far, began),
             ours: sockets,
             relayed,
+            named: ours.candidates.clone(),
             far: addresses,
+            began,
         })
     }
 
@@ -208,9 +255,20 @@ impl Route {
         }
     }
 
-    /// Where the media of `component` goes, once that is known.
+    /// Whether `datagram`, which is STUN, can be for this start of ICE and not for another: a check
+    /// names it, and an answer does not.
+    pub(crate) fn is_for(&self, datagram: &[u8]) -> bool {
+        let named = |message: &Message| {
+            let user = message.attribute(attr::USERNAME)?;
+            Some(user.starts_with(&[self.agent.ufrag().as_bytes(), b":"].concat()))
+        };
+        Message::parse(datagram).is_ok_and(|message| named(&message) != Some(false))
+    }
+
+    /// Where the media of `component` goes, once that is known, and while the far end wants it.
     pub(crate) fn to(&self, component: u8) -> Option<Way> {
-        let pair = self.agent.selected(component)?;
+        let consented = self.agent.has_consent(component);
+        let pair = self.agent.selected(component).filter(|_| consented)?;
         Some(Way {
             to: pair.remote,
             relayed: self.relayed.contains(&Some(pair.base)),
@@ -227,9 +285,63 @@ impl Route {
         &self.far
     }
 
-    /// Whether every pair has been tried in vain.
+    /// Whether every pair for RTP has been tried in vain.
     pub(crate) fn has_failed(&self) -> bool {
-        self.agent.state() == State::Failed
+        self.agent.state() == State::Failed && self.agent.selected(1).is_none()
+    }
+
+    /// Whether there was a way for RTP, and the far end does not want it any more, or is gone.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.agent.selected(1).is_some() && !self.agent.has_consent(1)
+    }
+
+    /// When the far end last answered on the way that RTP takes.
+    pub(crate) fn answered(&self) -> Option<Instant> {
+        self.agent.answered(1)
+    }
+
+    /// Whether the far end has shown that it does ICE with us.
+    pub(crate) fn has_contact(&self) -> bool {
+        self.agent.has_contact()
+    }
+
+    /// Tell a far end that may have begun again what was chosen, if we are the one that chooses.
+    pub(crate) fn affirm(&mut self) {
+        self.agent.affirm();
+    }
+
+    pub(crate) fn role(&self) -> Role {
+        self.agent.role()
+    }
+
+    /// What a description of ours says of the chosen pairs, once each component has one.
+    pub(crate) fn chosen(&self) -> Option<IceChosen> {
+        let components = 1..=if self.has_rtcp() { 2 } else { 1 };
+        let pairs = components.map(|c| Some((c, self.agent.selected(c)?)));
+        let pairs = pairs.collect::<Option<Vec<_>>>()?;
+        let ours = pairs.iter().map(|(component, pair)| {
+            let is_this = |c: &&IceCandidate| c.component == *component && c.address == pair.local;
+            // Where the far end sees us, though no server has: as if one had. Asterisk knows no other
+            // name for it.
+            let seen = || IceCandidate {
+                foundation: "4".to_string(),
+                component: *component,
+                priority: Kind::PeerReflexive.priority(u16::MAX, *component),
+                address: pair.local,
+                kind: IceKind::ServerReflexive,
+                related: Some(pair.base),
+            };
+            self.named
+                .iter()
+                .find(is_this)
+                .cloned()
+                .unwrap_or_else(seen)
+        });
+        let remote = pairs.iter().map(|(_, pair)| pair.remote);
+        Some(IceChosen {
+            ours: ours.collect(),
+            remote: (self.role() == Role::Controlling).then(|| remote.collect()),
+        })
     }
 
     /// Whether media from `from` is the far end's.

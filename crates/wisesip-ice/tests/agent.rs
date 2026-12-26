@@ -698,37 +698,333 @@ fn a_lite_far_end_is_controlled() {
     assert_eq!(a.agent(&lite, Instant::now()).role(), Role::Controlling);
 }
 
-#[test]
-fn a_chosen_pair_stays_and_checks_stop_but_answers_go_on() {
-    let [a, b] = one_each(USUAL);
+/// Two agents that have just agreed, and the time.
+fn agreed(sides: &[Side; 2], net: &mut Net) -> ([Agent; 2], Instant) {
     let start = Instant::now();
+    let [a, b] = sides;
     let mut agents = [a.agent(&b.remote(), start), b.agent(&a.remote(), start)];
+    let second = Duration::from_secs(1);
+    run(&mut agents, net, start, second, second);
+    assert_agreed(&agents, 1);
+    (agents, start + second)
+}
+
+fn is_check(datagram: &[u8]) -> bool {
+    Message::parse(datagram).unwrap().class() == Class::Request
+}
+
+fn nominates(datagram: &[u8]) -> bool {
+    let message = Message::parse(datagram).unwrap();
+    is_check(datagram) && message.attribute(stun::attr::USE_CANDIDATE).is_some()
+}
+
+/// When `side` sent its checks from `since` on, and those.
+fn checks_of(net: &Net, side: &Side, since: Instant) -> Vec<(Instant, Vec<u8>)> {
+    let ours = net.sent.iter().filter(|(at, from, _, datagram)| {
+        *at >= since && *from == side.candidates[0].address && is_check(datagram)
+    });
+    ours.map(|(at, _, _, datagram)| (*at, datagram.clone()))
+        .collect()
+}
+
+const NEVER: Duration = Duration::from_secs(3600);
+
+#[test]
+fn a_chosen_pair_is_checked_every_4_to_6_seconds_and_answers_go_on() {
+    let sides = one_each(USUAL);
     let mut net = Net::new();
-    run(
-        &mut agents,
-        &mut net,
-        start,
-        Duration::from_secs(5),
-        MS * 500,
-    );
+    let (mut agents, now) = agreed(&sides, &mut net);
+    run(&mut agents, &mut net, now, Duration::from_secs(120), NEVER);
     assert_agreed(&agents, 1);
-    let later = start + Duration::from_secs(10);
-    let [first, second] = &mut agents;
-    for agent in [&mut *first, &mut *second] {
-        assert_eq!(agent.poll(later), Step::Wait(None));
+    for (side, agent) in sides.iter().zip(&agents) {
+        let checks = checks_of(&net, side, now);
+        assert!((20..=30).contains(&checks.len()), "{}", checks.len());
+        for pair in checks.windows(2) {
+            let gap = pair[1].0 - pair[0].0;
+            assert!((4000..=6000).contains(&gap.as_millis()), "{gap:?}");
+            // Each is a new one, not the last one again.
+            assert_ne!(pair[0].1, pair[1].1);
+        }
+        for (_, check) in &checks {
+            assert_eq!(nominates(check), side.role == Role::Controlling);
+        }
+        assert!(agent.has_consent(1));
+        assert!(agent.answered(1).unwrap() > now + Duration::from_secs(110));
     }
-    // Asterisk goes on checking for the whole call.
-    let consent = check(9)
-        .attribute(stun::attr::USERNAME, b"afrag:bbfrag")
-        .attribute(stun::attr::PRIORITY, &1u32.to_be_bytes())
-        .attribute(stun::attr::ICE_CONTROLLED, &2u64.to_be_bytes())
-        .finish(Some(credentials("a").password.as_bytes()), true)
+}
+
+#[test]
+fn consent_ends_30_seconds_after_the_last_answer_and_does_not_come_back() {
+    let sides = one_each(USUAL);
+    let mut net = Net::new();
+    let (mut agents, now) = agreed(&sides, &mut net);
+    let time = Duration::from_secs(20);
+    run(&mut agents, &mut net, now, time, NEVER);
+    let last = agents[0].answered(1).unwrap();
+    let [agent, _] = &mut agents;
+    let mut now = now + time;
+    let mut unanswered = Vec::new();
+    while agent.has_consent(1) {
+        match agent.poll(now) {
+            Step::Send { datagram, .. } => unanswered.push(datagram),
+            Step::Wait(until) if agent.has_consent(1) => now = until.unwrap(),
+            Step::Wait(_) => {}
+        }
+    }
+    assert_eq!(now, last + Duration::from_secs(30));
+    assert!((3..=7).contains(&unanswered.len()));
+    // The answer to the last of them is late.
+    let id = Message::parse(unanswered.last().unwrap())
+        .unwrap()
+        .transaction();
+    let late = answer(id, Class::Success, "bb");
+    agent.receive(agent.bases()[0], addr("10.0.0.2:5000"), &late, now);
+    assert!(!agent.has_consent(1));
+    assert_eq!(agent.poll(now + NEVER), Step::Wait(None));
+    assert_eq!(agent.answered(1), Some(last));
+}
+
+/// The answer of the side called `name` to our check `id`.
+fn answer(id: TransactionId, class: Class, name: &str) -> Vec<u8> {
+    signed(
+        Builder::new(class, stun::BINDING, id)
+            .xor_address(stun::attr::XOR_MAPPED_ADDRESS, addr("10.0.0.1:4000")),
+        name,
+    )
+}
+
+fn signed(message: Builder, name: &str) -> Vec<u8> {
+    let password = credentials(name).password;
+    message.finish(Some(password.as_bytes()), true).unwrap()
+}
+
+/// The next check that `agent` makes by itself: when, and its transaction.
+fn next_check(agent: &mut Agent, mut now: Instant) -> (Instant, TransactionId) {
+    loop {
+        match agent.poll(now) {
+            Step::Send { datagram, .. } if is_check(&datagram) => {
+                return (now, Message::parse(&datagram).unwrap().transaction());
+            }
+            Step::Send { .. } => {}
+            Step::Wait(until) => now = until.expect("a check is due"),
+        }
+    }
+}
+
+fn refusal(id: TransactionId, code: u16) -> Builder {
+    let value = [0, 0, (code / 100) as u8, (code % 100) as u8];
+    Builder::new(Class::Error, stun::BINDING, id).attribute(stun::attr::ERROR_CODE, &value)
+}
+
+#[test]
+fn only_a_signed_answer_of_the_far_end_renews_consent() {
+    let (agents, now) = agreed(&one_each(USUAL), &mut Net::new());
+    let [mut agent, _] = agents;
+    let before = agent.answered(1).unwrap();
+    let (now, id) = next_check(&mut agent, now);
+    let there = "10.0.0.2:5000";
+    let unsigned = Builder::new(Class::Success, stun::BINDING, id)
+        .xor_address(stun::attr::XOR_MAPPED_ADDRESS, addr("10.0.0.1:4000"))
+        .finish(None, true)
         .unwrap();
-    assert_eq!(
-        code(&answers(first, "10.0.0.2:5000", &consent, later)),
-        None
-    );
-    assert_agreed(&agents, 1);
+    let another = TransactionId([7; 12]);
+    for (from, datagram) in [
+        (there, unsigned),
+        (there, answer(id, Class::Success, "a")),
+        (there, answer(another, Class::Success, "bb")),
+        ("10.0.0.3:5000", answer(id, Class::Success, "bb")),
+        (there, signed(refusal(id, 400), "bb")),
+        (there, vec![0x80; 172]),
+    ] {
+        agent.receive(agent.bases()[0], addr(from), &datagram, now);
+        assert_eq!(agent.answered(1), Some(before));
+    }
+    let (now, id) = next_check(&mut agent, now);
+    let right = answer(id, Class::Success, "bb");
+    agent.receive(agent.bases()[0], addr(there), &right, now);
+    assert_eq!(agent.answered(1), Some(now));
+}
+
+#[test]
+fn a_signed_refusal_ends_consent_at_once() {
+    let (agents, now) = agreed(&one_each(USUAL), &mut Net::new());
+    let [mut agent, _] = agents;
+    let there = addr("10.0.0.2:5000");
+    let (now, id) = next_check(&mut agent, now);
+    let forged = signed(refusal(id, 403), "a");
+    agent.receive(agent.bases()[0], there, &forged, now);
+    assert!(agent.has_consent(1));
+    let refused = signed(refusal(id, 403), "bb");
+    agent.receive(agent.bases()[0], there, &refused, now);
+    assert!(!agent.has_consent(1));
+    assert_eq!(agent.poll(now + NEVER), Step::Wait(None));
+}
+
+/// It may come in answer to a check that repeats the choice, too.
+#[test]
+fn a_refusal_of_the_choice_ends_consent_as_well() {
+    let (agents, now) = agreed(&one_each(USUAL), &mut Net::new());
+    let [mut agent, _] = agents;
+    agent.affirm();
+    let (now, id) = next_check(&mut agent, now);
+    let there = addr("10.0.0.2:5000");
+    let forged = signed(refusal(id, 403), "a");
+    agent.receive(agent.bases()[0], there, &forged, now);
+    assert!(agent.has_consent(1));
+    let refused = signed(refusal(id, 403), "bb");
+    agent.receive(agent.bases()[0], there, &refused, now);
+    assert!(!agent.has_consent(1));
+}
+
+/// The far end chooses a pair that we checked so long ago that the answer is no consent any more,
+/// or will soon be none.
+#[test]
+fn a_pair_that_is_chosen_late_is_checked_again_first() {
+    for age in [7, 27, 31] {
+        chosen_late(Duration::from_secs(age));
+    }
+}
+
+fn chosen_late(age: Duration) {
+    use stun::attr::*;
+    let [a, b] = one_each([Role::Controlled, Role::Controlling]);
+    let start = Instant::now();
+    let (mut agent, there) = (a.agent(&b.remote(), start), addr("10.0.0.2:5000"));
+    let base = agent.bases()[0];
+    let choice = |id| {
+        let password = credentials("a").password;
+        check(id)
+            .attribute(USERNAME, b"afrag:bbfrag")
+            .attribute(PRIORITY, &1u32.to_be_bytes())
+            .attribute(ICE_CONTROLLING, &9u64.to_be_bytes())
+            .attribute(USE_CANDIDATE, &[])
+            .finish(Some(password.as_bytes()), true)
+            .unwrap()
+    };
+    let (now, id) = next_check(&mut agent, start);
+    agent.receive(base, there, &answer(id, Class::Success, "bb"), now);
+    let late = now + age;
+    while let Step::Send { .. } = agent.poll(late) {}
+    agent.receive(base, there, &choice(1), late);
+    assert_eq!(agent.selected(1), None, "{age:?}: without a new answer");
+    let (now, id) = next_check(&mut agent, late);
+    agent.receive(base, there, &answer(id, Class::Success, "bb"), now);
+    assert!(agent.selected(1).is_some() && agent.has_consent(1));
+    while let Step::Send { .. } = agent.poll(now) {}
+    assert!(agent.has_consent(1));
+
+    // Consent that has ended is not begun anew by another choice of the same pair.
+    let mut now = now;
+    while agent.has_consent(1) {
+        if let Step::Wait(until) = agent.poll(now) {
+            now = until.unwrap_or(now);
+        }
+    }
+    let sent = answers_and_more(&mut agent, "10.0.0.2:5000", &choice(2), now);
+    assert!(!is_check(&sent[0]), "it is answered");
+    assert_eq!(agent.poll(now), Step::Wait(None));
+}
+
+/// RTP has its pair and RTCP never gets one: that is a failure, and consent for RTP goes on.
+#[test]
+fn consent_goes_on_when_the_other_component_has_failed() {
+    let two = |ip: &str| {
+        vec![
+            host(&format!("{ip}:4000"), 1),
+            host(&format!("{ip}:4001"), 2),
+        ]
+    };
+    let sides = [
+        Side::new("a", Role::Controlling, two("10.0.0.1")),
+        Side::new("bb", Role::Controlled, two("10.0.0.2")),
+    ];
+    let mut net = Net::new();
+    net.dead = vec![addr("10.0.0.1:4001"), addr("10.0.0.2:4001")];
+    let now = Instant::now();
+    let mut agents = [
+        sides[0].agent(&sides[1].remote(), now),
+        sides[1].agent(&sides[0].remote(), now),
+    ];
+    let time = Duration::from_secs(120);
+    run(&mut agents, &mut net, now, time, NEVER);
+    for agent in &agents {
+        assert_eq!(agent.state(), State::Failed);
+        assert!(agent.has_consent(1) && !agent.has_consent(2));
+        assert!(agent.answered(1).unwrap() > now + Duration::from_secs(110));
+    }
+}
+
+#[test]
+fn a_break_of_20_seconds_does_not_end_consent() {
+    let sides = one_each(USUAL);
+    let mut net = Net::new();
+    let (mut agents, mut now) = agreed(&sides, &mut net);
+    for dead in [
+        sides.each_ref().map(|s| s.candidates[0].address).to_vec(),
+        vec![],
+    ] {
+        net.dead = dead;
+        let time = Duration::from_secs(20);
+        run(&mut agents, &mut net, now, time, NEVER);
+        now += time;
+    }
+    for agent in &agents {
+        assert!(agent.has_consent(1));
+        assert!(agent.answered(1).unwrap() > now - Duration::from_secs(7));
+    }
+}
+
+/// Asterisk begins again when a re-INVITE lists other candidates than before, with the credentials it
+/// has, and waits 10 s for our choice. The role follows from who sent the re-INVITE, not from what it was.
+#[test]
+fn a_far_end_that_begins_again_with_the_same_credentials_is_told_the_choice() {
+    for (ours, theirs, first) in [
+        (Role::Controlling, Role::Controlled, Role::Controlled),
+        (Role::Controlled, Role::Controlled, Role::Controlling),
+        (Role::Controlling, Role::Controlling, Role::Controlled),
+    ] {
+        // The tie breaker decides between equal roles: ours is the larger, then the smaller.
+        for larger in [false, true] {
+            let mut sides = one_each([ours, first]);
+            sides[0].tie_breaker = if larger { 9 } else { 1 };
+            let mut net = Net::new();
+            net.loss = 20;
+            let (mut agents, now) = agreed(&sides, &mut net);
+            sides[1].role = theirs;
+            agents[1] = sides[1].agent(&sides[0].remote(), now);
+            agents[0].affirm();
+            let time = Duration::from_secs(10);
+            run(&mut agents, &mut net, now, time, MS);
+            assert_agreed(&agents, 1);
+            assert!(agents[0].has_consent(1));
+        }
+    }
+}
+
+#[test]
+fn the_choice_is_sent_until_it_is_answered() {
+    let sides = one_each(USUAL);
+    let mut net = Net::new();
+    let (agents, now) = agreed(&sides, &mut net);
+    for (mut agent, controls) in agents.into_iter().zip([true, false]) {
+        agent.affirm();
+        let mut sent = Vec::new();
+        while let Step::Send { datagram, .. } = agent.poll(now) {
+            sent.push(datagram);
+        }
+        assert_eq!(sent.len(), usize::from(controls));
+        assert!(sent.iter().all(|datagram| nominates(datagram)));
+        if controls {
+            let Step::Wait(Some(until)) = agent.poll(now) else {
+                panic!("nothing is sent again");
+            };
+            assert_eq!(until, now + MS * 500);
+            let Step::Send { datagram, .. } = agent.poll(until) else {
+                panic!("it is not sent again");
+            };
+            assert_eq!(datagram, sent[0]);
+        }
+    }
 }
 
 #[test]

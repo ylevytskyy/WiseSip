@@ -45,14 +45,33 @@ which only the Core's log names.
 - **The far end needs ICE too.** Without it the call is an ordinary one, and the media goes to the address in the description. The same
   holds when a server on the way has rewritten the address in the offer. Audio and video are apart in this: one can have ICE and the
   other not.
-- **A known gap:** when a server rewrites the address in the answer only, the side that called goes on without ICE and the side that
-  answered still waits for it and sends nothing. The caller hears nothing, and with some servers neither side does. Leave ICE off behind
-  such a server.
-- **Nothing goes out before a pair works,** the DTLS handshake included, which begins on the pair.
-- **When no pair works**, no media goes out, and a call in which nothing is heard ends after 30 s with `reason=media-timeout`. The CLI does
-  not say that ICE was the cause. A call with DTLS keys that is still up when ICE gives up on the audio, after about 40 s, ends then
-  with `reason=no-media-keys`. When there is a pair for the audio only, the call goes on without pictures.
-- **Hold and resume** keep the pair. If the far end starts ICE again during the call, the stream that it began for goes on without it.
+- **When a server rewrites the address in the answer only,** the side that called goes on without ICE, and the side that answered
+  notices it by the missing checks: it sends to the address in the description a second after the caller's media began to come, and after
+  three seconds at the latest. With `--ice relay` it does so through the relay.
+- **Nothing goes out before a pair works,** the DTLS handshake included, which begins on the pair. The exception is the side that
+  answered and has heard no check for that second, or those three: it sends to the address in the description, also when the caller does have
+  ICE and its checks are only late. From the first pair on, everything goes there.
+- **When no pair works** and that exception does not apply, no media goes out. After 15 s the CLI prints `ICE failed stream=audio` (or `video`), and a call in which nothing
+  is heard ends after 30 s with `reason=media-timeout`. ICE itself gives up after about 40 s: a call that is still up then ends too,
+  with the same reason, or with `reason=no-media-keys` if it waits for DTLS keys. When there is a pair for the audio only, the call goes
+  on without pictures, and when only RTCP's own port has none, without its reports.
+- **Hold and resume** keep the pair. The new description names that pair alone, as RFC 8839 asks. Asterisk 22 then starts ICE again by
+  itself, and finishes it on the same pair. If the far end starts ICE again on purpose, the phone answers with new credentials, and the
+  media stays on the old pair until there is a new one. A video that the far end takes out of the call gets nothing more, and ICE starts
+  anew for it when it comes back.
+
+## When the way is lost
+
+Each side asks the other every 4 to 6 s whether it still wants the media, on hold too (RFC 7675). Only a signed answer counts.
+
+- **After 15 s without an answer** the CLI prints `ICE interrupted stream=audio` (or `video`). When answers come again before the 30 s are
+  over, it prints `ICE restored`. A break of a few seconds is not told.
+- **After 30 s** the phone sends no more media on that stream, and answers that come later do not change that.
+- **The call ends** with `reason=media-timeout`: 30 s after the last sound, and 60 s after the last answer on hold, or when the
+  far end is still heard but wants or gets nothing from us. The limit of 30 s is the one of `--media-timeout`; with `0` the call stays up. A video whose way alone is lost does not end the call.
+- **The phone does not start ICE again itself yet,** so one that moves to another network still loses the call.
+
+An app gets these as `IceInterrupted`, `IceRestored` and `IceFailed` in the call's progress, with the stream.
 
 ## A call through a relay
 
@@ -97,7 +116,7 @@ wisesip call 1003 --transport tls --ice on --turn turn.example.com --turn-tls tu
   and is in time again: in our live check within two seconds after a stall of 2.5 s. When the stall was shorter, up to about a
   second, and what has waited then comes slowly, less than twice as fast as it plays, that can take up to 22 seconds.
 - **When the connection is lost** during the call, the relay is lost with it. A call that goes directly goes on; one that needed the
-  relay is silent, and ends after 30 s without audio.
+  relay has lost its way, as above.
 
 An app gives the Core each way as a `TurnServer` of its own, with a `transport`, and what makes TLS connections with
 `Client::with_turn_tls`.
@@ -165,6 +184,9 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 | `nat-sdes-video` | The same with SDES keys |
 | `relay-dtls-video` | `nat-dtls-video` where the routers pass UDP to the TURN server only |
 | `relay-tls-video` | `nat-dtls-video` where the caller's router passes no UDP: its audio and video go through coturn over TLS |
+| `ice-hold` | 20 calls with Asterisk from behind a router, half of them made by Asterisk, are held and resumed: the sound is back within 2 s, each new description names the pair alone with the first credentials, and Asterisk finishes ICE each time that it starts it again. One more is on hold for 90 s, goes on after it and is checked in the same way |
+| `ice-dtls-hold` | The same with DTLS keys; the call on hold for 90 s has video too, which goes on as well and is checked for its own ICE |
+| `path-cut` | Calls that nobody holds, that we hold and that the far end holds go on after a break of 2 s. When the way is gone for good, each end is told once, sends no media after 30 s and ends its call by itself. A call begun then is told that ICE found no way |
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
 `crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs`,

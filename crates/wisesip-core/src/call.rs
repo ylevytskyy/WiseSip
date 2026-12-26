@@ -9,12 +9,12 @@ use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
 use crate::gather::together;
 use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
-use crate::ice::{Ice, IcePair, name, name_video};
+use crate::ice::{Ice, IcePair, IceStream, name, name_video};
 use crate::line::Patience;
 use crate::live::VideoIo;
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
-    MediaHandle, SilenceGuard, new_pair,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, IceNews, IceWatch,
+    KeysFailed, MediaHandle, SilenceGuard,
 };
 use crate::state::CallId;
 use crate::video::{VideoHandle, VideoOptions, VideoReport, VideoSession};
@@ -136,11 +136,29 @@ pub enum CallProgress {
     },
     /// ICE has found the way that the audio takes from now on.
     IceConnected(IcePair),
+    /// The far end of this stream has not answered ICE for 15 s. What we send may be lost, and we
+    /// stop after 30 s; the call ends when no stream has had a way for the media timeout.
+    IceInterrupted(IceStream),
+    /// ICE has looked for a way for this stream for 15 s in vain. It goes on for some time.
+    IceFailed(IceStream),
+    /// There is a way for this stream again, or after all.
+    IceRestored(IceStream),
     /// A session refresh of ours (RFC 4028) ended the call: the far end answered `status` (481,
     /// or 408 for no answer) and the call is hung up.
     RefreshFailed {
         status: u16,
     },
+}
+
+impl From<IceNews> for CallProgress {
+    fn from(news: IceNews) -> CallProgress {
+        match news {
+            IceNews::Connected(pair) => CallProgress::IceConnected(pair),
+            IceNews::Interrupted(stream) => CallProgress::IceInterrupted(stream),
+            IceNews::Failed(stream) => CallProgress::IceFailed(stream),
+            IceNews::Restored(stream) => CallProgress::IceRestored(stream),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,11 +688,15 @@ impl Client {
         // Digits wait for their time, counted from the answer.
         let mut dtmf_due = (!options.dtmf.is_empty())
             .then(|| tokio::time::Instant::from_std(answered_at + options.dtmf_at));
-        let mut told = None;
+        let mut ice = IceWatch::new(&media, video_handle.as_ref());
         let ended = loop {
             // Counted at the sockets of every stream; not while the far end holds the call.
             let silent_at = silence
-                .deadline(last_heard(&media, video_handle.as_ref()), reoffers.held())
+                .deadline(
+                    last_heard(&media, video_handle.as_ref()),
+                    reoffers.held(),
+                    ice.stuck(reoffers.held()),
+                )
                 .map(tokio::time::Instant::from_std);
             let wake = reoffers
                 .wake(call.next_timeout(), &mut call, Instant::now())
@@ -705,13 +727,15 @@ impl Client {
                     if let Some(ok) = call.poll_retransmit(now) {
                         self.driver.send_stateless(SipMessage::Response(ok), proxy);
                     }
-                    reoffers.refresh(&mut call, &self.driver, proxy, now);
+                    let video = video_handle.as_ref();
+                    reoffers.refresh(&mut call, &self.driver, proxy, now, &media, video);
                 }
                 () = sleep_until(silent_at) => {
                     // The deadline was set before the latest packets: look again.
                     let heard = last_heard(&media, video_handle.as_ref());
                     let held = reoffers.held();
-                    if silence.deadline(heard, held).is_some_and(|at| at <= Instant::now()) {
+                    let deadline = silence.deadline(heard, held, ice.stuck(held));
+                    if deadline.is_some_and(|at| at <= Instant::now()) {
                         media.end_sending();
                         break Ok(self.hang_up_silent(&mut call, proxy).await);
                     }
@@ -721,9 +745,10 @@ impl Client {
                     let _ = self.hang_up_silent(&mut call, proxy).await;
                     break Ok(EndReason::NoMediaKeys);
                 }
-                pair = new_pair(Some(media.pair.clone()), told) => {
-                    told = Some(pair);
-                    let _ = progress.send(CallProgress::IceConnected(pair));
+                news = ice.changed() => {
+                    for news in news {
+                        let _ = progress.send(news.into());
+                    }
                 }
                 () = sleep_until(dtmf_due) => {
                     dtmf_due = None;

@@ -181,7 +181,7 @@ pub(crate) fn answer_direction(offered: Direction, wanted: Direction) -> Directi
 
 /// Give `answer` its session id and version: those of `last_sent` when `answer` repeats it,
 /// the version above when it differs. Without `last_sent` `describe`'s version stays.
-pub(crate) fn set_version(answer: &mut SessionDescription, last_sent: Option<&SessionDescription>) {
+pub fn set_version(answer: &mut SessionDescription, last_sent: Option<&SessionDescription>) {
     let Some(last) = last_sent else { return };
     answer.origin.session_id = last.origin.session_id;
     answer.origin.session_version = last.origin.session_version;

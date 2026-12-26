@@ -6,11 +6,12 @@
 use crate::client::Ids;
 use crate::gate::SendGate;
 use crate::gather::Keeper;
+use crate::ice::Turn;
 use crate::live::{VideoFeed, VideoIo};
 use crate::media::{
     FarEnd, Heard, KeysFailed, Mark, MediaSession, SourceLock, first_sequence, rtcp_address,
 };
-use crate::path::{Arrival, Change, Link, Reach};
+use crate::path::{Arrival, Change, Link, Reach, Standing};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use std::{
     io,
@@ -314,13 +315,15 @@ impl VideoSession {
                 negotiated.direction,
                 Direction::SendRecv | Direction::SendOnly
             );
+        let (_, mut standing) = watch::channel(Standing::default());
         let wire = if self.media.needs_path() {
             let far = FarEnd {
                 rtcp_mux: protection.is_muxed(),
                 ..far
             };
             let theirs = negotiated.ice.as_ref();
-            let (path, _) = self.media.into_path("video", far, theirs);
+            let (path, stands) = self.media.into_path("video", far, theirs);
+            standing = stands;
             let link = Link::new(path, gate.clone(), stop.clone(), sent.clone());
             Wire::Path(link)
         } else {
@@ -355,6 +358,7 @@ impl VideoSession {
             sent,
             commands,
             keys_failed: KeysFailed(keys_failed),
+            standing,
             thread: Some(thread),
         })
     }
@@ -369,6 +373,8 @@ pub struct VideoHandle {
     sent: Arc<AtomicU64>,
     commands: mpsc::Sender<VideoCommand>,
     pub(crate) keys_failed: KeysFailed,
+    /// How the stream does with ICE.
+    pub(crate) standing: watch::Receiver<Standing>,
     thread: Option<JoinHandle<Box<VideoReport>>>,
 }
 
@@ -384,6 +390,8 @@ enum VideoCommand {
         keys: Option<StreamKeys>,
         /// The call is encrypted, whether or not this stream has keys.
         encrypted: bool,
+        /// What becomes of ICE.
+        turn: Option<Turn>,
         applied: oneshot::Sender<Mark>,
     },
     /// Our hold goes out, or was refused.
@@ -406,16 +414,17 @@ impl VideoHandle {
     }
 
     /// Have the thread send, or stop sending, from now on, to `far` if given and with `keys`
-    /// if the stream is encrypted. In a call that is `encrypted`, a stream without keys takes
-    /// nothing plain any more. Returns when the change has taken effect: a thread told to stop
-    /// has sent its last packet by then. A stream that has no camera never sends. `None` when
-    /// the thread is gone.
+    /// if the stream is encrypted, and what `turn` ICE takes. In a call that is `encrypted`, a
+    /// stream without keys takes nothing plain any more. Returns when the change has taken effect:
+    /// a thread told to stop has sent its last packet by then. A stream that has no camera never
+    /// sends. `None` when the thread is gone.
     pub(crate) async fn direct(
         &self,
         sending: bool,
         far: Option<FarEnd>,
         keys: Option<StreamKeys>,
         encrypted: bool,
+        turn: Option<Turn>,
     ) -> Option<Mark> {
         let (applied, done) = oneshot::channel();
         self.commands
@@ -424,6 +433,7 @@ impl VideoHandle {
                 far,
                 keys,
                 encrypted,
+                turn,
                 applied,
             })
             .ok()?;
@@ -656,7 +666,12 @@ impl Run {
             while let Ok(command) = self.commands.try_recv() {
                 match command {
                     VideoCommand::Holding(held) => self.protection.holding(held),
-                    VideoCommand::Acknowledged => self.protection.acknowledged(),
+                    VideoCommand::Acknowledged => {
+                        self.protection.acknowledged();
+                        if let Wire::Path(link) = &self.wire {
+                            link.affirm();
+                        }
+                    }
                     VideoCommand::Snapshot(reply) => {
                         let _ = reply.send(self.stream.stats());
                     }
@@ -665,6 +680,7 @@ impl Run {
                         far,
                         keys,
                         encrypted,
+                        turn,
                         applied,
                     } => {
                         self.sending = sending && self.can_send;
@@ -694,7 +710,8 @@ impl Run {
                         match &self.wire {
                             Wire::Sockets { .. } => drop(applied.send(mark)),
                             Wire::Path(link) => {
-                                link.direct(far, self.protection.is_muxed(), mark, applied);
+                                let muxed = self.protection.is_muxed();
+                                link.direct(far, muxed, turn, mark, applied);
                             }
                         }
                     }

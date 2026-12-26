@@ -4,12 +4,13 @@
 use crate::client::Ids;
 use crate::gate::{OwnedGate, SendGate};
 use crate::gather::{Keeper, Kept};
-use crate::ice::{IcePair, Route};
+use crate::ice::{IcePair, IceStream, Route, Turn};
 use crate::line::Came;
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
-use crate::path::{Change, Next, Path};
+use crate::path::{Change, Health, Next, Path, Standing};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use crate::state::CallId;
+use crate::video::VideoHandle;
 use std::{
     fmt, io,
     net::{IpAddr, SocketAddr},
@@ -369,12 +370,20 @@ impl SilenceGuard {
 
     /// When the call goes silent for good unless something arrives first: `None` when the
     /// limit is zero or the call is `held`. This is the one place that says whether the limit
-    /// applies; a call that is on hold passes `held`.
-    pub(crate) fn deadline(&self, heard: Option<Instant>, held: bool) -> Option<Instant> {
-        if self.limit.is_zero() || held {
+    /// applies; a call that is on hold passes `held`. A call of which nothing goes out any more,
+    /// since it is `stuck`, ends after as long, held or not, and whatever arrives.
+    pub(crate) fn deadline(
+        &self,
+        heard: Option<Instant>,
+        held: bool,
+        stuck: Option<Instant>,
+    ) -> Option<Instant> {
+        if self.limit.is_zero() {
             return None;
         }
-        Some(heard.map_or(self.answered_at, |at| at.max(self.answered_at)) + self.limit)
+        let quiet = heard.map_or(self.answered_at, |at| at.max(self.answered_at));
+        let since = (!held).then_some(quiet).into_iter().chain(stuck).min();
+        since.map(|since| since + self.limit)
     }
 }
 
@@ -481,7 +490,8 @@ impl MediaSession {
         stream: &'static str,
         far: FarEnd,
         theirs: Option<&IceDescription>,
-    ) -> (Path, watch::Receiver<Option<IcePair>>) {
+    ) -> (Path, watch::Receiver<Standing>) {
+        let answered = matches!(self.ice, Some((_, Role::Controlled)));
         let route = self.ice.as_ref().zip(theirs);
         let route = route.and_then(|((ours, role), far)| {
             Route::new(ours, *role, far)
@@ -492,7 +502,7 @@ impl MediaSession {
             let remote = far.remote;
             tracing::info!("{stream} goes without ICE: the far end's is at {remote}");
         }
-        let (paired, pair) = watch::channel(None);
+        let (standing, stands) = watch::channel(Standing::default());
         let path = Path {
             stream,
             rtp: self.rtp,
@@ -501,15 +511,20 @@ impl MediaSession {
             keeper: self.keeper,
             kept: Kept::default(),
             route,
+            previous: None,
+            awaits_contact: answered,
+            without: false,
+            removed: false,
+            role: None,
+            described: None,
             through_relay: self.relay_only,
             relay_only: self.relay_only,
             strays: Arc::default(),
-            no_way: false,
-            paired,
+            standing,
             remote: far.remote,
             muxed: far.rtcp_mux,
         };
-        (path, pair)
+        (path, stands)
     }
 
     /// The RTP port, for the session description.
@@ -608,7 +623,7 @@ impl MediaSession {
             rtcp_mux: protection.is_muxed(),
             ..far
         };
-        let (path, pair) = self.into_path("audio", far, negotiated.ice.as_ref());
+        let (path, standing) = self.into_path("audio", far, negotiated.ice.as_ref());
         let run = Run {
             path,
             failed,
@@ -627,7 +642,7 @@ impl MediaSession {
         };
         MediaHandle {
             keys_failed: KeysFailed(keys_failed),
-            pair,
+            standing,
             stop,
             commands,
             heard,
@@ -650,6 +665,8 @@ pub(crate) enum MediaCommand {
         far: Option<FarEnd>,
         /// The keys of an encrypted stream, changed or not.
         keys: Option<StreamKeys>,
+        /// What becomes of ICE.
+        turn: Option<Turn>,
         applied: oneshot::Sender<Mark>,
     },
     /// Our hold goes out, or was refused.
@@ -720,8 +737,8 @@ pub struct MediaHandle {
     sent: Arc<AtomicU64>,
     gate: OwnedGate,
     pub(crate) keys_failed: KeysFailed,
-    /// What ICE has chosen.
-    pub(crate) pair: watch::Receiver<Option<IcePair>>,
+    /// How the stream does with ICE.
+    pub(crate) standing: watch::Receiver<Standing>,
     task: JoinHandle<MediaEnd>,
 }
 
@@ -737,7 +754,7 @@ impl MediaHandle {
     }
 
     /// Have the task send, or stop sending, from now on, to `far` if given and with
-    /// `keys` if the stream is encrypted. Returns when the
+    /// `keys` if the stream is encrypted, and what `turn` ICE takes. Returns when the
     /// change has taken effect: a task told to stop has sent its last packet by then. `None`
     /// when the task is gone.
     pub(crate) async fn direct(
@@ -745,6 +762,7 @@ impl MediaHandle {
         sending: bool,
         far: Option<FarEnd>,
         keys: Option<StreamKeys>,
+        turn: Option<Turn>,
     ) -> Option<Mark> {
         let (applied, done) = oneshot::channel();
         self.commands
@@ -752,6 +770,7 @@ impl MediaHandle {
                 sending,
                 far,
                 keys,
+                turn,
                 applied,
             })
             .ok()?;
@@ -810,18 +829,110 @@ pub(crate) struct FarEnd {
     pub(crate) ice: bool,
 }
 
-/// The pair that ICE chose, when that is another one than `told`; never ready without one.
-pub(crate) async fn new_pair(
-    pair: Option<watch::Receiver<Option<IcePair>>>,
-    told: Option<IcePair>,
-) -> IcePair {
-    if let Some(mut pair) = pair
-        && let Ok(new) = pair.wait_for(|new| new.is_some() && *new != told).await
-        && let Some(new) = *new
-    {
-        return new;
+/// What a call tells the app of ICE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IceNews {
+    Connected(IcePair),
+    Interrupted(IceStream),
+    Failed(IceStream),
+    Restored(IceStream),
+}
+
+/// Follows how the streams of a call do with ICE.
+#[derive(Debug, Clone)]
+pub(crate) struct IceWatch {
+    streams: Vec<Watched>,
+}
+
+#[derive(Debug, Clone)]
+struct Watched {
+    stream: IceStream,
+    standing: watch::Receiver<Standing>,
+    /// As it was at the last [`IceWatch::changed`].
+    told: Standing,
+}
+
+impl Watched {
+    fn new(stream: IceStream, standing: &watch::Receiver<Standing>) -> Watched {
+        let (standing, told) = (standing.clone(), Standing::default());
+        Watched {
+            stream,
+            standing,
+            told,
+        }
     }
-    std::future::pending().await
+
+    /// Never ready for a stream that has ended.
+    async fn changed(stream: Option<&mut Watched>) {
+        if let Some(it) = stream
+            && it.standing.changed().await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
+impl IceWatch {
+    pub(crate) fn new(audio: &MediaHandle, video: Option<&VideoHandle>) -> IceWatch {
+        let audio = Watched::new(IceStream::Audio, &audio.standing);
+        let video = video.map(|video| Watched::new(IceStream::Video, &video.standing));
+        IceWatch {
+            streams: [audio].into_iter().chain(video).collect(),
+        }
+    }
+
+    /// Ready when a stream does otherwise than at the last call, with what the app is told of that,
+    /// which may be nothing. Nothing is lost when this is dropped before.
+    pub(crate) async fn changed(&mut self) -> Vec<IceNews> {
+        loop {
+            let (mut other, mut news) = (false, Vec::new());
+            for stream in &mut self.streams {
+                let now = stream.standing.borrow_and_update().clone();
+                if now != stream.told {
+                    news.extend(tell(stream.stream, &stream.told, &now));
+                    (other, stream.told) = (true, now);
+                }
+            }
+            if other {
+                return news;
+            }
+            let (audio, video) = self.streams.split_at_mut(1);
+            tokio::select! {
+                () = Watched::changed(audio.first_mut()) => {}
+                () = Watched::changed(video.first_mut()) => {}
+            }
+        }
+    }
+
+    /// Since when nothing of the call goes out, on any stream, and only the far end can change that.
+    /// Of a video without ICE there is nothing to say while the call is `held`, so that it does not
+    /// count then; the audio always does.
+    pub(crate) fn stuck(&self, held: bool) -> Option<Instant> {
+        let counts = |stream: &&Watched| {
+            let told = &stream.told;
+            stream.stream == IceStream::Audio || (!told.removed && (told.ice || !held))
+        };
+        let each = self.streams.iter().filter(counts);
+        let each = each.map(|stream| stream.told.stuck);
+        each.collect::<Option<Vec<_>>>()?.into_iter().max()
+    }
+}
+
+/// What the app is told when a stream that did as `before` does as `now`.
+fn tell(stream: IceStream, before: &Standing, now: &Standing) -> Vec<IceNews> {
+    let pair = now
+        .pair
+        .filter(|_| stream == IceStream::Audio && now.pair != before.pair);
+    let health = (now.health != before.health).then_some(match now.health {
+        Health::Fine => IceNews::Restored(stream),
+        Health::Interrupted => IceNews::Interrupted(stream),
+        Health::Failed => IceNews::Failed(stream),
+    });
+    pair.map(IceNews::Connected)
+        .into_iter()
+        .chain(health)
+        .collect()
 }
 
 /// Where the reports of a stream go whose RTP goes to `remote`: there too when RTP and RTCP share
@@ -973,16 +1084,16 @@ impl Run {
                             tracing::warn!("digits not sent: {e}");
                         }
                     }
-                    MediaCommand::Direct { sending, far, keys, applied } => {
+                    MediaCommand::Direct { sending, far, keys, turn, applied } => {
                         let Change { moved, ended } =
-                            Change::of(self.path.route.is_some(), self.path.remote, far);
+                            Change::of(self.path.reach().ice, self.path.remote, far);
                         if let Some(keys) = keys {
                             let remote = far.map_or(self.path.remote, |new| new.remote);
                             self.protection.reinvited(&keys, moved, remote);
                         }
                         let other_port =
                             far.is_some_and(|new| self.protection.share_port(new.rtcp_mux));
-                        self.path.direct(far, self.protection.is_muxed()).await;
+                        self.path.direct(far, self.protection.is_muxed(), turn).await;
                         if moved || ended {
                             self.rtp_lock.release();
                         }
@@ -998,7 +1109,10 @@ impl Run {
                         });
                     }
                     MediaCommand::Holding(held) => self.protection.holding(held),
-                    MediaCommand::Acknowledged => self.protection.acknowledged(),
+                    MediaCommand::Acknowledged => {
+                        self.protection.acknowledged();
+                        self.path.affirm();
+                    }
                     MediaCommand::Snapshot(reply) => {
                         let _ = reply.send(self.stream.stats());
                     }
@@ -1061,6 +1175,102 @@ mod tests {
     use crate::live::{tapped_at, tapped_call};
     use std::sync::Mutex;
 
+    /// A call of which nothing goes out ends, though it is held, or hears something.
+    #[test]
+    fn a_stuck_call_ends_after_the_limit_and_nothing_ends_without_one() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let guard = SilenceGuard::new(Duration::from_secs(30), start);
+        assert_eq!(guard.deadline(None, false, None), Some(at(30)));
+        assert_eq!(guard.deadline(Some(at(9)), false, None), Some(at(39)));
+        assert_eq!(guard.deadline(Some(at(9)), true, None), None);
+        assert_eq!(guard.deadline(Some(at(9)), true, Some(at(5))), Some(at(35)));
+        assert_eq!(
+            guard.deadline(Some(at(9)), false, Some(at(5))),
+            Some(at(35))
+        );
+        assert_eq!(
+            guard.deadline(Some(at(1)), false, Some(at(5))),
+            Some(at(31))
+        );
+        let none = SilenceGuard::new(Duration::ZERO, start);
+        assert_eq!(none.deadline(None, false, Some(at(5))), None);
+    }
+
+    /// Audio whose way is lost ends the call unless the video still has one. On hold a video without
+    /// ICE shows nothing, and one that the far end has removed never does.
+    #[test]
+    fn a_call_is_stuck_when_no_stream_of_it_can_go_on() {
+        let at = Instant::now();
+        let lost = Standing {
+            ice: true,
+            stuck: Some(at),
+            ..Standing::default()
+        };
+        let well = Standing {
+            ice: true,
+            ..Standing::default()
+        };
+        let removed = Standing {
+            removed: true,
+            ..Standing::default()
+        };
+        let stuck = |audio: &Standing, video: &Standing| {
+            let watched = |stream, told: &Standing| Watched {
+                told: told.clone(),
+                ..Watched::new(stream, &watch::channel(told.clone()).1)
+            };
+            let streams = vec![
+                watched(IceStream::Audio, audio),
+                watched(IceStream::Video, video),
+            ];
+            let watch = IceWatch { streams };
+            [false, true].map(|held| watch.stuck(held).is_some())
+        };
+        let plain = Standing::default();
+        assert_eq!(stuck(&lost, &lost), [true, true]);
+        assert_eq!(stuck(&lost, &well), [false, false]);
+        assert_eq!(stuck(&lost, &plain), [false, true]);
+        assert_eq!(stuck(&lost, &removed), [true, true]);
+        assert_eq!(stuck(&plain, &lost), [false, false]);
+        assert_eq!(stuck(&plain, &plain), [false, false]);
+        assert_eq!(stuck(&plain, &removed), [false, false]);
+    }
+
+    /// Each change is told once, and a new pair for the audio only.
+    #[test]
+    fn the_app_is_told_of_each_change_of_health_and_of_the_pair_of_the_audio() {
+        let port = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let pair = IcePair {
+            local: port(1),
+            remote: port(2),
+        };
+        let with = |health| Standing {
+            pair: Some(pair),
+            health,
+            ..Standing::default()
+        };
+        let (audio, video) = (IceStream::Audio, IceStream::Video);
+        let (none, fine) = (Standing::default(), with(Health::Fine));
+        assert_eq!(tell(audio, &none, &fine), [IceNews::Connected(pair)]);
+        assert_eq!(tell(video, &none, &fine), []);
+        let gone = with(Health::Interrupted);
+        assert_eq!(tell(video, &fine, &gone), [IceNews::Interrupted(video)]);
+        assert_eq!(tell(audio, &gone, &fine), [IceNews::Restored(audio)]);
+        let expired = Standing {
+            stuck: Some(Instant::now()),
+            ..gone.clone()
+        };
+        assert_eq!(tell(audio, &gone, &expired), []);
+        let failed = Standing {
+            health: Health::Failed,
+            ..Standing::default()
+        };
+        assert_eq!(tell(audio, &none, &failed), [IceNews::Failed(audio)]);
+        let both = [IceNews::Connected(pair), IceNews::Restored(audio)];
+        assert_eq!(tell(audio, &failed, &fine), both);
+    }
+
     /// The jitter buffer keeps the first packet for 60 ms, and what follows as long: a tap is
     /// told when a frame was received, and not only when it is played.
     #[test]
@@ -1081,7 +1291,7 @@ mod tests {
             rtcp_mux: false,
             ice: false,
         };
-        let (path, _pair) = session.into_path("audio", to, None);
+        let (path, _standing) = session.into_path("audio", to, None);
         // It may be on its way for a moment. Without an `await` the runtime does not look.
         let read = (0..1000).find_map(|_| {
             std::thread::sleep(Duration::from_millis(1));

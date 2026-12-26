@@ -16,6 +16,10 @@ pbx_create() {  # <network> [<ca.crt, server.crt and server.key for SIP over TLS
   for name in 1261:dtls 1262:dtls 1263:sdes 1264:sdes; do
     secure_endpoint "${name%:*}" "${name#*:}" >>"$conf/pjsip.conf"
   done
+  for name in {1..10}; do
+    secure_endpoint "$(( 1270 + name ))" none >>"$conf/pjsip.conf"
+    secure_endpoint "$(( 1280 + name ))" dtls >>"$conf/pjsip.conf"
+  done
   if [[ -n "${2:-}" ]]; then
     mkdir "$conf/tls"
     cp "$2/ca.crt" "$conf/tls/ca.pem"
@@ -85,12 +89,12 @@ X
 
 # An account with video and keys, for a client behind a router: the PBX calls it by the connection it registered over.
 # WISESIP_NAT_BREAK=plain: without the keys.
-secure_endpoint() {  # <user> <dtls|sdes>
+secure_endpoint() {  # <user> <dtls|sdes|none>
   ice_endpoint "$1" yes | sed 's/^allow=ulaw$/allow=ulaw,h264/' | awk -v keys="$2" -v plain="${WISESIP_NAT_BREAK:-}" '
     { print }
     /^type=endpoint$/ {
       print "max_audio_streams=1\nmax_video_streams=1\nforce_rport=yes\nrewrite_contact=yes"
-      if (plain == "plain") next
+      if (plain == "plain" || keys == "none") next
       print "media_encryption=" keys
       if (keys == "dtls") print "dtls_verify=fingerprint\ndtls_cert_file=/etc/asterisk/keys/asterisk.pem\ndtls_setup=actpass"
     }

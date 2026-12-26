@@ -4,9 +4,14 @@
 
 mod scripted;
 
-use scripted::far::{Far, Heard, ice_in};
+use scripted::far::{Far, Heard, PASSWORD, ice_in, says_the_pair};
+use scripted::log::Log;
 use scripted::*;
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
 use tokio::{net::UdpSocket, sync::mpsc};
 use wisesip_core::{CallProgress, Ice, IcePair, ListenProgress, MediaEncryption};
 use wisesip_ice::Role;
@@ -166,14 +171,16 @@ fn taking(lines: Vec<String>) -> Answer {
     })
 }
 
-/// Our hold and our resume repeat what we said of ICE, and the media stays on the pair, not on the
-/// address in the far end's description, which hears nothing.
+/// Our hold and our resume say of ICE what has come of it, and the media stays on the pair, not on
+/// the address in the far end's description, which hears nothing.
 async fn stays_on_the_pair(server: &Server, far: &Far, ours: &IceDescription, reoffers: usize) {
     let all = server.requests(Method::Invite);
+    // We are the controlling side of a call that we made, whose first offer is there too.
+    let made = (all.len() > reoffers).then_some(&far.rtp);
     let reoffers = &all[all.len() - reoffers..];
     for (offer, direction) in reoffers.iter().zip(["a=sendonly", "a=sendrecv"]) {
         assert!(String::from_utf8_lossy(&offer.body).contains(direction));
-        assert_eq!(&ice_in(&offer.body), ours);
+        says_the_pair(&offer.body, "audio", ours, made);
     }
     at_the_silent(&far.rtp);
     let (kind, _) = next_media(&far.rtp).await;
@@ -208,6 +215,63 @@ async fn our_hold_of_a_call_we_made_keeps_the_pair() {
         assert!(is_media(&heard), "{heard:?}");
         reoffered(&server, 3).await;
         stays_on_the_pair(&server, &far, &ours, 2).await;
+    };
+    let (report, ()) = both(client.call(server.account(), options, progress), script).await;
+    assert_eq!(report.unwrap().holds, 1);
+}
+
+/// A server in the way answers our hold without ICE, so that the call goes on to the address in the
+/// description. The pair is no way any more: our resume does not name it, and has all candidates.
+#[tokio::test]
+async fn a_resume_after_ice_was_dropped_names_everything_again() {
+    let far = Far::new(true).await;
+    let (first, asked) = (far.lines("farend", true), AtomicUsize::new(0));
+    let plain = |line: &str| !line.starts_with("a=ice-") && !line.starts_with("a=candidate");
+    let answer = move |offer: &str| {
+        let mut lines = first.clone();
+        if asked.fetch_add(1, Ordering::Relaxed) > 0 {
+            lines.retain(|line| plain(line));
+        }
+        if offer.contains("a=sendonly") {
+            lines.push("a=recvonly".to_string());
+        }
+        (200, lines)
+    };
+    let server = server_that(Some(Box::new(answer)), None).await;
+    let client = server
+        .client_with(MediaEncryption::Off)
+        .await
+        .0
+        .with_ice(Ice::On);
+    let (progress, _steps) = mpsc::unbounded_channel();
+    let options = wisesip_core::CallOptions {
+        duration: Duration::from_secs(3),
+        hold_at: HOLD_AT,
+        hold_for: HOLD_FOR,
+        ..call_options()
+    };
+    let script = async {
+        server.answered_offer("audio").await;
+        let ours = ice_in(&server.requests(Method::Invite)[0].body);
+        let time = Duration::from_millis(800);
+        let heard = far.talk(Role::Controlled, ours.clone(), None, time).await;
+        assert!(is_media(&heard), "{heard:?}");
+        reoffered(&server, 3).await;
+        let all = server.requests(Method::Invite);
+        says_the_pair(&all[1].body, "audio", &ours, Some(&far.rtp));
+        // RTCP shares the port of RTP since the first answer: nothing names one of its own.
+        let lines = |body: &[u8]| {
+            let text = String::from_utf8_lossy(body);
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let of_ice = ["c=", "a=candidate:1 1 ", "a=ice-", "a=remote-"];
+            lines.retain(|line| of_ice.iter().any(|start| line.starts_with(start)));
+            lines.sort();
+            (wisesip_sdp::parse(body).unwrap().media[0].port, lines)
+        };
+        assert_eq!(lines(&all[2].body), lines(&all[0].body));
+        at_the_silent(&server.media);
+        let (kind, _) = next_media(&server.media).await;
+        assert_eq!(kind, 0, "RTP goes where the description says");
     };
     let (report, ()) = both(client.call(server.account(), options, progress), script).await;
     assert_eq!(report.unwrap().holds, 1);
@@ -284,7 +348,8 @@ async fn without_the_setting_there_is_no_ice() {
 }
 
 #[tokio::test]
-async fn a_call_we_take_follows_the_pair_through_reoffers_until_ice_restarts() {
+async fn a_call_we_take_follows_the_pair_through_reoffers_and_a_new_start_of_ice() {
+    let (log, _logging) = Log::start();
     let far = Far::new(true).await;
     let lines = far.lines("farend", true);
     answered(&lines, async |server, ok, steps| {
@@ -298,31 +363,143 @@ async fn a_call_we_take_follows_the_pair_through_reoffers_until_ice_restarts() {
 
         // The same credentials: a refresh, or a hold.
         let answer = offer_again(server, &ok, 2, &lines).await;
-        assert!(
-            answer.contains(&format!("a=ice-ufrag:{}\r\n", client.ufrag)),
-            "{answer}"
-        );
+        says_the_pair(answer.as_bytes(), "audio", &client, None);
         let (heard, _) = next_media(&far.rtp).await;
         assert_eq!(heard, 0, "RTP goes on to the pair");
         assert_eq!(at_the_silent(&server.media).1, 0);
 
-        // Others: ICE begins again, which we do not follow. The call goes on without.
-        let anew = far.lines("another", true);
-        let answer = offer_again(server, &ok, 3, &anew).await;
-        assert!(
-            !answer.contains("ice-") && !answer.contains("candidate"),
-            "{answer}"
-        );
-        let (kind, _) = next_media(&server.media).await;
-        assert_eq!(kind, 0, "RTP goes to the address in the description");
-        let answer = offer_again(server, &ok, 4, &anew).await;
-        assert!(!answer.contains("ice-"), "and stays there: {answer}");
+        // Others, and another address: ICE begins again, with new ones of ours. The old pair is good
+        // until there is a new one.
+        let moved = Far {
+            ufrag: "another",
+            ..Far::new(true).await
+        };
+        let new_lines = moved.lines("another", true);
+        let answer = offer_again(server, &ok, 3, &new_lines).await;
+        let anew = ice_in(answer.as_bytes());
+        assert!(anew.ufrag != client.ufrag && anew.password != client.password);
+        assert_eq!(anew.candidates, client.candidates, "all of them again");
+        at_the_silent(&far.rtp);
+        let (kind, _) = next_media(&far.rtp).await;
+        assert_eq!(kind, 0, "RTP goes on to the old pair");
+        let heard = moved
+            .talk(Role::Controlling, anew.clone(), None, second)
+            .await;
+        assert!(is_media(&heard), "{heard:?}");
+        at_the_silent(&far.rtp);
+        let (kind, _) = next_media(&moved.rtp).await;
+        assert_eq!(kind, 0, "RTP goes on to the new pair");
+        assert_eq!(at_the_silent(&far.rtp).1, 0, "and to no other");
+        assert_eq!(at_the_silent(&server.media).1, 0);
+        let answer = offer_again(server, &ok, 4, &new_lines).await;
+        says_the_pair(answer.as_bytes(), "audio", &anew, None);
 
-        let mut pairs = 0;
+        let (mut pairs, mut told) = (Vec::new(), log.text());
         while let Ok(step) = steps.try_recv() {
-            pairs += u32::from(matches!(step, ListenProgress::IceConnected(_)));
+            told += &format!("{step:?}");
+            if let ListenProgress::IceConnected(pair) = step {
+                pairs.push(pair.remote);
+            }
         }
-        assert_eq!(pairs, 1);
+        let remotes = [&far, &moved].map(|far| far.rtp.local_addr().unwrap());
+        assert_eq!(pairs, remotes);
+        assert_eq!(told.matches("ICE chose").count(), 2, "{told}");
+        for password in [&client.password, &anew.password, PASSWORD] {
+            assert!(!told.contains(password), "a password is told");
+        }
+    })
+    .await;
+}
+
+/// Before there is a pair, a re-INVITE says all that the first offer did.
+#[tokio::test]
+async fn a_hold_before_there_is_a_pair_repeats_everything() {
+    let far = Far::new(true).await;
+    let server = server_that(Some(taking(far.lines("farend", true))), None).await;
+    let client = server
+        .client_with(MediaEncryption::Off)
+        .await
+        .0
+        .with_ice(Ice::On);
+    let (progress, _steps) = mpsc::unbounded_channel();
+    let options = wisesip_core::CallOptions {
+        duration: Duration::from_secs(1),
+        hold_at: Some(Duration::from_millis(200)),
+        hold_for: HOLD_FOR,
+        ..call_options()
+    };
+    let call = client.call(server.account(), options, progress);
+    let (report, ()) = both(call, reoffered(&server, 3)).await;
+    assert_eq!(report.unwrap().holds, 1);
+    let offers = server.requests(Method::Invite);
+    let first = ice_in(&offers[0].body);
+    for offer in &offers[1..] {
+        let offer = String::from_utf8(offer.body.to_vec()).unwrap();
+        assert_eq!(ice_in(offer.as_bytes()), first);
+        assert!(!offer.contains("remote-candidates"), "{offer}");
+    }
+}
+
+/// A server changed the address in our answer to its own. The caller goes without ICE then: it
+/// answers no check, and all that it sends and hears goes through that server.
+#[tokio::test]
+async fn a_caller_that_got_our_answer_rewritten_and_we_hear_each_other() {
+    let far = Far::new(true).await;
+    answered(&far.lines("farend", true), async |server, ok, steps| {
+        let to = ice_in(&ok.body).candidates[0].address;
+        let start = Instant::now();
+        let (mut ours, mut first) = (0, None);
+        for sequence in 0..150 {
+            let packet = audio_packet(sequence, None);
+            server.media.send_to(&packet, to).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ours += at_the_silent(&server.media).1;
+            if ours > 0 {
+                first.get_or_insert_with(|| start.elapsed());
+            }
+        }
+        let first = first.expect("it hears nothing");
+        assert!(first < Duration::from_secs(2), "{first:?}, then {ours}");
+        let to = ok.headers.get("To").unwrap();
+        let bye = request(server.port, Method::Bye, 2, to, "");
+        server.send.send(bye).unwrap();
+        let report = loop {
+            match steps.recv().await.unwrap() {
+                ListenProgress::Ended(report) => break report,
+                ListenProgress::IceFailed(_) => panic!("it is heard"),
+                _ => {}
+            }
+        };
+        assert!(report.stats.received > 50, "{report:?}");
+    })
+    .await;
+}
+
+/// The same with a caller that says nothing. A way that ICE finds later is taken all the same.
+#[tokio::test]
+async fn a_silent_caller_without_ice_hears_us_until_ice_has_a_way() {
+    let far = Far::new(true).await;
+    answered(&far.lines("farend", true), async |server, ok, steps| {
+        let start = Instant::now();
+        let ours = within(Duration::from_secs(5), async {
+            while at_the_silent(&server.media).1 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        ours.await.expect("no media at the address described");
+        assert!(start.elapsed() > Duration::from_secs(2), "too early");
+        let client = ice_in(&ok.body);
+        let second = Duration::from_secs(1);
+        let heard = far.talk(Role::Controlling, client, None, second).await;
+        assert!(is_media(&heard), "{heard:?}");
+        at_the_silent(&server.media);
+        next_media(&far.rtp).await;
+        assert_eq!(at_the_silent(&server.media).1, 0, "to the pair only");
+        let mut found = false;
+        while let Ok(step) = steps.try_recv() {
+            found |= matches!(step, ListenProgress::IceConnected(_));
+        }
+        assert!(found, "nobody was told");
     })
     .await;
 }

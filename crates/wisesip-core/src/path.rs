@@ -3,7 +3,7 @@
 
 use crate::gate::SendGate;
 use crate::gather::{Act, Keeper, Kept, Out, Way};
-use crate::ice::{IcePair, Route, is_stun};
+use crate::ice::{IcePair, Restart, Route, Turn, is_stun};
 use crate::line::Came;
 use crate::media::{FarEnd, Mark, rtcp_address};
 use std::{
@@ -21,7 +21,8 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::MissedTickBehavior,
 };
-use wisesip_ice::Received;
+use wisesip_ice::{Received, Role};
+use wisesip_sdp::IceChosen;
 
 /// Where a stream's RTP, and its DTLS handshake, can go now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,41 @@ pub(crate) struct Reach {
     pub(crate) ice: bool,
     /// ICE has tried everything in vain. Only the far end can begin again.
     pub(crate) given_up: bool,
+}
+
+/// The app is told when a far end with ICE has not answered for so long, or no way was found.
+const NO_ANSWER: Duration = Duration::from_secs(15);
+/// We answered with ICE, and the far end's shows no sign of life. It may have none: whoever changed
+/// the address in our answer made it do without. So we do without too, after so long, or sooner when
+/// it sends media from the address in its description.
+const NO_CONTACT: Duration = Duration::from_secs(3);
+const NO_CONTACT_BUT_MEDIA: Duration = Duration::from_secs(1);
+
+/// How a stream does with ICE. Without it, this never changes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Standing {
+    /// What was chosen for RTP.
+    pub(crate) pair: Option<IcePair>,
+    pub(crate) health: Health,
+    /// Nothing of ours goes out since then, or could at any time, and only the far end can change
+    /// that.
+    pub(crate) stuck: Option<Instant>,
+    /// What a description of ours says of the chosen pairs; `None` while it names all candidates.
+    pub(crate) chosen: Option<IceChosen>,
+    /// ICE leads the stream, or is to find it a way.
+    pub(crate) ice: bool,
+    /// The far end has taken the stream out of the call.
+    pub(crate) removed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Health {
+    #[default]
+    Fine,
+    /// The far end has not answered for [`NO_ANSWER`].
+    Interrupted,
+    /// No way was found in [`NO_ANSWER`].
+    Failed,
 }
 
 /// What a change of the far end's description means for a stream.
@@ -75,15 +111,26 @@ pub(crate) struct Path {
     pub(crate) kept: Kept,
     /// With ICE: it says where the far end is, and `remote` does not.
     pub(crate) route: Option<Route>,
+    /// The far end began ICE again, and this is good until `route` has a pair.
+    pub(crate) previous: Option<Route>,
+    /// We answered, and wait for the far end's ICE to show itself: see [`NO_CONTACT`].
+    pub(crate) awaits_contact: bool,
+    /// It did not. Until `route` has a pair after all, the stream goes on as without ICE.
+    pub(crate) without: bool,
+    /// The far end took the stream out of the call.
+    pub(crate) removed: bool,
+    /// The role that we had in its ICE then, for when it comes back.
+    pub(crate) role: Option<Role>,
+    /// When media first came from where the far end's description has it, or from anywhere `without`
+    /// ICE.
+    pub(crate) described: Option<Instant>,
     /// Without ICE the far end is reached through the relay.
     pub(crate) through_relay: bool,
     /// Nothing goes to the far end, or comes from it, but through the relay.
     pub(crate) relay_only: bool,
     /// What came past the relay when nothing may.
     pub(crate) strays: Arc<AtomicU64>,
-    /// ICE has given up, unless the far end begins again.
-    pub(crate) no_way: bool,
-    pub(crate) paired: watch::Sender<Option<IcePair>>,
+    pub(crate) standing: watch::Sender<Standing>,
     /// Where the far end's description has it.
     pub(crate) remote: SocketAddr,
     /// RTCP has the port of RTP.
@@ -92,14 +139,17 @@ pub(crate) struct Path {
 
 impl Path {
     /// The way of `component`, which without ICE leads to the described address: with ICE, there is
-    /// none before it has found it.
+    /// none before it has found it. A stream that the far end has removed has none either.
     pub(crate) fn way(&self, component: u8) -> Option<Way> {
+        if self.removed {
+            return None;
+        }
         let described = match component {
             1 => self.remote,
             _ => rtcp_address(self.remote, false),
         };
         let relayed = self.through_relay;
-        match &self.route {
+        match self.live() {
             Some(route) => route.to(component),
             None if relayed && !self.kept.reaches(component, described) => None,
             None => Some(Way {
@@ -109,17 +159,30 @@ impl Path {
         }
     }
 
+    /// The start of ICE that says where the stream goes now.
+    fn live(&self) -> Option<&Route> {
+        let newest = self.route.as_ref()?;
+        match &self.previous {
+            _ if newest.pair().is_some() => Some(newest),
+            Some(previous) => Some(previous),
+            None => (!self.without).then_some(newest),
+        }
+    }
+
     pub(crate) fn reach(&self) -> Reach {
+        let live = self.live();
         Reach {
             to: self.way(1).map(|way| way.to),
-            ice: self.route.is_some(),
-            given_up: self.no_way,
+            ice: live.is_some(),
+            given_up: live.is_some_and(|route| route.has_failed() || route.is_lost()),
         }
     }
 
     /// With ICE: whether `from` is the far end.
     pub(crate) fn knows(&self, from: SocketAddr) -> Option<bool> {
-        self.route.as_ref().map(|route| route.knows(from))
+        self.live()?;
+        let mut routes = self.route.iter().chain(&self.previous);
+        Some(routes.any(|route| route.knows(from)))
     }
 
     fn socket(&self, component: u8) -> &UdpSocket {
@@ -135,11 +198,9 @@ impl Path {
         if let Some(keeper) = self.keeper.take() {
             self.kept = keeper.hand_over().await;
         }
+        self.permit();
         match &self.route {
             Some(route) => {
-                for (component, far) in route.far() {
-                    self.kept.permit(*component, *far);
-                }
                 if !route.has_rtcp() {
                     self.kept.release(2);
                 }
@@ -163,12 +224,19 @@ impl Path {
         media
     }
 
+    /// Let the far end's candidates through the relay.
+    fn permit(&mut self) {
+        for (component, far) in self.route.iter().flat_map(Route::far) {
+            self.kept.permit(*component, *far);
+        }
+    }
+
     /// Send what keeps the relay and the routers' mappings.
     pub(crate) async fn keep(&mut self) {
-        match &self.route {
-            Some(route) => {
-                for component in [1, 2] {
-                    if let Some(way) = route.to(component).filter(|way| way.relayed) {
+        match self.live().map(|route| [1, 2].map(|c| route.to(c))) {
+            Some(ways) => {
+                for (component, way) in (1..).zip(ways) {
+                    if let Some(way) = way.filter(|way| way.relayed) {
                         self.kept.bind(component, way.to);
                     }
                 }
@@ -188,36 +256,97 @@ impl Path {
 
     /// Go on with ICE, if there is any.
     pub(crate) async fn look_for_a_way(&mut self) {
-        let Some(route) = &mut self.route else {
+        for route in self.route.iter_mut().chain(&mut self.previous) {
+            while let Some((component, way, datagram)) = route.next() {
+                let socket = match component {
+                    _ if way.relayed => {
+                        self.kept.send(component, way.to, &datagram);
+                        continue;
+                    }
+                    1 => &self.rtp,
+                    _ => &self.rtcp,
+                };
+                let _ = socket.send_to(&datagram, way.to).await;
+            }
+        }
+        if self.route.is_some() {
+            self.take_stock(Instant::now());
+            self.keep().await;
+        }
+    }
+
+    /// See what has become of ICE by `now`, and tell the call.
+    fn take_stock(&mut self, now: Instant) {
+        let Some(route) = &self.route else {
+            // Its removal makes nothing better: that is told once it is back and has a way.
+            let before = self.standing.borrow().health;
+            let standing = Standing {
+                removed: self.removed,
+                health: if self.removed { before } else { Health::Fine },
+                ..Standing::default()
+            };
+            if *self.standing.borrow() != standing {
+                self.standing.send_replace(standing);
+            }
             return;
         };
-        while let Some((component, way, datagram)) = route.next() {
-            let socket = match component {
-                _ if way.relayed => {
-                    self.kept.send(component, way.to, &datagram);
-                    continue;
-                }
-                1 => &self.rtp,
-                _ => &self.rtcp,
-            };
-            let _ = socket.send_to(&datagram, way.to).await;
-        }
-        let pair = route.pair();
-        let new = self.paired.send_if_modified(|told| {
-            let new = pair != *told;
-            *told = pair;
-            new
-        });
         let stream = self.stream;
-        if new && let Some(pair) = pair {
+        let pair = route.pair();
+        if pair.is_some() || self.previous.as_ref().is_some_and(Route::is_lost) {
+            self.previous = None;
+        }
+        if pair.is_some() || route.has_contact() {
+            self.awaits_contact = false;
+        }
+        let since = |since: Instant| now.saturating_duration_since(since);
+        if self.awaits_contact
+            && (since(route.began) >= NO_CONTACT
+                || self
+                    .described
+                    .is_some_and(|at| since(at) >= NO_CONTACT_BUT_MEDIA))
+        {
+            tracing::info!("the far end does no ICE: {stream} goes to {}", self.remote);
+            (self.awaits_contact, self.without) = (false, true);
+        }
+        self.without &= pair.is_none();
+        let live = self.live();
+        let answered = live.and_then(Route::answered);
+        let before = self.standing.borrow().clone();
+        let health = match answered {
+            Some(at) if since(at) < NO_ANSWER => Health::Fine,
+            Some(_) => Health::Interrupted,
+            None if self.without && self.described.is_some() => Health::Fine,
+            None if since(route.began) >= NO_ANSWER => Health::Failed,
+            None => before.health,
+        };
+        let stuck = live.and_then(|route| match route.is_lost() {
+            true => before.stuck.or(Some(now)),
+            false => route.has_failed().then_some(route.began),
+        });
+        if pair != before.pair
+            && let Some(pair) = pair
+        {
             tracing::info!("ICE chose {} to {} for {stream}", pair.local, pair.remote);
         }
-        let failed = route.has_failed();
-        if failed && !self.no_way {
-            tracing::warn!("ICE found no way to the far end: no {stream} goes out");
+        if stuck.is_some() && before.stuck.is_none() {
+            tracing::warn!("ICE has no way to the far end: no {stream} goes out");
         }
-        self.no_way = failed;
-        self.keep().await;
+        let standing = Standing {
+            pair,
+            health,
+            stuck,
+            chosen: route.chosen(),
+            ice: live.is_some(),
+            removed: false,
+        };
+        if standing != before {
+            self.standing.send_replace(standing);
+        }
+    }
+
+    /// Tell a far end that may have begun ICE again what was chosen.
+    pub(crate) fn affirm(&mut self) {
+        self.route.iter_mut().for_each(Route::affirm);
     }
 
     /// The next datagram that waits in the RTP socket now, though the runtime may not have seen it.
@@ -281,24 +410,54 @@ impl Path {
         if component == 2 && self.muxed {
             return false;
         }
-        match &mut self.route {
-            Some(route) if is_stun(datagram) => route.receive(component, relayed, from, datagram),
-            _ => return true,
+        if self.route.is_none() || !is_stun(datagram) {
+            // A far end that does ICE has shown that before it sends any.
+            if self.without || from == self.remote {
+                self.described.get_or_insert_with(Instant::now);
+            }
+            return true;
+        }
+        let one = self.previous.is_none();
+        for route in self.route.iter_mut().chain(&mut self.previous) {
+            if one || route.is_for(datagram) {
+                route.receive(component, relayed, from, datagram);
+            }
         }
         self.look_for_a_way().await;
         false
     }
 
-    /// Go on with what a re-INVITE says of the far end, or without a word of it.
-    pub(crate) async fn direct(&mut self, far: Option<FarEnd>, muxed: bool) {
-        if Change::of(self.route.is_some(), self.remote, far).ended {
+    /// Go on with what a re-INVITE says of the far end, or without a word of it, and what that means
+    /// for ICE.
+    pub(crate) async fn direct(&mut self, far: Option<FarEnd>, muxed: bool, turn: Option<Turn>) {
+        self.role = self.route.as_ref().map(Route::role).or(self.role);
+        let over = matches!(turn, Some(Turn::Over));
+        if over || far.is_some_and(|new| !new.ice) {
             // Where only the relay led to the far end, it still does.
             self.through_relay |= self.way(1).is_some_and(|way| way.relayed);
-            self.route = None;
-            self.no_way = false;
+            (self.route, self.previous, self.without) = (None, None, false);
         }
+        self.removed = over || (self.removed && far.is_none());
         self.remote = far.map_or(self.remote, |new| new.remote);
         self.muxed = muxed;
+        if let Some(Turn::Again(restart)) = turn
+            && let Some(role) = self.role
+        {
+            let Restart { ours, theirs } = *restart;
+            match Route::new(&ours, role, &theirs) {
+                Ok(new) => {
+                    let old = self.route.replace(new);
+                    // One that has no pair yet is no better than the new one.
+                    self.previous = old
+                        .filter(|old| old.pair().is_some())
+                        .or(self.previous.take());
+                    self.permit();
+                }
+                Err(e) => tracing::warn!("no new start of ICE for {}: {e}", self.stream),
+            }
+        }
+        self.affirm();
+        self.take_stock(Instant::now());
         self.keep().await;
     }
 
@@ -384,7 +543,15 @@ enum Order {
     Rtcp(Vec<u8>),
     Dtls(Vec<u8>, SocketAddr),
     /// Go on with what a re-INVITE says, and then tell this mark, with what has been sent by then.
-    Direct(Option<FarEnd>, bool, Mark, oneshot::Sender<Mark>),
+    Direct(
+        Option<FarEnd>,
+        bool,
+        Option<Turn>,
+        Mark,
+        oneshot::Sender<Mark>,
+    ),
+    /// See [`Path::affirm`].
+    Affirm,
 }
 
 /// The end of a [`Path`] that a stream with a thread of its own holds. A task of the runtime has the
@@ -452,11 +619,16 @@ impl Link {
         &self,
         far: Option<FarEnd>,
         muxed: bool,
+        turn: Option<Turn>,
         mark: Mark,
         applied: oneshot::Sender<Mark>,
     ) {
-        let order = Order::Direct(far, muxed, mark, applied);
+        let order = Order::Direct(far, muxed, turn, mark, applied);
         let _ = self.orders.blocking_send(order);
+    }
+
+    pub(crate) fn affirm(&self) {
+        let _ = self.orders.try_send(Order::Affirm);
     }
 }
 
@@ -557,8 +729,9 @@ impl Driven {
             }
             Order::Rtcp(report) => self.path.send_rtcp(report).await,
             Order::Dtls(datagram, to) => self.path.send_dtls(datagram, to).await,
-            Order::Direct(far, muxed, mark, applied) => {
-                self.path.direct(far, muxed).await;
+            Order::Affirm => self.path.affirm(),
+            Order::Direct(far, muxed, turn, mark, applied) => {
+                self.path.direct(far, muxed, turn).await;
                 let sent = self.sent.load(Ordering::Acquire);
                 let _ = applied.send(Mark { sent, ..mark });
             }
@@ -582,12 +755,12 @@ mod tests {
             rtcp_mux: true,
             ice: false,
         };
-        let (path, _pair) = session.unwrap().into_path("video", to, None);
+        let (path, _standing) = session.unwrap().into_path("video", to, None);
         let (gate, stop) = (SendGate::default(), Arc::new(AtomicBool::new(false)));
         let link = Link::new(path, gate.clone(), stop.clone(), Arc::default());
         let sent = async || {
             let (applied, mark) = oneshot::channel();
-            tokio::task::block_in_place(|| link.direct(None, true, Mark::default(), applied));
+            tokio::task::block_in_place(|| link.direct(None, true, None, Mark::default(), applied));
             mark.await.unwrap().sent
         };
         for n in 0..3 {

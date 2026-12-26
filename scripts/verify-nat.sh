@@ -23,6 +23,13 @@
 #     nat-sdes-video   the same with the keys in the description
 #     relay-dtls-video  nat-dtls-video where the routers pass UDP to the TURN server only
 #     relay-tls-video  nat-dtls-video where the caller's router passes no UDP at all, through the TURN server over TLS
+#     ice-hold         20 calls with Asterisk from behind a router, half of them made by Asterisk: each is held and resumed, the
+#                      re-INVITEs name ICE's pair alone, with the first credentials, Asterisk finishes ICE each time that it
+#                      starts it again, and the sound is back within 2 s. One more is on hold for 90 s and goes on after it
+#     ice-dtls-hold    the same with DTLS keys; the call on hold for 90 s has video too, and it goes on as well
+#     path-cut         calls that nobody holds, that we hold and that the far end holds go on after a break of 2 s. When the path
+#                      is gone for good, each end is told once, sends no media after 30 s and ends its call by itself. A
+#                      call begun then is told that ICE found no way
 #
 # Exit 0: all passed. 1: one failed. 2: a check could not run. Logs and captures: .logs/nat/<stage>/.
 # WISESIP_NAT_CLI: a Linux CLI to test instead of building one, as a path under the repository.
@@ -33,10 +40,10 @@ source scripts/lib/nat-rig.sh
 source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -539,6 +546,142 @@ stage_stream_badcert() {
   echo "  the server's log: $met connections, and not a word on them"
 }
 
+# Twenty calls from behind router 1 with Asterisk's echo, ten at a time: ten that the clients make, ten that Asterisk makes.
+# Each client holds after 2 s and resumes 1 s later, and has to hear itself again within 2 s, and to the end.
+stage_holds() {  # <none|dtls>
+  local n user base=1270 before target side delay delays=() ok=0 running=()
+  local where=(--domain "$PBX_IP" --port 5070)
+  if [[ "$1" == dtls ]]; then
+    base=1280
+    where=(--domain "$PBX_NAME" --port 5071 --transport tls --ca-file "/work/$TURN_TLS/ca.crt" \
+      --media-encryption required --key-exchange dtls)
+  fi
+  docker exec "$NAT-pbx" asterisk -rx 'pjsip set logger on' >/dev/null
+  before="$(pbx_lines)"
+  record pbx capture3
+  for side in made taken; do
+    running=()
+    for n in {1..10}; do
+      user="$(( base + n ))"
+      target=(call 9001 --duration 9)
+      [[ "$side" == made ]] || target=(listen --auto-answer --max-calls 1)
+      stamped client "$side-$n" "${target[@]}" --user "$user" --password "test$user" "${where[@]}" \
+        --ice on --stun "$SERVER_IP" --hold-at 2 --hold-for 1 --audio-source tone:440 \
+        --audio-sink "file:/work/$LOG_DIR/$side-$n.wav" & running+=($!)
+    done
+    if [[ "$side" == taken ]]; then
+      for n in {1..10}; do wait_for "$LOG_DIR/$side-$n.out" LISTENING "listener $n did not start"; done
+      docker exec "$NAT-pbx" sh -c "for n in \$(seq $(( base + 1 )) $(( base + 10 ))); do
+        asterisk -rx \"channel originate PJSIP/\$n extension 9001@default\"; done" >/dev/null
+      sleep 9
+      docker exec "$NAT-pbx" asterisk -rx 'channel request hangup all' >/dev/null
+    fi
+    for n in "${running[@]}"; do wait "$n" || true; done
+  done
+  docker logs -t "$NAT-pbx" 2>&1 | tail -n +"$(( before + 1 ))" >"$LOG_DIR/asterisk.log"
+  recorded capture3
+  for side in made taken; do
+    for n in {1..10}; do
+      if delay="$(python3 -I scripts/lib/tone-back.py "$LOG_DIR/$side-$n".wav 440 "$LOG_DIR/$side-$n.out" 2>&1)"; then
+        delays+=("$delay")
+      else
+        echo "  $side $n: ${delay//$'\n'/, }"
+        ok=1
+      fi
+    done
+  done
+  echo "  sound both ways after the hold in ${#delays[@]} of 20 calls, back after $(printf '%s\n' ${delays[@]+"${delays[@]}"} | sort -n | sed -n '1p;$p' | paste -sd- -) s"
+  router_check_pbx asterisk.log 10 10 "$ROUTER_OUT" || ok=1
+  long_hold "$1" "$(( base + 1 ))" "${where[@]}" || ok=1
+  (( ok == 0 )) || fail "not every call went on as it should after the hold"
+}
+
+long_hold() {  # <none|dtls> <user> <where>...
+  local kind="$1" user="$2" out="$LOG_DIR/long.out" name="$LOG_DIR/long" delay pictures video=() before ok=0
+  shift 2
+  before="$(pbx_lines)"
+  [[ "$kind" == none ]] || video=(--video-source camera)
+  stamped client long call 9001 --duration 103 --user "$user" --password "test$user" "$@" --ice on --stun "$SERVER_IP" \
+    --hold-at 3 --hold-for 90 --audio-source tone:440 --audio-sink "file:/work/$name.wav" ${video[@]+"${video[@]}"} || true
+  if delay="$(python3 -I scripts/lib/tone-back.py "$name.wav" 440 "$out" 2>&1)"; then
+    echo "  after 90 s on hold the sound is back in $delay s"
+  else
+    echo "  after 90 s on hold: ${delay//$'\n'/, }"
+    ok=1
+  fi
+  if grep -E ' ICE (interrupted|failed|restored)' "$out" || ! grep -q ' ENDED .*reason=local-bye' "$out"; then
+    echo "  the call on hold for 90 s did not simply go on"
+    ok=1
+  fi
+  if [[ "$kind" != none ]]; then
+    pictures="$(grep ' ENDED ' "$out" | grep -oE ' video_decoded_after_resume=[0-9]+' | cut -d= -f2 || true)"
+    echo "  it decoded ${pictures:-no} pictures after that hold"
+    (( ${pictures:-0} >= 50 )) || ok=1
+  fi
+  docker logs -t "$NAT-pbx" 2>&1 | tail -n +"$(( before + 1 ))" >"$LOG_DIR/long-asterisk.log"
+  router_check_pbx long-asterisk.log 1 0 "$ROUTER_OUT" "$(( 1 + ${#video[@]} / 2 ))" || ok=1
+  return "$ok"
+}
+router_check_pbx() {  # <log> <calls we made> <calls Asterisk made> <address> [streams]
+  local verdict=0 out log="$1"
+  shift
+  out="$(python3 -I scripts/pbx-hold-check.py "$LOG_DIR/$log" "$@")" || verdict=$?
+  (( verdict != 2 )) || setup_error "$out"
+  echo "  $out"
+  return "$verdict"
+}
+
+# stamped <container> <name> <argument>...: the CLI there, each line of its output in <name>.out behind the time.
+stamped() {
+  local where="$1" out="$LOG_DIR/$2.out"
+  shift 2
+  docker exec "$NAT-$where" sh -c '"$@" 2>&1 | while IFS= read -r line; do echo "$(date +%s.%N) $line"; done' sh "$LINUX_BIN" "$@" >"$out"
+}
+
+# Four ends of three calls: one to the echo that nobody holds, one to it that we hold, and one between the clients that the
+# called one holds, so for the caller it is the far end that does. The path is gone for 2 s, and later for good.
+stage_path_cut() {
+  local ice=(--ice on --stun "$SERVER_IP") hold=(--hold-at 7 --hold-for 200) long=(--duration 85) ok=0 side sides running=()
+  local gone back cut pbx=(call 9001 --user 1251 --password test1251 --domain "$PBX_IP" --port 5070)
+  record client capture2
+  record other capture3
+  stamped other called listen --auto-answer --max-calls 1 --user 1003 --password none --domain "$PROXY_IP" --port 5060 \
+    "${ice[@]}" "${hold[@]}" --audio-source tone:880 & running+=($!)
+  wait_for "$LOG_DIR/called.out" LISTENING "the listener did not start"
+  stamped client active "${pbx[@]}" "${ice[@]}" "${long[@]}" --audio-source tone:440 & running+=($!)
+  stamped client holding "${pbx[@]}" "${ice[@]}" "${long[@]}" "${hold[@]}" --audio-source tone:440 & running+=($!)
+  stamped client held call 1003 --user 1001 --password none --domain "$PROXY_IP" --port 5060 \
+    "${ice[@]}" "${long[@]}" --audio-source tone:440 & running+=($!)
+  for side in active holding held called; do wait_for "$LOG_DIR/$side.out" 'ICE local=' "$side has no pair"; done
+  sleep 2
+  gone="$(path_cut router on)"
+  sleep 1.7  # and what the command takes
+  back="$(path_cut router off)"
+  wait_for "$LOG_DIR/holding.out" ' HELD' "the call was not held"
+  wait_for "$LOG_DIR/held.out" ' REMOTE-HOLD' "the other client did not hold the call"
+  sleep 3
+  cut="$(path_cut router on)"
+  stamped client lost "${pbx[@]}" "${ice[@]}" "${long[@]}" --audio-source tone:440 & running+=($!)
+  echo "  the path was gone for $(python3 -c "print(f'{$back - $gone:.1f}')") s"
+  sleep 63
+  docker exec "$NAT-other" pkill -INT -x wisesip || true
+  for side in "${running[@]}"; do wait "$side" || true; done
+  path_cut router off >/dev/null
+  recorded capture2
+  recorded capture3
+  sides=("active 2 $CLIENT_IP 30" "holding 2 $CLIENT_IP 60" "held 2 $CLIENT_IP 60" "called 3 $OTHER_IP 60")
+  for side in "${sides[@]}"; do
+    set -- $side
+    printf '  %-8s' "$1"
+    python3 -I scripts/nat-capture-check.py cut "$LOG_DIR/capture$2.pcap" "$3" "$LOG_DIR/$1.out" "$4" "$gone" "$back" "$cut" \
+      | sed '2,$s/^/          /' || ok=1
+  done
+  grep -E ' (ICE failed|ENDED) ' "$LOG_DIR/lost.out" | sed -E 's/^[0-9.]+ /  begun after the cut: /; s/(reason=[a-z-]+).*/\1/' || true
+  [[ "$(grep -c ' ICE failed stream=audio' "$LOG_DIR/lost.out")" == 1 ]] || ok=1
+  grep -q ' ENDED .*reason=media-timeout' "$LOG_DIR/lost.out" || ok=1
+  (( ok == 0 )) || fail "not every end noticed the cut as it should"
+}
+
 for STAGE in "$@"; do
   LOG_DIR="$LOGS/$STAGE${WISESIP_NAT_BREAK:+-$WISESIP_NAT_BREAK}"
   rm -rf "$LOG_DIR"
@@ -605,6 +748,14 @@ for STAGE in "$@"; do
         relay-dtls-video) stage_video dtls relayed ;;
         relay-tls-video) stage_video dtls tls ;;
       esac
+      echo "PASS $STAGE" ;;
+    ice-hold|ice-dtls-hold)
+      rig routers
+      if [[ "$STAGE" == ice-hold ]]; then stage_holds none; else stage_holds dtls; fi
+      echo "PASS $STAGE" ;;
+    path-cut)
+      rig routers
+      stage_path_cut
       echo "PASS $STAGE" ;;
     relay-tls-badcert)
       rig routers

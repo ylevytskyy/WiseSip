@@ -107,8 +107,8 @@ async fn both_of(dtls: bool, muxed: bool) -> ([Far; 2], Vec<String>) {
 
 fn lines_of(both: &[Far], dtls: bool) -> Vec<String> {
     let lines = both.iter().flat_map(|far| match dtls {
-        true => far.dtls_lines(far.ufrag()),
-        false => far.lines(far.ufrag(), true),
+        true => far.dtls_lines(far.ufrag),
+        false => far.lines(far.ufrag, true),
     });
     lines.collect()
 }

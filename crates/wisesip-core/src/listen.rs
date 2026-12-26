@@ -7,11 +7,11 @@ use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_by
 use crate::gate::Ends;
 use crate::gather::{CallGathered, CallGathering, together};
 use crate::hold::{Change, Heard, Own, Reoffers, Step, acknowledge};
-use crate::ice::{Ice, IcePair, name, name_video};
+use crate::ice::{Ice, IcePair, IceStream, name, name_video};
 use crate::line::Patience;
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
-    MediaHandle, MediaSession, SilenceGuard, new_pair,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, IceNews, IceWatch,
+    KeysFailed, MediaHandle, MediaSession, SilenceGuard,
 };
 use crate::peer::after_angle;
 use crate::state::CallId;
@@ -116,6 +116,13 @@ pub enum ListenProgress {
     Resumed,
     /// ICE has found the way that the audio takes from now on.
     IceConnected(IcePair),
+    /// The far end of this stream has not answered ICE for 15 s. What we send may be lost, and we
+    /// stop after 30 s; the call ends when no stream has had a way for the media timeout.
+    IceInterrupted(IceStream),
+    /// ICE has looked for a way for this stream for 15 s in vain. It goes on for some time.
+    IceFailed(IceStream),
+    /// There is a way for this stream again, or after all.
+    IceRestored(IceStream),
     /// Our hold or resume failed with `status` (or the caller did not answer: 408): the call
     /// goes on as it was, or is hung up when the caller has no such call. `status` is
     /// [`NO_STATUS`] when nothing was sent because a re-INVITE of ours was still in flight.
@@ -138,6 +145,17 @@ pub enum ListenProgress {
         from: String,
     },
     Ended(CallReport),
+}
+
+impl From<IceNews> for ListenProgress {
+    fn from(news: IceNews) -> ListenProgress {
+        match news {
+            IceNews::Connected(pair) => ListenProgress::IceConnected(pair),
+            IceNews::Interrupted(stream) => ListenProgress::IceInterrupted(stream),
+            IceNews::Failed(stream) => ListenProgress::IceFailed(stream),
+            IceNews::Restored(stream) => ListenProgress::IceRestored(stream),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -282,8 +300,7 @@ struct Active {
     silence: SilenceGuard,
     /// What the far end's re-INVITEs need, and what they have done to the call.
     reoffers: Reoffers,
-    /// What was told of ICE.
-    pair: Option<IcePair>,
+    ice: IceWatch,
     /// When our digits go out, until they have been handed to the audio task.
     dtmf_due: Option<tokio::time::Instant>,
 }
@@ -748,8 +765,11 @@ impl Client {
             let silent_at = active
                 .as_ref()
                 .and_then(|a| {
-                    a.silence
-                        .deadline(last_heard(&a.media, a.video.as_ref()), a.reoffers.held())
+                    a.silence.deadline(
+                        last_heard(&a.media, a.video.as_ref()),
+                        a.reoffers.held(),
+                        a.ice.stuck(a.reoffers.held()),
+                    )
                 })
                 .map(tokio::time::Instant::from_std);
             let dtmf_due = active.as_ref().and_then(|a| a.dtmf_due);
@@ -761,10 +781,7 @@ impl Client {
                     .and_then(|a| a.video.as_ref())
                     .map(|v| v.keys_failed.clone()),
             );
-            let pair = new_pair(
-                active.as_ref().map(|a| a.media.pair.clone()),
-                active.as_ref().and_then(|a| a.pair),
-            );
+            let ice = active.as_ref().map(|a| a.ice.clone());
             let ring_due = ringing
                 .as_ref()
                 .filter(|r| r.gathering.is_none())
@@ -1030,10 +1047,12 @@ impl Client {
                         }
                     }
                 }
-                pair = pair => {
+                (news, ice) = ice_news(ice) => {
                     if let Some(call) = &mut active {
-                        call.pair = Some(pair);
-                        let _ = progress.send(ListenProgress::IceConnected(pair));
+                        call.ice = ice;
+                    }
+                    for news in news {
+                        let _ = progress.send(news.into());
                     }
                 }
                 () = sleep_until(dtmf_due) => {
@@ -1098,7 +1117,8 @@ impl Client {
                     let Some(call) = &mut active else { continue };
                     let heard = last_heard(&call.media, call.video.as_ref());
                     let held = call.reoffers.held();
-                    if call.silence.deadline(heard, held).is_some_and(|at| at <= Instant::now())
+                    let deadline = call.silence.deadline(heard, held, call.ice.stuck(held));
+                    if deadline.is_some_and(|at| at <= Instant::now())
                         && let Some(call) = active.take()
                     {
                         self.hang_up_dead(call, &mut inbox, EndReason::MediaTimeout, progress).await;
@@ -1132,7 +1152,8 @@ impl Client {
                         if let Some(ok) = call.call.poll_retransmit(now) {
                             self.driver.send_stateless(SipMessage::Response(ok), call.peer);
                         }
-                        call.reoffers.refresh(&mut call.call, &self.driver, call.peer, now);
+                        let (media, video) = (&call.media, call.video.as_ref());
+                        call.reoffers.refresh(&mut call.call, &self.driver, call.peer, now, media, video);
                     }
                 }
             }
@@ -1482,15 +1503,16 @@ impl Client {
                 )
                 .with_srtp(self.srtp.clone());
                 let sink = sink.of_call(id);
+                let media = media.start_in_call(&negotiated.audio, source, sink, cname, gate);
                 *active = Some(Active {
+                    ice: IceWatch::new(&media, video_handle.as_ref()),
                     call,
                     peer,
                     answered_at,
                     silence: SilenceGuard::new(settings.options.media_timeout, answered_at),
                     reoffers,
-                    media: media.start_in_call(&negotiated.audio, source, sink, cname, gate),
+                    media,
                     video: video_handle,
-                    pair: None,
                     dtmf_due: (!settings.options.dtmf.is_empty()).then(|| {
                         tokio::time::Instant::from_std(answered_at + settings.options.dtmf_at)
                     }),
@@ -1498,6 +1520,14 @@ impl Client {
                 let _ = progress.send(ListenProgress::Answered { format });
             }
         }
+    }
+}
+
+/// See [`IceWatch::changed`]; never ready without a call.
+async fn ice_news(ice: Option<IceWatch>) -> (Vec<IceNews>, IceWatch) {
+    match ice {
+        Some(mut ice) => (ice.changed().await, ice),
+        None => std::future::pending().await,
     }
 }
 
@@ -1666,16 +1696,17 @@ mod tests {
         let (source, sink) = (AudioSource::Null, AudioSink::Null);
         let offer = audio_offer(&local);
         let now = Instant::now();
+        let media = media.start_in_call(&agreed.audio, source, sink, "a@b".into(), gate.clone());
         let active = Active {
+            ice: IceWatch::new(&media, None),
             call,
             peer,
             answered_at: now,
-            media: media.start_in_call(&agreed.audio, source, sink, "a@b".into(), gate.clone()),
+            media,
             video: None,
             silence: SilenceGuard::new(Duration::ZERO, now),
             reoffers: Reoffers::new(local, None, offer, &agreed, None, Duration::ZERO),
             dtmf_due: None,
-            pair: None,
         };
         assert!(!gate.is_closed());
         let (_call, stopping) = active.leave(EndReason::LocalBye);

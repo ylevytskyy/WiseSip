@@ -1,13 +1,22 @@
 //! ICE in a session description (RFC 8839): the credentials and candidates of one stream.
 
 use crate::crypto::attributes_for;
-use crate::session::{Attribute, Connection, Media, SessionDescription, address_type};
+use crate::session::{Attribute, Connection, Media, MediaKind, SessionDescription, address_type};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 /// Every attribute of a line that is only there for ICE.
-const ATTRIBUTES: [&str; 5] = ["ice-ufrag", "ice-pwd", "ice-options", "candidate", MISMATCH];
+const ATTRIBUTES: [&str; 6] = [
+    "ice-ufrag",
+    "ice-pwd",
+    "ice-options",
+    "candidate",
+    MISMATCH,
+    CHOSEN_REMOTE,
+];
 const MISMATCH: &str = "ice-mismatch";
+/// Where the controlling side sends to, in an offer that it makes once the pairs are chosen.
+const CHOSEN_REMOTE: &str = "remote-candidates";
 
 /// How a candidate's address was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +138,52 @@ impl fmt::Debug for IceDescription {
     }
 }
 
+/// The pairs that ICE chose for a stream, one for each component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceChosen {
+    /// Our side of them: where the far end sends to.
+    pub ours: Vec<IceCandidate>,
+    /// Where we send to, for each of `ours`, if we are the controlling side.
+    pub remote: Option<Vec<SocketAddr>>,
+}
+
+/// Say in `description`, an offer or an answer of ours, what ICE `chose` for the live line of `kind`:
+/// that side of ours only, as the address of the line too (RFC 8839 section 4.4). A line without ICE
+/// stays as it is.
+pub fn say_chosen(description: &mut SessionDescription, kind: MediaKind, chose: &IceChosen) {
+    let session = description.connection.as_ref().and_then(Connection::ip);
+    let is_live = |m: &&mut Media| m.kind == kind && m.port != 0;
+    let mut lines = description.media.iter_mut().filter(is_live);
+    let at = |c: u8| chose.ours.iter().find(|ours| ours.component == c);
+    let with_ice = |m: &&mut Media| m.attributes.iter().any(|a| a.name == "ice-ufrag");
+    let (Some(media), Some(rtp)) = (lines.find(with_ice), at(1)) else {
+        return;
+    };
+    let rtp = rtp.address;
+    media.port = rtp.port();
+    media.connection = (session != Some(rtp.ip())).then(|| Connection::new(rtp.ip()));
+    if let Some(rtcp) = at(2)
+        && let Some(line) = media.attributes.iter_mut().find(|a| a.name == "rtcp")
+    {
+        *line = rtcp_line(rtp, rtcp.address);
+    }
+    let first = media.attributes.iter().position(|a| a.name == "candidate");
+    let first = first.unwrap_or(media.attributes.len());
+    let of_pairs = |a: &Attribute| a.name == "candidate" || a.name == CHOSEN_REMOTE;
+    media.attributes.retain(|a| !of_pairs(a));
+    let remote = chose.remote.as_ref().map(|remote| {
+        let each = chose
+            .ours
+            .iter()
+            .zip(remote)
+            .map(|(ours, to)| format!("{} {} {}", ours.component, to.ip(), to.port()));
+        attribute(CHOSEN_REMOTE, Some(each.collect::<Vec<_>>().join(" ")))
+    });
+    let says = chose.ours.iter().map(IceCandidate::attribute).chain(remote);
+    let says: Vec<_> = says.collect();
+    media.attributes.splice(first..first, says);
+}
+
 /// What a line of the far end says of ICE.
 enum FarIce {
     /// Nothing, or nothing usable: the stream goes to the address of the line.
@@ -146,8 +201,8 @@ pub(crate) fn add(media: &mut Media, ours: &IceDescription, muxed: bool, offer: 
     if (muxed || offer) && !crate::crypto::has_mux(media) {
         media.attributes.push(attribute("rtcp-mux", None));
     }
-    if own_port && let Some(rtcp) = named(ours, 2) {
-        media.attributes.push(rtcp_line(ours, rtcp));
+    if own_port && let (Some(rtp), Some(rtcp)) = (named(ours, 1), named(ours, 2)) {
+        media.attributes.push(rtcp_line(rtp, rtcp));
     }
     media.attributes.extend([
         attribute("ice-ufrag", Some(ours.ufrag.clone())),
@@ -172,10 +227,10 @@ pub(crate) fn named(ours: &IceDescription, component: u8) -> Option<SocketAddr> 
     of(true).or_else(|| of(false)).map(|c| c.address)
 }
 
-/// Where RTCP comes, for a line that names the RTP address of `ours` (RFC 3605).
-fn rtcp_line(ours: &IceDescription, rtcp: SocketAddr) -> Attribute {
+/// Where RTCP comes, for a line that names `rtp` (RFC 3605).
+fn rtcp_line(rtp: SocketAddr, rtcp: SocketAddr) -> Attribute {
     let mut value = rtcp.port().to_string();
-    if named(ours, 1).is_some_and(|rtp| rtp.ip() != rtcp.ip()) {
+    if rtp.ip() != rtcp.ip() {
         let kind = address_type(rtcp.ip());
         value.push_str(&format!(" IN {kind} {}", rtcp.ip()));
     }
@@ -188,7 +243,7 @@ fn add_rtcp(media: &mut Media, ours: &IceDescription) {
     if let (Some(rtp), Some(rtcp)) = (named(ours, 1), named(ours, 2))
         && (rtcp.ip() != rtp.ip() || Some(rtcp.port()) != rtp.port().checked_add(1))
     {
-        media.attributes.push(rtcp_line(ours, rtcp));
+        media.attributes.push(rtcp_line(rtp, rtcp));
     }
 }
 
@@ -197,7 +252,8 @@ pub fn without_ice(
     offer: &SessionDescription,
     keeps: impl Fn(&Media) -> bool,
 ) -> SessionDescription {
-    let of_ice = |a: &Attribute| a.name.starts_with("ice-") || a.name == "candidate";
+    let of_ice =
+        |a: &Attribute| a.name.starts_with("ice-") || ATTRIBUTES.contains(&a.name.as_str());
     let mut offer = offer.clone();
     // What is said for all lines goes to those that keep it.
     let all = std::mem::take(&mut offer.attributes);

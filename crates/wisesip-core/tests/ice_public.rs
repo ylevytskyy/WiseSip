@@ -330,7 +330,7 @@ async fn an_answer_to_a_far_end_without_ice_names_the_public_address_too() {
     assert!(answer.contains(&format!("a=rtcp:{}\r\n", rtp + 1 - 1000)));
 }
 
-/// ICE that begins again is answered without; where we receive has not changed.
+/// ICE that begins again gets new credentials of ours; where we receive has not changed.
 #[tokio::test]
 async fn a_restart_of_ice_is_answered_with_the_public_address() {
     let (server, stun) = (server(None, Some(&WITH_ICE)).await, Stun::new(true).await);
@@ -352,7 +352,21 @@ async fn a_restart_of_ice_is_answered_with_the_public_address() {
     let (first, second) = listen_with(&server, client, progress, script).await;
     assert!(second.contains("c=IN IP4 203.0.113.5\r\n"), "{second}");
     assert_eq!(port_of(&second, "audio"), port_of(&first, "audio"));
-    assert!(!second.contains("candidate") && !second.contains("ice-"));
+    assert_eq!(
+        lines_of(&second, "a=candidate"),
+        lines_of(&first, "a=candidate")
+    );
+    for of in ["a=ice-ufrag", "a=ice-pwd"] {
+        let [first, second] = [&first, &second].map(|body| lines_of(body, of));
+        assert!(
+            first.len() == 1 && second.len() == 1 && first != second,
+            "{of}"
+        );
+    }
+}
+
+fn lines_of<'a>(body: &'a str, name: &str) -> Vec<&'a str> {
+    body.lines().filter(|line| line.starts_with(name)).collect()
 }
 
 /// What the far end offers with ICE for both.
@@ -384,10 +398,10 @@ async fn an_answer_with_video_names_a_public_address_for_each() {
     names_the_public_address(&answer[..answer.find("m=video").unwrap()], 1);
 }
 
-/// ICE begins again for one of the two: that one is answered without, and the other goes on with it.
+/// ICE begins again for one of the two: that one gets new credentials, and the other keeps its own.
 #[tokio::test]
 async fn a_restart_of_ice_for_one_stream_leaves_the_other_its_own() {
-    for (again, whole) in [("farend", "video"), ("farcam", "audio")] {
+    for (again, kept) in [("farend", "video"), ("farcam", "audio")] {
         let (server, stun) = (
             server(None, Some(&with_video())).await,
             Stun::new(true).await,
@@ -410,11 +424,15 @@ async fn a_restart_of_ice_for_one_stream_leaves_the_other_its_own() {
         let (first, second) = listen_with(&server, client, progress, script).await;
         for kind in ["audio", "video"] {
             assert_eq!(port_of(&second, kind), port_of(&first, kind));
-            let part = match kind {
-                "video" => of_video(&second),
-                _ => &second[..second.find("m=video").unwrap()],
-            };
-            assert_eq!(part.contains("a=ice-ufrag"), kind == whole, "{second}");
+            let [first, second] = [&first, &second].map(|body| {
+                let part = match kind {
+                    "video" => of_video(body),
+                    _ => &body[..body.find("m=video").unwrap()],
+                };
+                lines_of(part, "a=ice-ufrag")
+            });
+            assert!(first.len() == 1 && second.len() == 1);
+            assert_eq!(first == second, kind == kept, "{first:?} {second:?}");
         }
     }
 }

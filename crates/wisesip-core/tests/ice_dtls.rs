@@ -25,7 +25,7 @@ const DEAF: Duration = Duration::from_millis(600);
 async fn our_call(shake: Shake) -> Heard {
     let far = Far {
         shake: Some(shake),
-        deaf: DEAF,
+        deaf: Duration::ZERO..DEAF,
         ..Far::new(true).await
     };
     let lines = far.dtls_lines("farend");
@@ -71,6 +71,44 @@ async fn a_hello_that_comes_before_our_way_is_answered_once_there_is_one() {
     let (n, after) = heard.shaken.unwrap();
     assert_eq!((heard.early, n), (0, 5));
     assert!(after >= DEAF, "{after:?}");
+}
+
+/// A server changed the address in our answer, so that the caller goes without ICE. It waits for our
+/// hello and says nothing itself.
+#[tokio::test]
+async fn a_caller_that_got_our_answer_rewritten_gets_our_hello_where_it_says() {
+    let far = Far {
+        shake: Some(Shake::Server),
+        ..Far::new(true).await
+    };
+    let lines = far.dtls_lines("farend");
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let server = server_that(None, Some(&lines)).await;
+    let (client, _) = server
+        .dtls_client(MediaEncryption::Required, KeyExchange::Dtls)
+        .await;
+    let (progress, _steps) = mpsc::unbounded_channel();
+    let script = async {
+        let ok = server.final_response().await;
+        let to = ok.headers.get("To").unwrap().to_string();
+        let ack = request(server.port, Method::Ack, 1, &to, "");
+        server.send.send(ack).unwrap();
+        let mut buf = [0u8; 2048];
+        let hello = within(Duration::from_secs(5), async {
+            loop {
+                let (_, from) = server.media.recv_from(&mut buf).await.unwrap();
+                if buf[0] == 22 {
+                    return from;
+                }
+            }
+        });
+        let ours = ice_in(&ok.body).candidates[0].address;
+        assert_eq!(hello.await, Some(ours));
+        shake_as_server(&server.media).await
+    };
+    let client = client.with_ice(Ice::On);
+    let (_, from) = listen_with(&server, client, progress, script).await;
+    assert_eq!(from.ip().to_string(), "127.0.0.1");
 }
 
 /// Nothing of the far end's answers. Nothing else ends this call: there is no media timeout. It takes

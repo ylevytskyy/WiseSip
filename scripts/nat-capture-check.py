@@ -23,6 +23,11 @@ encrypted <pcap> <dtls|sdes> <direct|relayed> <address>[,<address>] <streams> <h
         pictures those they received. No media and no DTLS leaves a client's socket for where no check of ICE's from it has
         been answered yet. With `dtls` each stream has a handshake before its media, and with `sdes` there is none. With
         `relayed` it all goes in the TURN server's messages.
+cut <pcap> <client> <output> <seconds> <gone> <back> <cut>
+        Taken at the client, whose output has a time before each line. The path was gone from <gone> to <back>, and is
+        since <cut>. The client told of it once, 15 s after the far end's last answer to a check of its own and not
+        before the cut; its last media packet left within 30 s of that answer, and it ended the call for the silence, at
+        most so many seconds after the cut. Its checks were 4 to 6 s apart, from the first one after that answer on.
 
 The pcap is of `tcpdump -i any -w`. Exit 0: all checks pass, 1: one failed, 2: the capture cannot be judged.
 """
@@ -264,6 +269,50 @@ def offered(packets, client, server):
     print(f"a silent STUN server held the offer up for {invite[0] - asked:.2f} s")
 
 
+def cut(packets, client, output, seconds, *times):
+    gone, back, cut = map(float, times)
+    with open(output) as f:
+        said = [(float(time), rest) for time, _, rest in (line.rstrip("\n").partition(" ") for line in f) if rest]
+    pair = next((re.search(r"remote=([\d.]+):(\d+)", line) for _, line in said if line.startswith("ICE local=")), None)
+    far = (pair.group(1), int(pair.group(2))) if pair else unusable("the client has no pair")
+    ports = {source[1] for _, source, target, _ in packets if (source[0], target) == (client, far)}
+    ours = [(time, payload) for time, source, target, payload in packets if (source[0], target) == (client, far)]
+    theirs = [(time, payload) for time, source, target, payload in packets if (source, target[0]) == (far, client)]
+    is_media = lambda payload: payload[0] >> 6 == 2
+    checks = [time for time, payload in ours if stun_type(payload) == 1]
+    # The client says how the call ended only after it has tried to unregister, which the cut may hinder too. So the end is
+    # its BYE, from the socket that named the port of the media.
+    says = [f" {client} {port} typ host".encode() for port in ports]
+    sip = [(time, source, payload) for time, source, _, payload in packets if source[0] == client and b"SIP/2.0" in payload[:300]]
+    by = next((source for _, source, payload in sip if any(name in payload for name in says)), None)
+    bye = next((time for time, source, payload in sip if source == by and payload[:4] == b"BYE " and time > cut), None)
+    answers = [time for time, payload in theirs if stun_type(payload) == 0x101 and time < cut]
+    sent = [time for time, payload in ours if is_media(payload)]
+    told = [time for time, line in said if line.startswith("ICE interrupted")]
+    ended = next((line for _, line in said if line.startswith("ENDED ")), None)
+    reason = re.search(r"reason=(\S+)", ended).group(1) if ended else "none"
+    print("events: " + (", ".join(f"{time - cut:.1f} s after the cut" for time in told) or "none"), end="; ")
+    print(f"last media packet {max(sent, default=0) - cut:.1f} s after it", end="; ")
+    print(f"hung up {bye - cut:.1f} s after it" if bye else "never hung up", end=", ")
+    print(f"reason {reason}" if ended else "still up")
+    if not [time for time, payload in theirs if is_media(payload) and back + 0.5 < time < cut]:
+        unusable("no media came after the short break")
+    if not answers or answers[-1] < back:
+        fail("no check was answered between the short break and the cut")
+    if len(told) != 1 or not 14.9 <= told[0] - answers[-1] <= 16 or told[0] < cut:
+        fail(f"not one event 15 s after the last answer, which was {cut - answers[-1]:.1f} s before the cut")
+    if not cut < sent[-1] <= min(answers[-1] + 30.2, cut + 30.2):
+        fail("the last media packet left too late, or none did after the cut")
+    if reason != "media-timeout" or bye is None or bye - cut > float(seconds) + 1:
+        fail(f"the call did not end for the silence within {seconds} s")
+    last = max(time for time in checks if time < answers[-1])
+    last = [time for time in checks if last <= time]
+    gaps = [after - before for before, after in zip(last, last[1:])]
+    # The one that was answered last may be the choice said again, which a hold causes at once.
+    if len(gaps) < 4 or min(gaps[1:]) < 3.9 or max(gaps) > 6.2:
+        fail(f"the checks were {', '.join(f'{gap:.1f}' for gap in gaps)} s apart")
+
+
 if __name__ == "__main__":
     mode, path, *rest = sys.argv[1:]
-    {"media": media, "kept": kept, "offered": offered, "relayed": relayed, "encrypted": encrypted}[mode](list(udp_packets(path)), *rest)
+    {"media": media, "kept": kept, "offered": offered, "relayed": relayed, "encrypted": encrypted, "cut": cut}[mode](list(udp_packets(path)), *rest)
