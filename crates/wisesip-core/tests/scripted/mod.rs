@@ -2,6 +2,9 @@
 //! client. The real ones are tested in their own crates.
 #![allow(dead_code)]
 
+pub mod far;
+pub mod relay;
+
 use bytes::Bytes;
 use std::{
     cell::RefCell,

@@ -1,21 +1,19 @@
 //! Taking calls: stay registered, answer each incoming INVITE, one call at a time.
 
 use crate::call::{CallReport, EndReason, NO_STATUS, SILENT_BYE_WAIT, last_heard};
-use crate::client::{
-    Account, Client, Gathering, Ids, RegisterError, RegistrationHandle, sleep_until,
-};
+use crate::client::{Account, Client, Ids, RegisterError, RegistrationHandle, sleep_until};
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_bye};
 use crate::gate::Ends;
+use crate::gather::{Gathered, Gathering};
 use crate::hold::{Change, Heard, Own, Reoffers, Step, acknowledge};
-use crate::ice::{IcePair, add_public};
+use crate::ice::{Ice, IcePair, name};
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
     MediaHandle, MediaSession, SilenceGuard, new_pair,
 };
 use crate::peer::after_angle;
 use crate::state::CallId;
-use crate::stun::Public;
 use crate::video::{VideoHandle, VideoOptions, VideoSession};
 use std::{
     fmt, io,
@@ -308,14 +306,14 @@ struct Ringing {
     end: RingEnd,
     /// The id the call was given when it began to ring.
     id: Option<CallId>,
-    /// Our public address is still being looked for: no answer goes out before that ends.
+    /// The servers are still being asked for what an answer names: none goes out before that ends.
     gathering: Option<Gathering>,
     /// The answer, with video or without, that a command gave meanwhile.
     accepted: Option<bool>,
 }
 
-/// What the search for the public address of the call that rings gives; never ready without one.
-async fn gathered(ringing: &mut Option<Ringing>) -> Option<Public> {
+/// What the servers give for the call that rings; never ready when nobody was asked.
+async fn gathered(ringing: &mut Option<Ringing>) -> Gathered {
     match ringing.as_mut().and_then(|r| r.gathering.as_mut()) {
         Some(gathering) => gathering.await,
         None => std::future::pending().await,
@@ -345,20 +343,29 @@ struct Prepared {
 }
 
 impl Prepared {
-    /// Say in the answer to `offer` that we receive at `public`.
-    fn name(mut self, public: Public, offer: &[u8]) -> Prepared {
-        if let Some(ice) = &mut self.local.ice {
-            add_public(ice, public.addresses);
+    /// Say in the answer to `offer` that we receive at what was `found`. `None` when only a relay
+    /// would do, and there is none.
+    fn name(mut self, found: Gathered, offer: &[u8], ice: Ice) -> Option<Prepared> {
+        let relay_only = ice == Ice::RelayOnly;
+        if !name(&mut self.local, &found, ice) {
+            return None;
         }
         let agreed = wisesip_sdp::parse(offer)
             .ok()
             .and_then(|offer| answer_call(&offer, &self.local, self.local_video.as_ref()).ok());
         if let Some((answer, negotiated)) = agreed {
             (self.answer, self.negotiated) = (answer, negotiated);
+        } else if relay_only {
+            // The answer made before names our own address.
+            return None;
+        }
+        if relay_only && let Some((user, _)) = self.cname.rsplit_once('@') {
+            self.cname = format!("{user}@{}", self.local.address);
         }
         let ice = self.local.ice.clone();
-        self.media = self.media.with_ice(ice, Role::Controlled).keeping(public);
-        self
+        let media = self.media.with_ice(ice, Role::Controlled);
+        self.media = media.keeping(found.keeper, relay_only);
+        Some(self)
     }
 }
 
@@ -987,20 +994,24 @@ impl Client {
                         self.end_ringing(call, &settings, progress, &mut active, &mut ended);
                     }
                 }
-                public = gathered(&mut ringing) => {
+                found = gathered(&mut ringing) => {
                     if let Some(mut call) = ringing.take() {
                         call.gathering = None;
-                        if let Some(public) = public {
-                            call.end = match call.end {
-                                RingEnd::Answer(p) => {
-                                    RingEnd::Answer(Box::new(p.name(public, call.call.offer())))
-                                }
-                                RingEnd::Manual(p) => {
-                                    RingEnd::Manual(Box::new(p.name(public, call.call.offer())))
-                                }
-                                refuse => refuse,
-                            };
-                        }
+                        let named = |p: Box<Prepared>| p.name(found, call.call.offer(), self.ice);
+                        let end = match call.end {
+                            RingEnd::Answer(p) => named(p).map(|p| RingEnd::Answer(Box::new(p))),
+                            RingEnd::Manual(p) => named(p).map(|p| RingEnd::Manual(Box::new(p))),
+                            refuse => Some(refuse),
+                        };
+                        let Some(end) = end else {
+                            tracing::warn!("a call is refused: its audio needs a relay");
+                            let from = uri_of(call.call.caller()).to_string();
+                            call.tx.respond(call.call.reject(480, "Temporarily Unavailable"));
+                            let _ = progress.send(ListenProgress::Rejected { status: 480, from });
+                            ended += 1;
+                            continue;
+                        };
+                        call.end = end;
                         match call.accepted {
                             Some(video) => {
                                 self.answer_manual(call, video, &settings, progress, &mut active, &mut ended);
@@ -1169,8 +1180,18 @@ impl Client {
             });
         }
         // The sockets, and the source and sink (checked once already when listening began).
-        let audio = self.bind_audio().await;
-        let video_sockets = self.bind_video(video).await;
+        let relay_only = self.ice == Ice::RelayOnly;
+        let audio = self.bind_audio().await.map(|(media, mut crypto)| {
+            // Neither DTLS nor video can use a relay yet, and must not go without one.
+            if let Some(key) = crypto.as_mut().filter(|_| relay_only) {
+                key.dtls = None;
+            }
+            (media, crypto)
+        });
+        let video_sockets = match relay_only {
+            true => Ok(None),
+            false => self.bind_video(video).await,
+        };
         let source = live.map_or_else(
             || AudioSource::open(&options.audio_source),
             |live| Ok(live.source()),
@@ -1221,7 +1242,10 @@ impl Client {
         // A call with DTLS or video goes without ICE; a command may still refuse the video.
         let dtls = matches!(negotiated.audio.crypto, Some(AgreedKeys::Dtls(_)));
         let without_ice = dtls || (negotiated.video.is_some() && !manual);
-        let gathering = self.find_public(&media).filter(|_| !without_ice);
+        let theirs = negotiated.audio.ice.is_some();
+        let gathering = (!without_ice)
+            .then(|| self.gather(&media, theirs))
+            .flatten();
         let prepared = Box::new(Prepared {
             media,
             video: video_session,

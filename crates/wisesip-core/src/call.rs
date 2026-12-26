@@ -8,7 +8,7 @@ use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
 use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
-use crate::ice::{IcePair, add_public};
+use crate::ice::{Ice, IcePair, name};
 use crate::live::VideoIo;
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
@@ -287,6 +287,9 @@ pub enum CallError {
     InvalidCall(String),
     /// The audio source or sink cannot be used; nothing was sent.
     Audio(AudioSetupError),
+    /// The audio may only go through a relay ([`Ice::RelayOnly`]), and that is not possible; nothing
+    /// was sent.
+    Relay(&'static str),
 }
 
 impl fmt::Display for CallError {
@@ -301,6 +304,7 @@ impl fmt::Display for CallError {
             CallError::Media(e) => write!(f, "media: {e}"),
             CallError::InvalidCall(why) => write!(f, "invalid call: {why}"),
             CallError::Audio(e) => write!(f, "{e}"),
+            CallError::Relay(why) => write!(f, "relay only: {why}"),
         }
     }
 }
@@ -485,13 +489,22 @@ impl Client {
         let proxy = unless_ended(control, self.look_up(&host, port)).await?;
         let proxy = proxy.map_err(CallError::Transport)?;
         let contact = self.driver.contact_addr(proxy);
-        let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
+        let relay_only = self.ice == Ice::RelayOnly;
+        let (media, mut crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
+        let offers_dtls = |key: &LocalKey| key.dtls.is_some_and(|dtls| dtls.offered);
+        if relay_only && (video.enabled() || crypto.as_ref().is_some_and(offers_dtls)) {
+            return Err(CallError::Relay(
+                "a call with video or DTLS cannot use a relay yet",
+            ));
+        }
+        if let Some(key) = crypto.as_mut().filter(|_| relay_only) {
+            key.dtls = None;
+        }
         let (video_session, local_video) = self
             .bind_video(&video)
             .await
             .map_err(CallError::Transport)?
             .unzip();
-        let cname = format!("{}@{}", account.user, contact.ip());
         let ids = Ids::new();
         let dtls = crypto.as_ref().and_then(|key| key.dtls);
         let without_ice = local_video.is_some() || dtls.is_some_and(|dtls| dtls.offered);
@@ -501,17 +514,9 @@ impl Client {
         if ice.is_some() && without_ice {
             tracing::warn!("no ICE: a call with video or DTLS cannot use it yet");
         }
-        let mut ice = ice.filter(|_| !without_ice);
-        let mut media = media;
-        if let Some(ice) = &mut ice
-            && let Some(gathering) = self.find_public(&media)
-            && let Some(public) = unless_ended(control, gathering).await?
-        {
-            add_public(ice, public.addresses);
-            media = media.keeping(public);
-        }
-        let media = media.with_ice(ice.clone(), Role::Controlling);
-        let local = LocalAudio {
+        let ice = ice.filter(|_| !without_ice);
+        let gathering = ice.as_ref().and_then(|_| self.gather(&media, true));
+        let mut local = LocalAudio {
             address: contact.ip(),
             port: media.local_port(),
             session_id: session_id(&ids),
@@ -519,6 +524,16 @@ impl Client {
             crypto,
             ice,
         };
+        let mut media = media;
+        if let Some(gathering) = gathering {
+            let found = unless_ended(control, gathering).await?;
+            if !name(&mut local, &found, self.ice) {
+                return Err(CallError::Relay("there is no relay"));
+            }
+            media = media.keeping(found.keeper, relay_only);
+        }
+        let cname = format!("{}@{}", account.user, local.address);
+        let media = media.with_ice(local.ice.clone(), Role::Controlling);
         let describe = |local: &LocalAudio| match &local_video {
             Some(local_video) => call_offer(local, local_video),
             None => audio_offer(local),

@@ -509,7 +509,7 @@ async fn the_routers_mappings_are_kept_while_the_phone_rings() {
     let client = client(&server, &stun).await;
     let (progress, _kept) = mpsc::unbounded_channel();
     let options = ListenOptions {
-        answer_after: Duration::from_millis(16_500),
+        answer_after: Duration::from_millis(18_000),
         ..listen_options()
     };
     let script = async {

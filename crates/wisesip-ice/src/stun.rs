@@ -17,7 +17,7 @@ const FINGERPRINT_XOR: u32 = 0x5354_554e;
 /// The Binding method, the only one that RFC 8489 itself defines.
 pub const BINDING: u16 = 1;
 
-/// Attribute types (RFC 8489 section 18.3, and RFC 8445 section 16.1 for ICE). One below 0x8000
+/// Attribute types (RFC 8489 section 18.3, RFC 8445 section 16.1 for ICE, RFC 8656 section 18 for TURN). One below 0x8000
 /// must be understood by who receives it.
 pub mod attr {
     pub const MAPPED_ADDRESS: u16 = 0x0001;
@@ -25,8 +25,14 @@ pub mod attr {
     pub const MESSAGE_INTEGRITY: u16 = 0x0008;
     pub const ERROR_CODE: u16 = 0x0009;
     pub const UNKNOWN_ATTRIBUTES: u16 = 0x000a;
+    pub const CHANNEL_NUMBER: u16 = 0x000c;
+    pub const LIFETIME: u16 = 0x000d;
+    pub const XOR_PEER_ADDRESS: u16 = 0x0012;
+    pub const DATA: u16 = 0x0013;
     pub const REALM: u16 = 0x0014;
     pub const NONCE: u16 = 0x0015;
+    pub const XOR_RELAYED_ADDRESS: u16 = 0x0016;
+    pub const REQUESTED_TRANSPORT: u16 = 0x0019;
     pub const XOR_MAPPED_ADDRESS: u16 = 0x0020;
     pub const PRIORITY: u16 = 0x0024;
     pub const USE_CANDIDATE: u16 = 0x0025;

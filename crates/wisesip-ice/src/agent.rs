@@ -99,7 +99,7 @@ pub struct Config {
     pub credentials: Credentials,
     /// Random. The larger one wins when both sides think they have the same role.
     pub tie_breaker: u64,
-    /// Host candidates: each address is that of a socket.
+    /// Each address is that of a socket, or a relayed one: what we can send from.
     pub candidates: Vec<Candidate>,
     /// Makes a random transaction id for each check.
     pub transactions: Box<dyn FnMut() -> TransactionId + Send>,

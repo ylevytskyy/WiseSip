@@ -12,6 +12,11 @@ kept <pcap> <client> <router's outer> <STUN server> <table> <seconds>
         ends with a line `at <time>`.
 offered <pcap> <client> <STUN server>
         The first INVITE left within 1.1 s of the first question to a STUN server that never answers.
+relayed <pcap> <client> <router's outer> <TURN server> <any|only> [<ip:port> of a SIP server]...
+        No RTP or RTCP packet goes by itself; in the TURN server's channels, outside, there are at least 100 RTP packets
+        each way. With `only`, the client's descriptions name no address but the TURN server's, no candidate but relayed
+        ones, no packet to it (such as an RTCP report) has the client's own, and the client sends UDP to nobody but it
+        and the SIP servers.
 
 The pcap is of `tcpdump -i any -w`. Exit 0: all checks pass, 1: one failed, 2: the capture cannot be judged.
 """
@@ -88,6 +93,40 @@ def media(packets, client, outer, far):
     print(f"outside the router: RTP {outside[0]} out, {outside[1]} in, all between {outer} and {far}")
 
 
+def relayed(packets, client, outer, server, how, *sip):
+    turn = server, 3478
+    counts = {}
+    for _, source, target, payload in packets:
+        if len(payload) >= 8 and payload[0] >> 6 == 2:
+            fail(f"media from {source} to {target}, past the relay")
+        inner = payload[4:]
+        if turn in (source, target) and len(inner) >= 12 and payload[0] >> 4 == 4 and inner[0] >> 6 == 2 \
+                and not 192 <= inner[1] <= 223:
+            ends = source[0], target[0]
+            counts[ends] = counts.get(ends, 0) + 1
+    outside = counts.get((outer, server), 0), counts.get((server, outer), 0)
+    if min(outside) < MIN_PACKETS:
+        fail(f"outside, {outside[0]} RTP packets to the relay and {outside[1]} from it")
+    if how == "only":
+        said = list(descriptions(packets, client)) or unusable("the client sent no description")
+        for _, first, sdp in said:
+            addresses = set(re.findall(r"\b\d+\.\d+\.\d+\.\d+\b", sdp)) - {"0.0.0.0"}
+            kinds = set(re.findall(r" typ (\w+)", sdp))
+            if addresses != {server} or kinds - {"relay"}:
+                fail(f"{first}: names {sorted(addresses)}, candidates {sorted(kinds)}")
+        known = {turn, *((a.split(":")[0], int(a.split(":")[1])) for a in sip)}
+        reports = 0
+        for _, source, target, payload in packets:
+            if source[0] == client and target not in known:
+                fail(f"the client sends to {target}")
+            if source[0] == client and target == turn:
+                reports += b"@" + server.encode() in payload
+                if client.encode() in payload:
+                    fail("a packet to the relay names the client's own address")
+        reports or unusable("no RTCP report of the client's was captured")
+    print(f"outside the router: RTP {outside[0]} out, {outside[1]} in, all in the channels of {server}")
+
+
 def kept(packets, client, outer, server, table, seconds):
     ringing = next((t for t, source, _, p in packets if source[0] == client and p.startswith(b"SIP/2.0 180")), None)
     answer = next((d for d in descriptions(packets, client) if d[1].startswith("SIP/2.0 200")), None)
@@ -123,4 +162,4 @@ def offered(packets, client, server):
 
 if __name__ == "__main__":
     mode, path, *rest = sys.argv[1:]
-    {"media": media, "kept": kept, "offered": offered}[mode](list(udp_packets(path)), *rest)
+    {"media": media, "kept": kept, "offered": offered, "relayed": relayed}[mode](list(udp_packets(path)), *rest)

@@ -253,6 +253,7 @@ async fn drive(args: &ConferenceArgs, steps: Vec<(u64, Step)>, bridge: &Bridge) 
             encryption: Default::default(),
             ice: Default::default(),
             stun: None,
+            turn: Default::default(),
         };
         let (client, account) = match connect(account).await {
             Ok(connected) => connected,

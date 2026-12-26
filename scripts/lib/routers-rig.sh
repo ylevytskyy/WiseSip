@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Two clients behind a router of their own each, in Docker; outside, a STUN server, our test proxy and a PBX of this
+# Two clients behind a router of their own each, in Docker; outside, a STUN and TURN server, our test proxy and a PBX of this
 # run's own. Sourced after scripts/lib/nat-rig.sh and scripts/lib/ice-rig.sh, whose names, images and extensions it uses.
 #
 # A router forgets a UDP flow after 30 s of silence, as the strictest usual ones do. What comes from outside to an outer
@@ -7,20 +7,26 @@
 # move the client's own packets to that address to another port.
 #
 # Docker's gateway passes packets on between its networks. The internet does not know the way to a private address, so
-# nothing on the outer network has a default route.
+# nothing on the outer network has a default route. The TURN server's packets to such an address vanish without an error, as
+# they do on the internet: coturn gives a relayed address up when one cannot be sent.
+TURN_USER=anna
+TURN_PASSWORD=rig-secret-word
 routers_rig_up() {
   local side
   docker image inspect "$PBX_IMAGE" >/dev/null || return 1
   docker build --quiet -t "$NAT_IMAGE" docker/nat >/dev/null || return 1
   for side in in in2 out; do docker network create "$NAT-$side" >/dev/null || return 1; done
   docker run -d --rm --name "$NAT-server" --network "$NAT-out" "$COTURN_IMAGE" \
-    -n --stun-only --listening-port=3478 --no-tls --log-file=stdout >/dev/null || return 1
+    -n --lt-cred-mech -r example.org -u "$TURN_USER:$TURN_PASSWORD" --min-port=49160 --max-port=49260 --listening-port=3478 \
+    --no-tls -v --log-file=stdout >/dev/null || return 1
   linux_run -d --name "$NAT-proxy" --network "$NAT-out" "$LINUX_IMAGE" \
     /work/target/release/wisesip-testproxy --port 5060 >/dev/null || return 1
   pbx_create "$NAT-out" && docker start "$NAT-pbx" >/dev/null || return 1
   router_up "$NAT-router" "$NAT-in" && router_up "$NAT-router2" "$NAT-in2" || return 1
   client_up client "$NAT-in" "$NAT-router" && client_up other "$NAT-in2" "$NAT-router2" || return 1
-  for side in router router2 server proxy pbx; do
+  docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-server" "$NAT_IMAGE" \
+    sh -c 'ip link add nowhere type dummy && ip link set nowhere up && ip route replace default dev nowhere' || return 1
+  for side in router router2 proxy pbx; do
     docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-$side" "$NAT_IMAGE" \
       sh -c 'ip route del default; ip route add blackhole default' || return 1
   done
@@ -34,6 +40,22 @@ routers_rig_up() {
   [[ -n "$ROUTER_OUT" && -n "$ROUTER2_OUT" && -n "$SERVER_IP" && -n "$PROXY_IP" && -n "$PBX_IP" ]] || return 1
   [[ -n "$CLIENT_IP" && -n "$OTHER_IP" ]] || return 1
   pbx_ready
+}
+
+# servers_only on|off: the routers pass UDP on to the TURN server's own port and to the proxy, and nowhere else.
+servers_only() {
+  local router
+  for router in router router2; do
+    docker exec "$NAT-$router" sh -ec "
+      while iptables -D FORWARD -p udp -j SERVERS 2>/dev/null; do :; done
+      iptables -N SERVERS 2>/dev/null || iptables -F SERVERS
+      iptables -A SERVERS -d $SERVER_IP -p udp --dport 3478 -j RETURN
+      iptables -A SERVERS -d $PROXY_IP -p udp --dport 5060 -j RETURN
+      iptables -A SERVERS -s $SERVER_IP -p udp --sport 3478 -j RETURN
+      iptables -A SERVERS -s $PROXY_IP -p udp --sport 5060 -j RETURN
+      iptables -A SERVERS -j DROP
+      [ $1 = off ] || iptables -I FORWARD -p udp -j SERVERS" || return 1
+  done
 }
 
 router_up() {  # <name> <inner network>

@@ -2,10 +2,10 @@
 
 use crate::driver::{Driver, TxError};
 use crate::dtls::DtlsProvider;
+use crate::gather::{Gathering, IceServers, TurnServer, gather};
 use crate::ice::Ice;
 use crate::media::MediaSession;
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
-use crate::stun::Public;
 use crate::video::{VideoOptions, VideoSession};
 use std::{
     collections::hash_map::RandomState,
@@ -13,7 +13,6 @@ use std::{
     hash::{BuildHasher, Hash, Hasher},
     io,
     net::SocketAddr,
-    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -172,9 +171,9 @@ pub struct Client {
     key_exchange: KeyExchange,
     /// `MediaEncryption::Optional`.
     plain_will_do: bool,
-    ice: Ice,
-    /// Where the public address of a call's audio is asked for.
-    stun_server: Option<(String, u16)>,
+    pub(crate) ice: Ice,
+    /// Who is asked for the public address of a call's audio, and for a relay.
+    servers: Mutex<IceServers>,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -184,9 +183,6 @@ pub struct Client {
     #[cfg(test)]
     pub(crate) listen_gate: Option<std::sync::Arc<Checkpoint>>,
 }
-
-/// The search for the public addresses of a call's audio.
-pub(crate) type Gathering = Pin<Box<dyn Future<Output = Option<Public>> + Send>>;
 
 /// A place where a task waits in a test until it is let go, and says that it is there. A release
 /// is for the next task that has come or comes to wait and has not been released; one that was
@@ -225,7 +221,7 @@ impl Checkpoint {
 }
 
 /// One of the calls that [`Client::all_left`] waits for, until it is dropped.
-pub(crate) struct Leaving(watch::Sender<usize>);
+pub(crate) struct Leaving(pub(crate) watch::Sender<usize>);
 
 impl Drop for Leaving {
     fn drop(&mut self) {
@@ -242,7 +238,7 @@ impl Client {
             key_exchange: KeyExchange::default(),
             plain_will_do: false,
             ice: Ice::Off,
-            stun_server: None,
+            servers: Mutex::default(),
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -275,9 +271,31 @@ impl Client {
 
     /// Ask the STUN server at `host` and `port` for the public address of every call's audio, and
     /// offer that too. Only with ICE; a call with video or with DTLS goes without.
-    pub fn with_stun_server(mut self, host: impl Into<String>, port: u16) -> Client {
-        self.stun_server = Some((host.into(), port));
+    pub fn with_stun_server(self, host: impl Into<String>, port: u16) -> Client {
+        self.locked_servers().stun = Some((host.into(), port));
         self
+    }
+
+    /// Have `server` pass the audio of a call on when nothing goes directly. Only with ICE.
+    pub fn with_turn_server(self, server: TurnServer) -> Client {
+        self.locked_servers().turn = Some(server);
+        self
+    }
+
+    /// Use `servers`, and no other, for the calls that begin from now on: the password of a TURN
+    /// server may end while the client lives. A call that rings or runs keeps what it has.
+    pub fn set_ice_servers(&self, servers: IceServers) {
+        *self.locked_servers() = servers;
+    }
+
+    fn locked_servers(&self) -> MutexGuard<'_, IceServers> {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until the calls that are over have sent their last: a BYE whose answer is due, or the
+    /// end of a relay. Two seconds at most. For a program that ends after its calls.
+    pub async fn settled(&self) {
+        let _ = tokio::time::timeout(crate::call::SILENT_BYE_WAIT, self.all_left()).await;
     }
 
     /// Our side of ICE for the audio on the sockets of `media`, which the far end finds at
@@ -288,19 +306,28 @@ impl Client {
         address: std::net::IpAddr,
     ) -> io::Result<Option<IceDescription>> {
         let (rtp, rtcp) = media.local_ports();
-        (self.ice == Ice::On)
+        let mut ours = (self.ice != Ice::Off)
             .then(|| crate::ice::describe(address, rtp, rtcp))
-            .transpose()
+            .transpose()?;
+        if let Some(ours) = ours.as_mut().filter(|_| self.ice == Ice::RelayOnly) {
+            ours.candidates.clear();
+        }
+        Ok(ours)
     }
 
-    /// Asks for the public addresses of `media`'s sockets. `None` when nobody is to be asked.
-    pub(crate) fn find_public(&self, media: &MediaSession) -> Option<Gathering> {
-        let (host, port) = self.stun_server.clone().filter(|_| self.ice == Ice::On)?;
-        Some(Box::pin(crate::stun::find_public(
-            media.sockets(),
-            host,
-            port,
-        )))
+    /// Asks the servers for what `media`'s sockets need. `None` when nobody is to be asked. A far
+    /// end that has no ICE (`theirs`) is not told of a relay, unless there is nothing else.
+    pub(crate) fn gather(&self, media: &MediaSession, theirs: bool) -> Option<Gathering> {
+        let mut servers = self.locked_servers().clone();
+        match self.ice {
+            Ice::Off => return None,
+            Ice::On if !theirs && servers.stun.is_some() => servers.turn = None,
+            Ice::On => {}
+            Ice::RelayOnly => servers.stun = None,
+        }
+        let nobody = servers == IceServers::default();
+        (!nobody || self.ice == Ice::RelayOnly)
+            .then(|| gather(media.sockets(), servers, self.leaving()))
     }
 
     /// Encrypt the media of every call as `encryption` says, with SRTP from `srtp` and keys of its

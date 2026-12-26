@@ -17,7 +17,7 @@ use wisesip_core::{
     Account, AudioSinkSpec, AudioSourceSpec, CallError, CallOptions, CallProgress, CallReport,
     Client, DEFAULT_ANSWER_TIMEOUT, DEFAULT_MEDIA_TIMEOUT, Driver, EndReason, Ice, IcePair,
     ListenError, ListenOptions, ListenProgress, Refusal, RegisterError, SessionTimerConfig,
-    TcpTransport, Transport, UdpTransport, VideoOptions, VideoSource,
+    TcpTransport, Transport, TurnServer, UdpTransport, VideoOptions, VideoSource,
     stun::{DEFAULT_STUN_PORT, Timing, public_address_from},
 };
 
@@ -229,6 +229,32 @@ struct AccountArgs {
     /// `host:port` (default port: 3478). Needs `--ice on`.
     #[arg(long, value_parser = stun_server)]
     stun: Option<(String, u16)>,
+    #[command(flatten)]
+    turn: TurnArgs,
+}
+
+#[derive(Args, Default)]
+struct TurnArgs {
+    /// TURN server that passes the audio on where nothing goes directly, over UDP, as `host` or
+    /// `host:port` (default port: 3478). Needs `--ice on` or `--ice relay`.
+    #[arg(long, value_parser = stun_server, requires_all = ["turn_user", "turn_password"])]
+    turn: Option<(String, u16)>,
+    #[arg(long, requires = "turn")]
+    turn_user: Option<String>,
+    #[arg(long, requires = "turn")]
+    turn_password: Option<String>,
+}
+
+impl TurnArgs {
+    fn server(self) -> Option<TurnServer> {
+        let (host, port) = self.turn?;
+        Some(TurnServer {
+            host,
+            port,
+            username: self.turn_user?,
+            password: self.turn_password?,
+        })
+    }
 }
 
 #[derive(Args)]
@@ -405,6 +431,8 @@ enum IceArg {
     #[default]
     Off,
     On,
+    /// All audio through the TURN server, whose address is the only one that the far end is told.
+    Relay,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -474,6 +502,7 @@ async fn main() -> ExitCode {
                 encryption: Default::default(),
                 ice: Default::default(),
                 stun: None,
+                turn: Default::default(),
             };
             register(account).await
         }
@@ -627,8 +656,15 @@ async fn chat(_args: ChatArgs) -> ExitCode {
 }
 
 async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
-    if args.stun.is_some() && matches!(args.ice, IceArg::Off) {
-        eprintln!("--stun needs --ice on");
+    let has_turn = args.turn.turn.is_some();
+    let wrong = match args.ice {
+        IceArg::Off if has_turn => Some("--turn needs --ice on or --ice relay"),
+        IceArg::Off | IceArg::Relay if args.stun.is_some() => Some("--stun needs --ice on"),
+        IceArg::Relay if !has_turn => Some("--ice relay needs --turn"),
+        _ => None,
+    };
+    if let Some(wrong) = wrong {
+        eprintln!("{wrong}");
         return Err(ExitCode::from(2));
     }
     let setup = |what: &str, e: std::io::Error| {
@@ -674,10 +710,14 @@ async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
     let ice = match args.ice {
         IceArg::Off => Ice::Off,
         IceArg::On => Ice::On,
+        IceArg::Relay => Ice::RelayOnly,
     };
     let mut client = Client::new(driver).with_ice(ice);
     if let Some((host, port)) = args.stun {
         client = client.with_stun_server(host, port);
+    }
+    if let Some(server) = args.turn.server() {
+        client = client.with_turn_server(server);
     }
     let client = args.encryption.apply(client).map_err(|why| {
         eprintln!("{why}");
@@ -787,6 +827,7 @@ async fn call(
     let result = client
         .call_with_video(account, options, video, progress)
         .await;
+    client.settled().await;
     let hold_failed = printer.await.unwrap_or(false);
     match result {
         Ok(report) => {
@@ -840,6 +881,10 @@ fn call_failed(error: CallError) -> ExitCode {
         }
         CallError::Media(e) => {
             println!("FAILED media: {e}");
+            ExitCode::FAILURE
+        }
+        CallError::Relay(why) => {
+            println!("FAILED relay: {why}");
             ExitCode::FAILURE
         }
         CallError::InvalidCall(why) => {
@@ -965,6 +1010,7 @@ async fn listen(options: ListenOptions, account: AccountArgs, video: VideoOption
     let result = client
         .listen_with_video(account, options, video, stop_signal(), progress)
         .await;
+    client.settled().await;
     let unwanted = printer.await.unwrap_or(false);
     match result {
         Ok(()) if unwanted => ExitCode::FAILURE,

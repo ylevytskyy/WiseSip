@@ -73,12 +73,15 @@ max_contacts=5
 X
 }
 
-ice_block() {  # on|off: drop all UDP but SIP at the PBX's first address, inside the PBX, so that the client's capture still shows it
+# Drop all UDP but SIP to and from the PBX's first address, each on arrival, so that the client's capture still shows it.
+# Dropped where it is sent, Asterisk would get an error for it, and gives a call no sound then if that address is the
+# second of its candidates; which one is first differs from one start to the next.
+ice_block() {  # on|off
   local flag=-I
   [[ "$1" == on ]] || flag=-D
-  docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-pbx" "$NAT_IMAGE" sh -ec "
-    iptables $flag INPUT -d $PBX_IP -p udp ! --dport 5070 -j DROP
-    iptables $flag OUTPUT -s $PBX_IP -p udp ! --sport 5070 -j DROP"
+  docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-pbx" "$NAT_IMAGE" \
+    iptables $flag INPUT -d "$PBX_IP" -p udp ! --dport 5070 -j DROP \
+    && nat_tool -- iptables $flag INPUT -s "$PBX_IP" -p udp ! --sport 5070 -j DROP
 }
 
 ice_rig_down() {

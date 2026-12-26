@@ -5,6 +5,7 @@ use crate::client::{Account, Client, RegisterError, RegistrationHandle};
 use crate::control::{CallCommand, CallSnapshot, LiveMedia};
 use crate::driver::Queue;
 use crate::gate::Ends;
+use crate::gather::IceServers;
 use crate::listen::{ControlProgress, ListenError, ListenExit, ListenOptions, ListenProgress};
 use crate::live::{AudioFeed, AudioTap, VideoFeed, VideoIo, VideoTap};
 use crate::media::{AudioSinkSpec, AudioSource, AudioSourceSpec};
@@ -559,6 +560,15 @@ impl PhoneHandle {
         self.messages.message_types.clone()
     }
 
+    /// Use `servers`, and no other, for the calls that begin from now on: see
+    /// [`Client::set_ice_servers`].
+    pub fn set_ice_servers(&self, servers: IceServers) -> Result<(), CommandError> {
+        let out = locked(&self.messages.inner);
+        let client = out.client.as_ref().ok_or(CommandError::Stopped)?;
+        client.set_ice_servers(servers);
+        Ok(())
+    }
+
     /// End any call, unregister and stop; the phone's last event is [`PhoneEvent::Stopped`].
     pub fn stop(&self) {
         self.guard.stop();
@@ -915,7 +925,9 @@ fn failure(error: &CallError) -> (CallEnd, Option<u16>, String) {
         CallError::Transport(_) | CallError::Register(_) => {
             (CallEnd::Network, None, error.to_string())
         }
-        CallError::Media(_) | CallError::Audio(_) => (CallEnd::Media, None, error.to_string()),
+        CallError::Media(_) | CallError::Audio(_) | CallError::Relay(_) => {
+            (CallEnd::Media, None, error.to_string())
+        }
         CallError::InvalidCall(_) => (CallEnd::InvalidTarget, None, error.to_string()),
         CallError::Cancelled => (CallEnd::Cancelled, None, error.to_string()),
         CallError::HungUp => (CallEnd::RemoteHangup, None, error.to_string()),
@@ -1276,13 +1288,22 @@ impl Reporter {
                     self.answered_ended(report);
                 }
                 // A call that we refused is over: with 488 when no answer could be built for
-                // it, else because a person declined it.
+                // it, with 480 when it needed a relay, else because a person declined it.
                 ListenProgress::Rejected { status: 488, .. } => {
                     self.stop_pictures();
                     self.ended(
                         CallEnd::Media,
                         Some(488),
                         "no answer could be built for the offer".to_string(),
+                        None,
+                    );
+                }
+                ListenProgress::Rejected { status: 480, .. } => {
+                    self.stop_pictures();
+                    self.ended(
+                        CallEnd::Media,
+                        Some(480),
+                        "relay only: there is no relay".to_string(),
                         None,
                     );
                 }

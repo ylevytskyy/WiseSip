@@ -74,14 +74,37 @@ fn a_server_that_is_no_address_is_a_usage_error() {
     }
 }
 
-#[test]
-fn a_stun_server_for_calls_needs_ice() {
+/// What the CLI says to a call with these options, which it must not make.
+fn refused_call(options: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_wisesip"))
-        .args(["call", "1", "--duration", "1", "--stun", "127.0.0.1"])
+        .args(["call", "1", "--duration", "1"])
         .args(["--user", "1", "--password", "1", "--domain", "127.0.0.1"])
+        .args(options)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    let said = String::from_utf8(out.stderr).unwrap();
-    assert!(said.contains("--stun needs --ice on"), "{said}");
+    assert_eq!(out.status.code(), Some(2), "{options:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn a_stun_server_for_calls_needs_ice() {
+    for ice in ["off", "relay"] {
+        let said = refused_call(&["--stun", "127.0.0.1", "--ice", ice]);
+        assert!(said.contains("--stun needs --ice on"), "{said}");
+    }
+}
+
+#[test]
+fn a_turn_server_needs_ice_and_an_account() {
+    let account = ["--turn-user", "anna", "--turn-password", "secret-word"];
+    let all = [&["--turn", "127.0.0.1"][..], &account].concat();
+    let said = refused_call(&all);
+    assert!(said.contains("--turn needs --ice on or --ice relay"));
+    assert!(!said.contains("secret-word"), "{said}");
+    let said = refused_call(&["--ice", "relay"]);
+    assert!(said.contains("--ice relay needs --turn"), "{said}");
+    let said = refused_call(&["--ice", "on", "--turn", "127.0.0.1"]);
+    assert!(said.contains("--turn-user"), "{said}");
+    let said = refused_call(&[&["--ice", "on"][..], &account].concat());
+    assert!(!said.contains("secret-word"), "{said}");
 }

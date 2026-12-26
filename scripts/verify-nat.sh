@@ -10,6 +10,10 @@
 #     nat-direct       two clients behind a router each: the audio goes from one router to the other
 #     nat-incoming     the same after 60 s of ringing, with routers that forget a flow after 30; and a STUN server that
 #                      never answers holds nothing up
+#     relay-udp        the same call where the routers pass UDP to the servers only: the audio goes through the TURN server
+#     relay-only       with open routers and `--ice relay`: no address of the clients in the SDP and no media past the relay,
+#                      between the two and with an extension without ICE
+#     relay-long       relay-udp for 11 minutes, longer than an allocation, a permission and a channel last by themselves
 #
 # Exit 0: all passed. 1: one failed. 2: a check could not run. Logs and captures: .logs/nat/<stage>/.
 # WISESIP_NAT_CLI: a Linux CLI to test instead of building one, as a path under the repository.
@@ -20,10 +24,10 @@ source scripts/lib/nat-rig.sh
 source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -35,6 +39,7 @@ docker info >/dev/null 2>&1 || setup_error "Docker is not running"
 RIG=""
 cleanup() {
   [[ "$RIG" != ice && "$RIG" != routers ]] || docker logs "$NAT-pbx" >"$LOGS/asterisk.log" 2>&1 || true
+  [[ "$RIG" != routers ]] || docker logs "$NAT-server" >"$LOGS/coturn.log" 2>&1 || true
   nat_rig_down
   ice_rig_down
   routers_rig_down
@@ -281,6 +286,87 @@ stage_silent_stun() {
   router_check offered "$LOG_DIR/capture4.pcap" "$CLIENT_IP" "$PROXY_IP"
 }
 
+# relayed_call <seconds>: the client calls the other one through the proxy, with $ICE_OPTIONS on both sides.
+relayed_call() {
+  docker exec "$NAT-other" "$LINUX_BIN" listen --auto-answer --max-calls 1 --user 1003 --password none --domain "$PROXY_IP" \
+    --port 5060 "${ICE_OPTIONS[@]}" --audio-source tone:880 --audio-sink "file:/work/$LOG_DIR/listener.wav" \
+    >"$LOG_DIR/listener.out" 2>&1 &
+  wait_for "$LOG_DIR/listener.out" LISTENING "the listener did not start"
+  docker exec "$NAT-client" "$LINUX_BIN" call 1003 --user 1001 --password none --domain "$PROXY_IP" --port 5060 \
+    "${ICE_OPTIONS[@]}" --duration "$1" --audio-source tone:440 --audio-sink "file:/work/$LOG_DIR/1003.wav" \
+    >"$LOG_DIR/1003.out" 2>&1 || true
+  grep -q '^ANSWERED' "$LOG_DIR/1003.out" || setup_error "the call was not answered: $(tail -n 1 "$LOG_DIR/1003.out")"
+  wait_for "$LOG_DIR/listener.out" "^ENDED" "the listener did not end"
+}
+
+# The TURN server says that all it had been asked for was given back, by the clients themselves.
+relay_released() {
+  local made back ticks=0 log="$LOG_DIR/coturn.log"
+  while :; do
+    docker logs "$NAT-server" 2>&1 | tail -n +"$(( $1 + 1 ))" >"$log"
+    made="$(grep -c 'allocation new, ' "$log" || true)"
+    back="$(grep -cE 'allocation refreshed, .* lifetime=0 ' "$log" || true)"
+    (( made == 0 || back < made )) || break
+    (( ticks++ < 30 )) || fail "of $made allocations $back were given back"
+    sleep 0.1
+  done
+  echo "  the TURN server's log: $made allocations, all given back"
+}
+
+server_lines() { docker logs "$NAT-server" 2>&1 | wc -l; }
+
+both_heard() {  # [<last> <least>], as of tone-share.py
+  local ok=0 share who file hz name
+  for who in 1003:880:caller listener:440:listener; do
+    IFS=: read -r file hz name <<<"$who"
+    share="$(python3 -I scripts/lib/tone-share.py "$LOG_DIR/$file.wav" "$hz" "$@" 2>&1)" || { echo "  the $name: $share"; share=0; }
+    echo "  the $name: $share % of the sound${1:+ of the last $1 s} is the tone of $hz Hz"
+    (( share >= 90 )) || ok=1
+  done
+  (( ok == 0 )) || fail "no audio in at least one direction"
+}
+
+stage_relay() {  # <any|only> <seconds>
+  local before ice=on ours theirs turn=(--turn "$SERVER_IP" --turn-user "$TURN_USER" --turn-password "$TURN_PASSWORD")
+  before="$(server_lines)"
+  [[ "$1" == any || "${WISESIP_NAT_BREAK:-}" == not-only ]] || ice=relay
+  ICE_OPTIONS=(--ice "$ice")
+  [[ "${WISESIP_NAT_BREAK:-}" == no-turn ]] || ICE_OPTIONS+=("${turn[@]}")
+  [[ "$1" == only ]] || ICE_OPTIONS+=(--stun "$SERVER_IP")
+  if (( $2 > 60 )); then
+    relayed_call "$2"
+    both_heard 30 "$(( $2 - 10 ))"
+    relay_released "$before"
+    return
+  fi
+  record router capture2
+  record router2 capture3
+  relayed_call "$2"
+  recorded capture2
+  recorded capture3
+  both_heard
+  router_check relayed "$LOG_DIR/capture2.pcap" "$CLIENT_IP" "$ROUTER_OUT" "$SERVER_IP" "$1" "$PROXY_IP:5060"
+  router_check relayed "$LOG_DIR/capture3.pcap" "$OTHER_IP" "$ROUTER2_OUT" "$SERVER_IP" "$1" "$PROXY_IP:5060"
+  ours="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\1 \2/p' "$LOG_DIR/1003.out" | tail -n 1)"
+  theirs="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\2 \1/p' "$LOG_DIR/listener.out" | tail -n 1)"
+  [[ -n "$ours" && "$ours" == "$theirs" ]] || fail "the pairs differ: $ours and $theirs"
+  relay_released "$before"
+}
+
+# An extension of Asterisk without ICE, which echoes.
+stage_relay_plain() {
+  local before
+  before="$(server_lines)"
+  record router capture4
+  docker exec "$NAT-client" "$LINUX_BIN" call 9001 --user 1001 --password test1001 --domain "$PBX_IP" --port 5070 \
+    "${ICE_OPTIONS[@]}" --duration 8 --audio-source tone:440 --audio-sink "file:/work/$LOG_DIR/9001.wav" \
+    >"$LOG_DIR/9001.out" 2>&1 || fail "the call to 9001: $(tail -n 1 "$LOG_DIR/9001.out")"
+  recorded capture4
+  heard "$LOG_DIR/9001.wav" 440 "the echo without ICE" || fail "the caller does not hear the echo"
+  router_check relayed "$LOG_DIR/capture4.pcap" "$CLIENT_IP" "$ROUTER_OUT" "$SERVER_IP" only "$PBX_IP:5070"
+  relay_released "$before"
+}
+
 for STAGE in "$@"; do
   LOG_DIR="$LOGS/$STAGE${WISESIP_NAT_BREAK:+-$WISESIP_NAT_BREAK}"
   rm -rf "$LOG_DIR"
@@ -317,6 +403,23 @@ for STAGE in "$@"; do
       rig routers
       between_routers 60
       stage_silent_stun
+      echo "PASS $STAGE" ;;
+    relay-udp)
+      rig routers
+      [[ "${WISESIP_NAT_BREAK:-}" == open ]] || servers_only on
+      stage_relay any 8
+      servers_only off
+      echo "PASS $STAGE" ;;
+    relay-only)
+      rig routers
+      stage_relay only 8
+      stage_relay_plain
+      echo "PASS $STAGE" ;;
+    relay-long)
+      rig routers
+      servers_only on
+      stage_relay any 660
+      servers_only off
       echo "PASS $STAGE" ;;
   esac
 done

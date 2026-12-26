@@ -1,12 +1,15 @@
 //! ICE for the audio of a call (RFC 8445): our candidates and password, and the way to the far end.
 
+use crate::gather::{Gathered, Way};
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Instant,
 };
-use wisesip_ice::{Agent, AgentStep, Candidate, Config, Credentials, Kind, Remote, Role, State};
-use wisesip_sdp::{IceCandidate, IceDescription, IceKind};
+use wisesip_ice::{
+    Agent, AgentStep, Allocation, Candidate, Config, Credentials, Kind, Remote, Role, State,
+};
+use wisesip_sdp::{IceCandidate, IceDescription, IceKind, LocalAudio};
 
 /// Whether calls look for a way to the far end with ICE.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -16,6 +19,9 @@ pub enum Ice {
     Off,
     /// Offered, and used when the far end has it too. A call with video or with DTLS goes without.
     On,
+    /// All audio goes through the TURN server, to a far end without ICE too, and the descriptions
+    /// name no address of ours. There is no call without a relay, and none with video or DTLS yet.
+    RelayOnly,
 }
 
 /// The addresses that ICE chose for the audio of a call.
@@ -62,6 +68,44 @@ pub(crate) fn add_public(ours: &mut IceDescription, public: [SocketAddr; 2]) {
     }
 }
 
+/// Name in `ours` the relay's addresses for its sockets. `hidden`: without our own beside them.
+fn add_relayed(ours: &mut IceDescription, relayed: [Allocation; 2], hidden: bool) {
+    let found = (1..).zip(relayed).map(|(component, found)| {
+        let nowhere = match found.relayed {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9)),
+        };
+        IceCandidate {
+            foundation: "3".to_string(),
+            component,
+            priority: Kind::Relayed.priority(u16::MAX, component),
+            address: found.relayed,
+            kind: IceKind::Relayed,
+            related: Some(if hidden { nowhere } else { found.mapped }),
+        }
+    });
+    ours.candidates.extend(found);
+}
+
+/// Name in `local` what the servers gave. Whether it can be told to the far end: with
+/// [`Ice::RelayOnly`] and no relay it cannot.
+pub(crate) fn name(local: &mut LocalAudio, found: &Gathered, ice: Ice) -> bool {
+    let hidden = ice == Ice::RelayOnly;
+    let Some(ours) = &mut local.ice else {
+        return !hidden;
+    };
+    if let Some(public) = found.public.filter(|_| !hidden) {
+        add_public(ours, public);
+    }
+    if let Some(relayed) = found.relayed {
+        add_relayed(ours, relayed, hidden);
+        if hidden {
+            (local.address, local.port) = (relayed[0].relayed.ip(), relayed[0].relayed.port());
+        }
+    }
+    !hidden || found.relayed.is_some()
+}
+
 /// `length` characters of six random bits each, from the operating system.
 fn random_text(length: usize) -> io::Result<String> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -81,6 +125,10 @@ pub(crate) struct Route {
     agent: Agent,
     /// Our sockets, RTP then RTCP, as the candidates name them.
     ours: [Option<SocketAddr>; 2],
+    /// The relay's addresses for them.
+    relayed: [Option<SocketAddr>; 2],
+    /// Where the far end may be, by component.
+    far: Vec<(u8, SocketAddr)>,
 }
 
 impl Route {
@@ -90,13 +138,15 @@ impl Route {
         far: &IceDescription,
     ) -> io::Result<Route> {
         // The far end's candidates say whether RTCP has a port of its own.
-        let of = |component| {
+        let of = |component, kind| {
             let has =
                 |side: &IceDescription| side.candidates.iter().any(|c| c.component == component);
-            let ours = ours.candidates.iter().find(|c| c.component == component);
-            ours.filter(|_| has(far)).map(|c| c.address)
+            let ours = ours.candidates.iter();
+            let mut ours = ours.filter(|c| c.component == component && c.kind == kind);
+            ours.next().filter(|_| has(far)).map(|c| c.address)
         };
-        let sockets = [of(1), of(2)];
+        let sockets = [of(1, IceKind::Host), of(2, IceKind::Host)];
+        let relayed = [of(1, IceKind::Relayed), of(2, IceKind::Relayed)];
         let mut tie_breaker = [0; 8];
         getrandom::fill(&mut tie_breaker).map_err(io::Error::other)?;
         let config = Config {
@@ -104,10 +154,12 @@ impl Route {
             credentials: credentials(ours),
             tie_breaker: u64::from_ne_bytes(tie_breaker),
             candidates: candidates(ours)
-                .filter(|c| sockets.contains(&Some(c.address)))
+                .filter(|c| [sockets, relayed].concat().contains(&Some(c.address)))
                 .collect(),
             transactions: Box::new(crate::stun::random_transaction),
         };
+        let addresses = far.candidates.iter().map(|c| (c.component, c.address));
+        let addresses = addresses.collect();
         let far = Remote {
             credentials: credentials(far),
             candidates: candidates(far).collect(),
@@ -116,30 +168,55 @@ impl Route {
         Ok(Route {
             agent: Agent::new(config, far, Instant::now()),
             ours: sockets,
+            relayed,
+            far: addresses,
         })
     }
 
-    /// Take a STUN message that came from `from` on the socket of `component`.
-    pub(crate) fn receive(&mut self, component: u8, from: SocketAddr, datagram: &[u8]) {
-        if let Some(Some(base)) = self.ours.get(usize::from(component) - 1) {
+    /// Take a STUN message that came from `from` to `component`, through the relay when `relayed`.
+    pub(crate) fn receive(
+        &mut self,
+        component: u8,
+        relayed: bool,
+        from: SocketAddr,
+        datagram: &[u8],
+    ) {
+        let bases = if relayed { &self.relayed } else { &self.ours };
+        if let Some(Some(base)) = bases.get(usize::from(component) - 1) {
             self.agent.receive(*base, from, datagram, Instant::now());
         }
     }
 
-    /// The next message to send now: the component whose socket it goes out of, where to, and it.
-    pub(crate) fn next(&mut self) -> Option<(u8, SocketAddr, Vec<u8>)> {
+    /// The next message to send now: the component whose socket it goes out of, which way, and it.
+    pub(crate) fn next(&mut self) -> Option<(u8, Way, Vec<u8>)> {
         match self.agent.poll(Instant::now()) {
             AgentStep::Send { from, to, datagram } => {
-                let component = if self.ours[1] == Some(from) { 2 } else { 1 };
-                Some((component, to, datagram))
+                let relayed = self.relayed.contains(&Some(from));
+                let second = [self.ours[1], self.relayed[1]].contains(&Some(from));
+                let component = if second { 2 } else { 1 };
+                Some((component, Way { to, relayed }, datagram))
             }
             AgentStep::Wait(_) => None,
         }
     }
 
     /// Where the media of `component` goes, once that is known.
-    pub(crate) fn to(&self, component: u8) -> Option<SocketAddr> {
-        Some(self.agent.selected(component)?.remote)
+    pub(crate) fn to(&self, component: u8) -> Option<Way> {
+        let pair = self.agent.selected(component)?;
+        Some(Way {
+            to: pair.remote,
+            relayed: self.relayed.contains(&Some(pair.base)),
+        })
+    }
+
+    /// Whether RTCP may have a port of its own.
+    pub(crate) fn has_rtcp(&self) -> bool {
+        self.ours[1].is_some() || self.relayed[1].is_some()
+    }
+
+    /// Where the far end may be, by component.
+    pub(crate) fn far(&self) -> &[(u8, SocketAddr)] {
+        &self.far
     }
 
     /// Whether every pair has been tried in vain.

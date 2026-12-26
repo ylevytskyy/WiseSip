@@ -75,3 +75,10 @@ path = "fuzz_targets/stun_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "turn"
+path = "fuzz_targets/turn.rs"
+test = false
+doc = false
+bench = false
