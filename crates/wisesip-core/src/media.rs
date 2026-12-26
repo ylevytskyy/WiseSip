@@ -3,8 +3,9 @@
 
 use crate::client::Ids;
 use crate::gate::{OwnedGate, SendGate};
-use crate::gather::{Act, Keeper, Kept, Way};
+use crate::gather::{Act, Keeper, Kept, Out, Way};
 use crate::ice::{IcePair, Route, is_stun};
+use crate::line::Came;
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use crate::state::CallId;
@@ -1017,6 +1018,17 @@ impl Run {
         }
     }
 
+    /// Take what came over the connection to a relay.
+    async fn came(&mut self, came: Came) {
+        match self.kept.take(came) {
+            Some((component, from, data)) => self.take(component, true, &data, from).await,
+            None => {
+                self.keep().await;
+                self.flow();
+            }
+        }
+    }
+
     /// Take what `from` sent to `component`, through the relay when `relayed`.
     async fn take(&mut self, component: u8, relayed: bool, datagram: &[u8], from: SocketAddr) {
         if self.session.relay_only && !relayed {
@@ -1085,7 +1097,8 @@ impl Run {
                     self.kept.frame(1, way, packet)
                 });
                 match made {
-                    Some((to, packet)) => self.session.rtp.try_send_to(packet, *to),
+                    Some(Out::Datagram(to, packet)) => self.session.rtp.try_send_to(packet, *to),
+                    Some(Out::Taken) => Ok(0),
                     None => Err(io::Error::other("no keys for the packet, or no way")),
                 }
             });
@@ -1165,6 +1178,12 @@ impl Run {
                         };
                         self.arrived(1, &rtp[..n], from).await;
                     }
+                    for _ in 0..READS_PER_TICK {
+                        let Ok(came) = self.kept.came.try_recv() else {
+                            break;
+                        };
+                        self.came(came).await;
+                    }
                     self.look_for_a_way().await;
                     self.keep().await;
                     self.handshake(None).await;
@@ -1179,7 +1198,8 @@ impl Run {
                     let report = self.stream.poll_rtcp(now);
                     if let Some((component, way)) = self.rtcp_to()
                         && let Some(report) = report.and_then(|r| self.protection.seal_rtcp(r))
-                        && let Some((to, report)) = self.kept.frame(component, way, report)
+                        && let Some(Out::Datagram(to, report)) =
+                            self.kept.frame(component, way, report)
                     {
                         let _ = self.socket(component).send_to(&report, to).await;
                     }
@@ -1190,6 +1210,7 @@ impl Run {
                 Ok((n, from)) = self.session.rtcp.recv_from(&mut rtcp) => {
                     self.arrived(2, &rtcp[..n], from).await;
                 }
+                Some(came) = self.kept.came.recv() => self.came(came).await,
             }
         }
         tokio::spawn(self.kept.leave(self.session.sockets()));

@@ -30,6 +30,17 @@ impl Default for Timing {
     }
 }
 
+impl Timing {
+    /// Over a stream, which loses nothing: once, with as long for the answer (section 6.2.2).
+    pub const fn reliable() -> Timing {
+        Timing {
+            first_wait: Duration::from_millis(500),
+            requests: 1,
+            last_wait: 79,
+        }
+    }
+}
+
 /// What to do now.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step<'a> {

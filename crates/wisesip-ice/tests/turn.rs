@@ -527,3 +527,42 @@ fn turn_asks_for_few_permissions_however_many_peers_there_are() {
     turn.permit("2001:db8::1".parse().unwrap(), now);
     assert_eq!(sent(&mut turn, now).len(), 0);
 }
+
+/// A connection loses nothing: a request goes out once, and the server has as long for its answer.
+#[test]
+fn turn_sends_nothing_twice_on_a_connection() {
+    let start = Instant::now();
+    let config = TurnConfig {
+        timing: Timing::reliable(),
+        ..config()
+    };
+    let mut turn = Turn::new(config, start);
+    one(&mut turn, start);
+    let TurnStep::Wait(Some(end)) = turn.poll(start) else {
+        panic!("it does not wait for the answer");
+    };
+    assert_eq!(end - start, Duration::from_millis(39_500));
+    assert_eq!(turn.poll(end), TurnStep::Wait(None));
+    assert_eq!(*turn.state(), TurnState::Failed(TurnError::NoAnswer));
+}
+
+/// The connection to the server has ended, and with it the relay.
+#[test]
+fn turn_loses_the_relay_with_the_connection() {
+    let start = Instant::now();
+    let why = || "gone".to_string();
+    let mut turn = lasting(600, start);
+    turn.permit(peer().ip(), start);
+    turn.lose(why());
+    assert_eq!(*turn.state(), TurnState::Failed(TurnError::Lost(why())));
+    assert_eq!(turn.poll(start + SECOND * 700), TurnStep::Wait(None));
+    assert_eq!(turn.wrap(peer(), b"audio"), None);
+
+    // One that is given back needs nothing more, and one that is over stays as it was.
+    let mut turn = lasting(600, start);
+    turn.release(start);
+    turn.lose(why());
+    assert_eq!(*turn.state(), TurnState::Released);
+    turn.lose(why());
+    assert_eq!(*turn.state(), TurnState::Released);
+}

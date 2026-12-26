@@ -77,6 +77,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "turn_stream"
+path = "fuzz_targets/turn_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "turn"
 path = "fuzz_targets/turn.rs"
 test = false

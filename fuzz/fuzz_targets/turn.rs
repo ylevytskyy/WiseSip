@@ -53,6 +53,7 @@ fn run(data: &[u8]) {
                 let _ = turn.wrap(peer, &rest[..length]);
             }
             5 if how % 16 == 0 => turn.release(now),
+            5 if how % 16 == 1 => turn.lose("closed".into()),
             6 => answer = Some(rest[..length].to_vec()),
             7 => {
                 let mut framed = vec![0x40, how % 4, 0, length as u8];

@@ -14,6 +14,10 @@
 #     relay-only       with open routers and `--ice relay`: no address of the clients in the SDP and no media past the relay,
 #                      between the two and with an extension without ICE
 #     relay-long       relay-udp for 11 minutes, longer than an allocation, a permission and a channel last by themselves
+#     relay-tcp        behind a router that passes no UDP at all: a call to Asterisk through the TURN server, reached over TCP.
+#                      The connection is held up for 1 s in the middle, and 2 s later the sound is as late as before
+#     relay-tls        the same over TLS, held up for 2.5 s, and with `--ice relay` a call to an extension without ICE
+#     relay-tls-badcert  the same with a certificate that the client does not trust: the server is told and asked nothing
 #
 # Exit 0: all passed. 1: one failed. 2: a check could not run. Logs and captures: .logs/nat/<stage>/.
 # WISESIP_NAT_CLI: a Linux CLI to test instead of building one, as a path under the repository.
@@ -24,10 +28,10 @@ source scripts/lib/nat-rig.sh
 source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -170,10 +174,10 @@ stage_ice_direct() {
   (( $(python3 -I scripts/lib/tone-share.py "$LOG_DIR/listener.wav" 440) >= 90 )) || fail "the listener did not hear the caller"
 }
 
-# record <container> <name>: everything UDP in its network, on every interface, until `recorded <name>`.
+# record <container> <name> [tcp]: everything UDP, or TCP, in its network, on every interface, until `recorded <name>`.
 record() {
   docker run -d --rm --init --cap-add NET_ADMIN --network "container:$NAT-$1" --name "$NAT-$2" \
-    -v "$PWD/$LOG_DIR:/logs" "$NAT_IMAGE" tcpdump -i any -U -s 0 -w "/logs/$2.pcap" udp >/dev/null
+    -v "$PWD/$LOG_DIR:/logs" "$NAT_IMAGE" tcpdump -i any -U -s 0 -w "/logs/$2.pcap" "${3:-udp}" >/dev/null
   docker logs -f "$NAT-$2" >"$LOG_DIR/$2-tcpdump.log" 2>&1 &
   wait_for "$LOG_DIR/$2-tcpdump.log" "listening on" "the capture did not start"
 }
@@ -305,7 +309,7 @@ relay_released() {
   while :; do
     docker logs "$NAT-server" 2>&1 | tail -n +"$(( $1 + 1 ))" >"$log"
     made="$(grep -c 'allocation new, ' "$log" || true)"
-    back="$(grep -cE 'allocation refreshed, .* lifetime=0 ' "$log" || true)"
+    back="$(grep -cE 'allocation refreshed, .* lifetime=0[ ,]' "$log" || true)"
     (( made == 0 || back < made )) || break
     (( ticks++ < 30 )) || fail "of $made allocations $back were given back"
     sleep 0.1
@@ -367,6 +371,103 @@ stage_relay_plain() {
   relay_released "$before"
 }
 
+# How the client reaches the TURN server in a network without UDP: over UDP, which gets nowhere, and over TCP or TLS.
+stream_options() {  # <tcp|tls|badcert>
+  local ca=ca.crt
+  ICE_OPTIONS=(--ice on --turn "$SERVER_IP" --turn-user "$TURN_USER" --turn-password "$TURN_PASSWORD")
+  [[ "${WISESIP_NAT_BREAK:-}" != udp-only ]] || return 0
+  [[ "$1" != badcert ]] || ca=other.crt
+  case "$1" in
+    tcp) ICE_OPTIONS+=(--turn-tcp "$SERVER_IP") ;;
+    tls|badcert) ICE_OPTIONS+=(--turn-tls "$TURN_NAME" --ca-file "/work/$TURN_TLS/$ca") ;;
+  esac
+}
+
+# stream_call <seconds>: the client calls the PBX's echo with $ICE_OPTIONS, over TCP, and sends a sound that tells its time.
+stream_call() {
+  docker exec "$NAT-client" "$LINUX_BIN" call 9001 --user 1251 --password test1251 --domain "$PBX_IP" --transport tcp --port 5070 \
+    "${ICE_OPTIONS[@]}" --duration "$1" --audio-source "file:/work/$LOG_DIR/chirp.wav" \
+    --audio-sink "file:/work/$LOG_DIR/9001.wav" >"$LOG_DIR/9001.out" 2>&1
+}
+
+without_udp() {  # the router says that UDP was tried, and that none of it came out
+  local dropped passed
+  { read -r dropped; read -r passed; } < <(no_udp counts)
+  echo "  the router dropped $dropped UDP packets and passed $passed"
+  (( passed == 0 )) || fail "UDP still passes: $passed packets left the router"
+  (( dropped > 0 )) || setup_error "the client never tried UDP"
+}
+
+# TCP tries again 0.2, 0.6, 1.4, 3 and 6.2 s after the connection stopped, so the sound is back at one of these times. A playout
+# that starts anew with each packet more than a second away is left with what is over of whole seconds: next to nothing of
+# the 3 s after a stall of 2.5, and 0.4 s of the 1.4 after a stall of one.
+stage_stream() {  # <tcp|tls>
+  local before calling said verdict=0 seconds=18 stall=1 port=3478
+  [[ "$1" == tcp ]] || { port=5349; stall=2.5; }
+  before="$(server_lines)"
+  stream_options "$1"
+  python3 -I scripts/lib/chirp.py make "$LOG_DIR/chirp.wav" 30
+  record router capture2 tcp
+  no_udp on
+  stream_call "$seconds" & calling=$!
+  wait_for "$LOG_DIR/9001.out" "^ANSWERED" "the call was not answered"
+  sleep 6
+  docker exec "$NAT-router" sh -ec "
+    for way in --dport --sport; do iptables -I FORWARD -p tcp \$way $port -j DROP; done
+    sleep $stall
+    iptables -nvxL FORWARD 1; iptables -nvxL FORWARD 2
+    for way in --dport --sport; do iptables -D FORWARD -p tcp \$way $port -j DROP; done" >"$LOG_DIR/stall.txt"
+  wait "$calling" || fail "the call: $(tail -n 1 "$LOG_DIR/9001.out")"
+  recorded capture2
+  without_udp
+  said="$(python3 -I scripts/lib/chirp.py delay "$LOG_DIR/9001.wav" "$stall")" || verdict=$?
+  echo "  the echo: $said"
+  (( verdict == 0 )) || fail "no audio both ways, or it stays late: $said"
+  relay_released "$before"
+  [[ "$1" != tls ]] || stage_stream_plain
+  no_udp off
+}
+
+# With `--ice relay` the same way leads to an extension without ICE.
+stage_stream_plain() {
+  local before
+  before="$(server_lines)"
+  ICE_OPTIONS+=(--ice relay)
+  docker exec "$NAT-client" "$LINUX_BIN" call 9001 --user 1001 --password test1001 --domain "$PBX_IP" --transport tcp --port 5070 \
+    "${ICE_OPTIONS[@]:2}" --duration 8 --audio-source tone:440 --audio-sink "file:/work/$LOG_DIR/plain.wav" \
+    >"$LOG_DIR/plain.out" 2>&1 || fail "the call without ICE: $(tail -n 1 "$LOG_DIR/plain.out")"
+  heard "$LOG_DIR/plain.wav" 440 "the echo of an extension without ICE" || fail "the caller does not hear the echo"
+  relay_released "$before"
+}
+
+stage_stream_badcert() {
+  local before met said ticks=0 log="$LOG_DIR/coturn.log"
+  before="$(server_lines)"
+  stream_options badcert
+  python3 -I scripts/lib/chirp.py make "$LOG_DIR/chirp.wav" 30
+  record router capture2 tcp
+  no_udp on
+  stream_call 5 || fail "the call: $(tail -n 1 "$LOG_DIR/9001.out")"
+  recorded capture2
+  without_udp
+  no_udp off
+  # At the end of each connection the server's log says who it was for, and how many packets came inside TLS (`rp`).
+  while :; do
+    docker logs "$NAT-server" 2>&1 | tail -n +"$(( before + 1 ))" >"$log"
+    met="$(grep -c "tcp or tls connected to: $ROUTER_OUT:" "$log" || true)"
+    said="$(grep -c 'INFO usage: ' "$log" || true)"
+    (( met == 0 || said < met )) || break
+    (( ticks++ < 30 )) || setup_error "the server's log has $met connections of the client and the end of $said"
+    sleep 0.1
+  done
+  ! grep -q "$TURN_USER" "$log" || fail "the server without a certificate to trust was told the user's name"
+  [[ "$(grep -c 'INFO usage: .*username=<>, rp=0, rb=0, ' "$log" || true)" == "$said" ]] \
+    || fail "the server without a certificate to trust was asked"
+  ! grep -q 'allocation new' "$log" || fail "the server without a certificate to trust gave a relay"
+  grep -q ' rtp_sent=0 rtp_received=0 ' "$LOG_DIR/9001.out" || fail "there was audio: $(tail -n 1 "$LOG_DIR/9001.out")"
+  echo "  the server's log: $met connections, and not a word on them"
+}
+
 for STAGE in "$@"; do
   LOG_DIR="$LOGS/$STAGE${WISESIP_NAT_BREAK:+-$WISESIP_NAT_BREAK}"
   rm -rf "$LOG_DIR"
@@ -420,6 +521,14 @@ for STAGE in "$@"; do
       servers_only on
       stage_relay any 660
       servers_only off
+      echo "PASS $STAGE" ;;
+    relay-tcp|relay-tls)
+      rig routers
+      stage_stream "${STAGE#relay-}"
+      echo "PASS $STAGE" ;;
+    relay-tls-badcert)
+      rig routers
+      stage_stream_badcert
       echo "PASS $STAGE" ;;
   esac
 done

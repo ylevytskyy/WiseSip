@@ -2,10 +2,11 @@
 
 use crate::driver::{Driver, TxError};
 use crate::dtls::DtlsProvider;
-use crate::gather::{Gathering, IceServers, TurnServer, gather};
+use crate::gather::{Gathering, IceServers, TurnServer, TurnTls, gather};
 use crate::ice::Ice;
 use crate::media::MediaSession;
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
+use crate::tls::TlsProvider;
 use crate::video::{VideoOptions, VideoSession};
 use std::{
     collections::hash_map::RandomState,
@@ -174,6 +175,7 @@ pub struct Client {
     pub(crate) ice: Ice,
     /// Who is asked for the public address of a call's audio, and for a relay.
     servers: Mutex<IceServers>,
+    turn_tls: Option<TurnTls>,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -239,6 +241,7 @@ impl Client {
             plain_will_do: false,
             ice: Ice::Off,
             servers: Mutex::default(),
+            turn_tls: None,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -276,9 +279,16 @@ impl Client {
         self
     }
 
-    /// Have `server` pass the audio of a call on when nothing goes directly. Only with ICE.
+    /// Have `server` pass the audio of a call on when nothing goes directly. Only with ICE. Give
+    /// the same server over UDP, TCP and TLS for networks that block some of them.
     pub fn with_turn_server(self, server: TurnServer) -> Client {
-        self.locked_servers().turn = Some(server);
+        self.locked_servers().turn.push(server);
+        self
+    }
+
+    /// What connects to a TURN server over TLS. The certificate has to be for the server's host.
+    pub fn with_turn_tls(mut self, provider: Arc<dyn TlsProvider>) -> Client {
+        self.turn_tls = Some(TurnTls(provider));
         self
     }
 
@@ -316,18 +326,27 @@ impl Client {
     }
 
     /// Asks the servers for what `media`'s sockets need. `None` when nobody is to be asked. A far
-    /// end that has no ICE (`theirs`) is not told of a relay, unless there is nothing else.
+    /// end that has no ICE (`theirs`) is not told of a relay, unless there is nothing else: then a
+    /// TURN server is only asked for the public address, which it does not see over a connection.
     pub(crate) fn gather(&self, media: &MediaSession, theirs: bool) -> Option<Gathering> {
         let mut servers = self.locked_servers().clone();
         match self.ice {
             Ice::Off => return None,
-            Ice::On if !theirs && servers.stun.is_some() => servers.turn = None,
+            Ice::On if !theirs => servers
+                .turn
+                .retain(|turn| servers.stun.is_none() && turn.transport == Transport::Udp),
             Ice::On => {}
             Ice::RelayOnly => servers.stun = None,
         }
         let nobody = servers == IceServers::default();
-        (!nobody || self.ice == Ice::RelayOnly)
-            .then(|| gather(media.sockets(), servers, self.leaving()))
+        (!nobody || self.ice == Ice::RelayOnly).then(|| {
+            gather(
+                media.sockets(),
+                servers,
+                self.turn_tls.clone(),
+                self.leaving(),
+            )
+        })
     }
 
     /// Encrypt the media of every call as `encryption` says, with SRTP from `srtp` and keys of its

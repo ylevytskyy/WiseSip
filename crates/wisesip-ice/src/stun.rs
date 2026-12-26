@@ -6,8 +6,8 @@ use std::{
 };
 use wisesip_crypto::{hmac_sha1, md5};
 
-const COOKIE: [u8; 4] = 0x2112_a442u32.to_be_bytes();
-const HEADER: usize = 20;
+pub(crate) const COOKIE: [u8; 4] = 0x2112_a442u32.to_be_bytes();
+pub(crate) const HEADER: usize = 20;
 /// An attribute's type and length.
 const ATTRIBUTE_HEADER: usize = 4;
 const INTEGRITY: usize = 20;

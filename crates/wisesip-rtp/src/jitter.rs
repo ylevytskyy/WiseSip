@@ -3,7 +3,10 @@
 //!
 //! When packets keep coming late (the network's delay has grown for good, or the sender's clock is slower than ours), playout
 //! pauses once for as long as they are late plus the depth, and goes on from there. Without that every later packet would
-//! be too late, and the stream silent, until it restarts. A burst after one stall is not that: it does not add to the delay.
+//! be too late, and the stream silent, until it restarts. What comes after one stall is not that: it does not add to the
+//! delay, however long the stall was, as long as it catches up (a stream loses nothing: everything comes, late).
+//! When playout starts anew with a packet that was late, or is more than a second behind the newest one, it skips ahead every
+//! half a second by what no packet needed, as long as they come faster than it plays.
 //! Once no packet has needed the added delay for ten seconds, playout skips ahead and is as close as before.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -16,6 +19,13 @@ const LATE_WINDOW: i64 = 50;
 /// When every packet of this many played frames (ten seconds, counted block by block) came earlier than it had to, the added
 /// delay is taken back: ten to twenty seconds after the network became steady.
 const STEADY_WINDOW: i64 = 500;
+/// The same after a stall: half a second, until so many in a row had nothing to take back.
+const CATCH_UP_WINDOW: i64 = 25;
+const CATCH_UP_WINDOWS: u8 = 2;
+/// No packet waits that is so many frames (a minute) ahead of playout.
+const MOST_AHEAD: i64 = 3000;
+/// The added delay of a stream that is behind: not known, so all that no packet needs can go.
+const ANY_DELAY: i64 = 1 << 32;
 
 /// What became of a pushed packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +56,7 @@ struct Stream {
     play_from: Instant,
     /// The frame the next tick plays.
     next: i64,
-    /// The highest frame number pushed: the sender's next packet is the one after it.
+    /// The highest frame number pushed: the sender's next packet is the one after it, even when that was due long ago.
     highest: i64,
     /// The last ticks before which a packet came late: the frame that was next, and by how many frames the packet missed its
     /// place. One entry a tick, so that a burst counts once.
@@ -60,11 +70,14 @@ struct Stream {
     /// The frame the current `STEADY_WINDOW` began at, and the least a packet came ahead of playout in it (below 0: late).
     steady_from: i64,
     least_ahead: Option<i64>,
+    /// Playout is behind, and packets may come faster than they are played: for so many `CATCH_UP_WINDOW`s more it skips after
+    /// each what no packet needed.
+    catching_up: u8,
 }
 
 impl Stream {
-    /// A stream whose frame 0 has this timestamp and plays at `play_from`.
-    fn new(first_timestamp: u32, play_from: Instant) -> Self {
+    /// A stream whose frame 0 has this timestamp and plays at `play_from`. `behind`: that frame was late.
+    fn new(first_timestamp: u32, play_from: Instant, behind: bool) -> Self {
         Stream {
             first_timestamp,
             play_from,
@@ -73,9 +86,10 @@ impl Stream {
             late: VecDeque::new(),
             pause: 0,
             played: 0,
-            added: 0,
+            added: if behind { ANY_DELAY } else { 0 },
             steady_from: 0,
             least_ahead: None,
+            catching_up: if behind { CATCH_UP_WINDOWS } else { 0 },
         }
     }
 
@@ -85,14 +99,27 @@ impl Stream {
         (0..64).contains(&back) && self.played >> back & 1 == 1
     }
 
-    /// How many frames playout can skip: the added delay, as far as no packet of the last `STEADY_WINDOW` needed it.
+    /// How many frames playout can skip: the added delay, as far as no packet of the last window needed it.
     fn take_spare(&mut self, depth_frames: i64) -> i64 {
-        if self.next - self.steady_from < STEADY_WINDOW {
+        let window = match self.catching_up {
+            0 => STEADY_WINDOW,
+            _ => CATCH_UP_WINDOW,
+        };
+        if self.next - self.steady_from < window {
             return 0;
         }
-        let spare = self.least_ahead.take().map_or(0, |a| a - depth_frames);
         self.steady_from = self.next;
-        spare.clamp(0, self.added)
+        let Some(least) = self.least_ahead.take() else {
+            // Nothing came, and that says nothing about what is needed.
+            return 0;
+        };
+        let spare = (least - depth_frames).clamp(0, self.added);
+        self.catching_up = match (self.catching_up, spare) {
+            (0, _) => 0,
+            (left, 0) => left - 1,
+            _ => CATCH_UP_WINDOWS,
+        };
+        spare
     }
 
     /// A packet came `by` frames after its place was played. When that goes on, playout pauses until packets that are as late
@@ -114,6 +141,15 @@ impl Stream {
             self.late.pop_front();
         }
         if self.late.len() >= LATE_TICKS {
+            // Packets that waited somewhere, and now come faster than they are played. When they catch up before the pause
+            // would be over, it would only add to the silence.
+            if let (Some((from, first)), Some((to, last))) = (self.late.front(), self.late.back())
+                && first > last
+                && last * (to - from) <= (last + depth_frames) * (first - last)
+            {
+                self.late.pop_front();
+                return;
+            }
             let least = self.late.iter().map(|(_, by)| *by).min().unwrap_or(0);
             self.pause = least + depth_frames;
             self.added += self.pause;
@@ -170,7 +206,8 @@ impl JitterBuffer {
     /// Like `push`, with the packet's marker bit. A marker bit starts a talk spurt, after
     /// which the sender may have been silent for any time: the stream restarts with this
     /// packet, whatever its timestamp, unless the packet only continues the stream (the
-    /// timestamp after the highest one, not yet played) or repeats a queued one.
+    /// timestamp after the highest one, not yet played) or repeats a queued one. So it does with
+    /// a packet more than a second away both from the one to play next and from the newest one.
     pub fn push_marked(
         &mut self,
         _sequence: u16,
@@ -179,25 +216,29 @@ impl JitterBuffer {
         payload: Vec<u8>,
         now: Instant,
     ) -> PushOutcome {
+        // Whether playout has to catch up when it restarts with this packet.
+        let mut behind = false;
         let frame = self.stream.as_ref().and_then(|s| {
             // The signed difference survives the timestamp wrapping.
             let units = i64::from(rtp_timestamp.wrapping_sub(s.first_timestamp) as i32);
             let frame = units.div_euclid(self.frame_units);
-            let expected = s.next * self.frame_units;
+            let far = |from: i64| (units - from * self.frame_units).abs() > self.restart_units;
             let continues =
                 frame >= s.next && (frame == s.highest + 1 || self.queue.contains_key(&frame));
-            let kept = (!marker || continues) && (units - expected).abs() <= self.restart_units;
-            kept.then_some((frame, s.next))
+            // After a stall the newest packet can be far ahead of playout, and this one is close to it.
+            let follows = (s.next..s.next + MOST_AHEAD).contains(&frame) && !far(s.highest);
+            let kept = (!marker || continues) && (!far(s.next) || follows);
+            behind = frame < s.next || s.catching_up > 0;
+            kept.then_some((frame, s.next, far(s.next)))
         });
-        let Some((frame, next)) = frame else {
-            // The first packet, a marked one, or one from far away: (re)start the stream with it.
-            self.queue.clear();
-            self.queue.insert(0, (payload, now));
-            self.stream = Some(Stream::new(rtp_timestamp, now + self.depth));
+        let Some((frame, next, far)) = frame else {
+            // The first packet, a marked one, or one from far away.
+            self.restart(rtp_timestamp, payload, now, behind);
             return PushOutcome::Queued;
         };
         if frame < next {
             if let Some(stream) = self.stream.as_mut().filter(|s| !s.had(frame)) {
+                stream.highest = stream.highest.max(frame);
                 stream.came_late(next - frame, self.depth_frames);
                 if (1..=64).contains(&(next - frame)) {
                     stream.played |= 1 << (next - 1 - frame);
@@ -211,12 +252,22 @@ impl JitterBuffer {
         self.queue.insert(frame, (payload, now));
         if let Some(stream) = &mut self.stream {
             stream.highest = stream.highest.max(frame);
+            if far {
+                (stream.added, stream.catching_up) = (ANY_DELAY, CATCH_UP_WINDOWS);
+            }
             let ahead = frame - next;
-            if stream.pause == 0 {
+            if stream.pause == 0 && now >= stream.play_from {
                 stream.least_ahead = Some(stream.least_ahead.map_or(ahead, |a| a.min(ahead)));
             }
         }
         PushOutcome::Queued
+    }
+
+    /// (Re)start the stream with this packet. `behind`: it may have waited, and those that follow have not.
+    fn restart(&mut self, rtp_timestamp: u32, payload: Vec<u8>, now: Instant, behind: bool) {
+        self.queue.clear();
+        self.queue.insert(0, (payload, now));
+        self.stream = Some(Stream::new(rtp_timestamp, now + self.depth, behind));
     }
 
     /// One playout tick: the next frame in order. Call it once per frame duration.

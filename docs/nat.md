@@ -5,13 +5,14 @@ Back to the [README](../README.md).
 A phone behind a router has a private address, which the other side cannot send media to. WiseSip is getting its own STUN, TURN and
 ICE for this. **The work is under way:** what there is today is in the Core and the `wisesip` CLI only. It takes audio calls through
 a router that keeps one public port for a phone's socket; it has been tested with Linux routers only. Where nothing goes directly,
-such as behind a router that gives a phone another public port for every destination, the audio can go through a TURN server.
+such as behind a router that gives a phone another public port for every destination, or in a network that blocks UDP, the audio can go
+through a TURN server.
 
 | | Today |
 | --- | --- |
 | STUN | `wisesip stun` asks a server for the public address. With `--stun <server>` a call offers that address |
 | ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default. Audio only, with the phone's own address and the public one |
-| TURN (a relay) | `--turn <server>` for the same calls, over UDP. A network that blocks UDP still blocks the call. `--ice relay` sends all audio that way |
+| TURN (a relay) | `--turn <server>` for the same calls, over UDP; `--turn-tcp` and `--turn-tls` for networks that block UDP. `--ice relay` sends all audio that way |
 | C ABI and the SDKs | No setting yet: their calls go without ICE |
 
 Without these, a call from behind a router needs a server that sends media back to where it came from, as Asterisk does with
@@ -56,17 +57,46 @@ pair that they agree on. The CLI then prints `ICE local=<address> remote=<addres
 wisesip call 1003 --ice on --stun stun.example.com --turn turn.example.com --turn-user anna --turn-password <password> ...
 ```
 
-- **The server** is `host` or `host:port` (3478 when the port is left out) and speaks TURN over UDP with a long-term user name and
-  password, as coturn does with `lt-cred-mech`. Tested with coturn 4.18. Without `--stun` it tells the phone its public address too.
+- **The server** is `host` or `host:port` (3478 when the port is left out) and speaks TURN with a long-term user name and password, as
+  coturn does with `lt-cred-mech`. Tested with coturn 4.18. Without `--stun` it tells the phone its public address too, over UDP.
 - **The relay is the last choice.** ICE takes it when no direct pair works. A direct pair that is slow to answer can lose to it.
 - **A relay costs its owner traffic**, so a phone asks for one only when a call begins, and gives it back when the call is over or
   is refused, or when the far end has no ICE. It is held, without media, for the length of a call that goes directly. A far end
   without ICE is told to send to the public address, or to the phone's own, not to the relay's; the offer of a call that goes out
   still lists the relay for ICE.
 - **It lasts as long as the call:** the phone renews its hold on the relay before the server's limits end it.
-- **No relay in time, or a wrong password:** after a second at most the call goes on without one, and a warning in the log says why.
+- **No relay in time, or a wrong password:** after a second at most the call goes on without one, and a warning in the Core's log says why.
+  The CLI does not show that log.
 - **Another password while the phone runs:** in the Core, `Client::set_ice_servers` and `PhoneHandle::set_ice_servers` replace the servers
   for the calls that come after.
+
+### Where UDP is blocked
+
+Some offices and hotels let no UDP out. Name the same server for TCP, TLS or both as well, with the same user name and password:
+
+```bash
+wisesip call 1003 --transport tls --ice on --turn turn.example.com --turn-tls turn.example.com --turn-user anna \
+  --turn-password <password> ...
+```
+
+- **`--turn-tcp <server>`** uses port 3478 and **`--turn-tls <server>`** port 5349 when the port is left out. A network
+  that lets only web traffic out needs a server on port 443: `--turn-tls <host>:443`.
+- **UDP comes first.** The phone connects over TCP and TLS only when no TURN server has answered over UDP within 0.2 s, or when none is
+  given, and takes the first relay that it gets. Without an answer over UDP the call begins 0.2 s later, and the time to connect. With
+  a `--stun` server too, which cannot answer there either, it begins a second later.
+- **SIP needs TCP or TLS too** there: `--transport tcp` or `--transport tls`.
+- **A far end without ICE needs `--ice relay`.** With `--ice on` it is told to send to the phone itself, which such a network blocks.
+- **The certificate** of the TURN server has to be for the host in `--turn-tls`, from an authority that the operating system trusts or
+  that is in `--ca-file`. Otherwise the phone closes the connection before it names its user, and goes on without that server.
+- **When the connection stalls,** audio that has waited for 0.2 s is not sent any more, but what the system already holds, up to about
+  three seconds, still reaches the far end late. Of what reaches the phone late it plays half a second or so, throws the rest away
+  and is in time again: in our live check within two seconds after a stall of 2.5 s. When the stall was shorter, up to about a
+  second, and what has waited then comes slowly, less than twice as fast as it plays, that can take up to 22 seconds.
+- **When the connection is lost** during the call, the relay is lost with it. A call that goes directly goes on; one that needed the
+  relay is silent, and ends after 30 s without audio.
+
+An app gives the Core each way as a `TurnServer` of its own, with a `transport`, and what makes TLS connections with
+`Client::with_turn_tls`.
 
 ### Relay only
 
@@ -126,6 +156,9 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 | `relay-udp` | The routers pass UDP to the servers only: the audio of the two clients goes through coturn, and the relays are given back |
 | `relay-only` | With `--ice relay` and open routers: no address of the clients in the descriptions and reports, no audio past the relay, and sound with an extension without ICE |
 | `relay-long` | `relay-udp` for 11 minutes, longer than a relay lasts by itself |
+| `relay-tcp` | The router passes no UDP: a call to Asterisk has sound both ways through coturn over TCP, and is in time again 2 s after its connection stalled for a second |
+| `relay-tls` | The same over TLS with a stall of 2.5 s, and with `--ice relay` sound with an extension without ICE |
+| `relay-tls-badcert` | A TURN server whose certificate the client does not trust gets no message and no user name |
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
-`crates/wisesip-core/src/ice.rs` and `crates/wisesip-core/src/gather.rs`.
+`crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs` and `crates/wisesip-core/src/line.rs`.

@@ -40,8 +40,8 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 - **Voice:** G.711, DTMF (RFC 4733 telephone events), mute, hold and resume, call statistics.
 - **Encrypted media:** SRTP for audio and video, with keys from SDES or DTLS, over TLS signalling; off, optional or
   required for each account ([details](docs/srtp.md)).
-- **NAT traversal, in progress:** our own STUN, ICE and TURN client (over UDP) for audio calls without DTLS, in the CLI only and
-  off by default ([details](docs/nat.md)).
+- **NAT traversal, in progress:** our own STUN, ICE and TURN client (over UDP, TCP and TLS) for audio calls without DTLS, in
+  the CLI only and off by default ([details](docs/nat.md)).
 - **Chat:** text over SIP MESSAGE, with optional end-to-end encryption (Olm), in the Swift, Kotlin and Expo SDKs
   ([ADR 0010](docs/adr/0010-sip-messaging-and-e2e.md)).
 - **Several accounts at once:** one `Phone` per account under an `Accounts` type, call waiting, and a Core audio
@@ -209,8 +209,8 @@ are in [conformance/](conformance/README.md) (its chat scenarios run on Swift an
 
 Planned for v1:
 
-- **NAT traversal** (under way, [what works today](docs/nat.md)): TURN over TCP and TLS, ICE for video and
-  DTLS calls, and the settings in every SDK.
+- **NAT traversal** (under way, [what works today](docs/nat.md)): ICE for video and DTLS calls, network changes during
+  a call, and the settings in every SDK.
 - **More codecs:** Opus; VP8 and H.265 later; hardware codecs (VideoToolbox, MediaCodec, Media Foundation, VA-API).
 - **Call transfer:** blind and attended (REFER).
 - **More platforms:** a Web SDK (wasm Core for signalling, browser WebRTC for media, [ADR 0003](docs/adr/0003-web-uses-browser-webrtc.md)),

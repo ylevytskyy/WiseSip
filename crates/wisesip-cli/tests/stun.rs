@@ -108,3 +108,29 @@ fn a_turn_server_needs_ice_and_an_account() {
     let said = refused_call(&[&["--ice", "on"][..], &account].concat());
     assert!(!said.contains("secret-word"), "{said}");
 }
+
+/// Over TCP and TLS the same holds, and a TLS server is only asked when there is something to trust.
+#[test]
+fn a_turn_server_over_a_connection_has_the_same_rules() {
+    let account = ["--turn-user", "anna", "--turn-password", "secret-word"];
+    for option in ["--turn-tcp", "--turn-tls"] {
+        let said = refused_call(&[&[option, "127.0.0.1"][..], &account].concat());
+        let wanted = format!("{option} needs --ice on or --ice relay");
+        assert!(said.contains(&wanted), "{said}");
+        let said = refused_call(&["--ice", "on", option, "127.0.0.1"]);
+        assert!(said.contains("--turn-user"), "{said}");
+        let said = refused_call(&[&["--ice", "on", option, "host:0"][..], &account].concat());
+        assert!(said.contains("not host or host:port"), "{said}");
+    }
+    let tls = [
+        "--ice",
+        "on",
+        "--turn-tls",
+        "127.0.0.1",
+        "--ca-file",
+        "/nowhere.pem",
+    ];
+    let said = refused_call(&[&tls[..], &account].concat());
+    assert!(said.contains("the CA file cannot be used"), "{said}");
+    assert!(!said.contains("secret-word"), "{said}");
+}

@@ -1,4 +1,5 @@
-//! A TURN server on the loopback interface, for the user `anna` with the password `secret-word`.
+//! A TURN server on the loopback interface, for the user `anna` with the password `secret-word`:
+//! over UDP, or over TCP, which is also what a TLS provider that does nothing talks to.
 
 use super::within;
 use std::{
@@ -10,8 +11,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::UdpSocket, task::JoinHandle};
-use wisesip_core::TurnServer;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket, tcp::OwnedReadHalf},
+    sync::mpsc,
+    task::JoinHandle,
+};
+use wisesip_core::{Transport, TurnServer};
 use wisesip_ice::{
     Builder, Class, Message, TransactionId, long_term_key,
     stun::{BINDING, attr},
@@ -45,36 +51,86 @@ struct State {
     released: usize,
     /// What it passed on to a peer.
     passed: usize,
+    /// Those that were ever made, and the task of each.
+    connections: Vec<JoinHandle<()>>,
+}
+
+/// How the server reaches its clients.
+#[derive(Clone)]
+enum Door {
+    Udp(Arc<UdpSocket>),
+    Stream(mpsc::UnboundedSender<Vec<u8>>),
+}
+
+impl Door {
+    async fn send(&self, message: &[u8], to: SocketAddr) {
+        match self {
+            Door::Udp(socket) => {
+                let _ = socket.send_to(message, to).await;
+            }
+            Door::Stream(out) => {
+                let mut message = message.to_vec();
+                message.resize(message.len().next_multiple_of(4), 0);
+                let _ = out.send(message);
+            }
+        }
+    }
+}
+
+/// What the requests are answered by.
+#[derive(Clone)]
+struct Server {
+    state: Arc<Mutex<State>>,
+    lifetime: Arc<AtomicU32>,
+    delay: Arc<AtomicU32>,
 }
 
 pub struct Relay {
     pub port: u16,
+    pub transport: Transport,
     state: Arc<Mutex<State>>,
     /// Seconds that an allocation lasts.
     pub lifetime: Arc<AtomicU32>,
+    /// Milliseconds that it takes for an answer.
+    pub delay: Arc<AtomicU32>,
     task: JoinHandle<()>,
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         self.task.abort();
-        for (_, allocation) in self.state.lock().unwrap().open.drain() {
-            allocation.task.abort();
-        }
+        self.cut();
     }
 }
 
 impl Relay {
     pub async fn new() -> Relay {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let port = socket.local_addr().unwrap().port();
-        let state = Arc::<Mutex<State>>::default();
-        let lifetime = Arc::new(AtomicU32::new(600));
-        let task = tokio::spawn(serve(socket, state.clone(), lifetime.clone()));
+        Relay::over(Transport::Udp).await
+    }
+
+    pub async fn over(transport: Transport) -> Relay {
+        let server = Server {
+            state: Arc::default(),
+            lifetime: Arc::new(AtomicU32::new(600)),
+            delay: Arc::default(),
+        };
+        let (state, lifetime) = (server.state.clone(), server.lifetime.clone());
+        let delay = server.delay.clone();
+        let (port, task) = if transport == Transport::Udp {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            (port, tokio::spawn(serve(Arc::new(socket), server)))
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (port, tokio::spawn(accept(listener, server)))
+        };
         Relay {
             port,
+            transport,
             state,
             lifetime,
+            delay,
             task,
         }
     }
@@ -83,8 +139,32 @@ impl Relay {
         TurnServer {
             host: "127.0.0.1".into(),
             port: self.port,
+            transport: self.transport,
             username: "anna".into(),
             password: PASSWORD.into(),
+        }
+    }
+
+    /// How many connections there ever were.
+    pub fn connections(&self) -> usize {
+        self.state.lock().unwrap().connections.len()
+    }
+
+    /// How many of them are open.
+    pub fn open_connections(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        let open = state.connections.iter().filter(|c| !c.is_finished());
+        open.count()
+    }
+
+    /// Close every connection, and with it what it had.
+    pub fn cut(&self) {
+        let mut state = self.state.lock().unwrap();
+        for connection in &state.connections {
+            connection.abort();
+        }
+        for (_, allocation) in state.open.drain() {
+            allocation.task.abort();
         }
     }
 
@@ -133,20 +213,72 @@ fn peer_of(message: &Message) -> Option<SocketAddr> {
     message.xor_address(attr::XOR_PEER_ADDRESS)
 }
 
-async fn serve(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>, lifetime: Arc<AtomicU32>) {
-    let key = long_term_key("anna", REALM, PASSWORD);
+async fn serve(socket: Arc<UdpSocket>, server: Server) {
     let mut buf = [0u8; 4096];
     loop {
         let (n, from) = socket.recv_from(&mut buf).await.unwrap();
-        let datagram = &buf[..n];
+        server
+            .take(&buf[..n], from, &Door::Udp(socket.clone()))
+            .await;
+    }
+}
+
+async fn accept(listener: TcpListener, server: Server) {
+    loop {
+        let (stream, from) = listener.accept().await.unwrap();
+        let connection = tokio::spawn(connected(stream, from, server.clone()));
+        server.state.lock().unwrap().connections.push(connection);
+    }
+}
+
+async fn connected(stream: TcpStream, from: SocketAddr, server: Server) {
+    let (mut reader, mut writer) = stream.into_split();
+    let (out, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
+    let door = Door::Stream(out);
+    let read = async {
+        while let Some(message) = next_message(&mut reader).await {
+            server.take(&message, from, &door).await;
+        }
+    };
+    let write = async {
+        while let Some(message) = outgoing.recv().await {
+            if writer.write_all(&message).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = read => {}
+        () = write => {}
+    }
+}
+
+/// Cut by the standard, not by the code under test.
+async fn next_message(stream: &mut OwnedReadHalf) -> Option<Vec<u8>> {
+    let mut message = vec![0; 4];
+    stream.read_exact(&mut message).await.ok()?;
+    let length = usize::from(u16::from_be_bytes([message[2], message[3]]));
+    let (whole, padded) = match message[0] >> 6 {
+        1 => (4 + length, 4 + length.next_multiple_of(4)),
+        _ => (20 + length, 20 + length),
+    };
+    message.resize(padded, 0);
+    stream.read_exact(&mut message[4..]).await.ok()?;
+    message.truncate(whole);
+    Some(message)
+}
+
+impl Server {
+    async fn take(&self, datagram: &[u8], from: SocketAddr, door: &Door) {
+        let state = &self.state;
         state.lock().unwrap().datagrams += 1;
         if datagram[0] & 0xC0 == 0x40 {
             let number = u16::from_be_bytes([datagram[0], datagram[1]]);
             let length = usize::from(u16::from_be_bytes([datagram[2], datagram[3]]));
-            pass(&state, from, &datagram[4..4 + length], |peers| {
+            pass(state, from, &datagram[4..4 + length], |peers| {
                 peers.channels.get(&number).copied()
             });
-            continue;
+            return;
         }
         let message = Message::parse(datagram).unwrap();
         if message.class() == Class::Indication {
@@ -158,12 +290,29 @@ async fn serve(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>, lifetime: Arc<A
                 peer_of(&message),
                 message.attribute(attr::DATA),
             ) {
-                pass(&state, from, data, |peers| {
+                pass(state, from, data, |peers| {
                     peers.permitted.contains(&peer.ip()).then_some(peer)
                 });
             }
-            continue;
+            return;
         }
+        let delay = self.delay.load(Ordering::Relaxed);
+        if delay == 0 {
+            return self.answer(&message, from, door).await;
+        }
+        let (server, datagram, door) = (self.clone(), datagram.to_vec(), door.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay.into())).await;
+            let message = Message::parse(&datagram).unwrap();
+            server.answer(&message, from, &door).await;
+        });
+    }
+
+    async fn answer(&self, message: &Message<'_>, from: SocketAddr, door: &Door) {
+        let Server {
+            state, lifetime, ..
+        } = self;
+        let key = long_term_key("anna", REALM, PASSWORD);
         let method = message.method();
         let answer = |class| Builder::new(class, method, message.transaction());
         if message.check_integrity(&key).is_err() {
@@ -173,8 +322,8 @@ async fn serve(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>, lifetime: Arc<A
                 .attribute(attr::NONCE, b"nonce")
                 .finish(None, false)
                 .unwrap();
-            socket.send_to(&no, from).await.unwrap();
-            continue;
+            door.send(&no, from).await;
+            return;
         }
         state.lock().unwrap().asked.push(method);
         let mut yes = answer(Class::Success);
@@ -183,7 +332,7 @@ async fn serve(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>, lifetime: Arc<A
             ALLOCATE => {
                 let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
                 let peers = Arc::<Mutex<Peers>>::default();
-                let task = tokio::spawn(hear(relay.clone(), peers.clone(), socket.clone(), from));
+                let task = tokio::spawn(hear(relay.clone(), peers.clone(), door.clone(), from));
                 yes = yes
                     .xor_address(attr::XOR_RELAYED_ADDRESS, relay.local_addr().unwrap())
                     .xor_address(attr::XOR_MAPPED_ADDRESS, from)
@@ -208,7 +357,7 @@ async fn serve(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>, lifetime: Arc<A
                 yes = yes.attribute(attr::LIFETIME, &lasts);
             }
             _ => {
-                let peer = peer_of(&message).unwrap();
+                let peer = peer_of(message).unwrap();
                 let state = state.lock().unwrap();
                 if let Some(allocation) = state.open.get(&from) {
                     let mut peers = allocation.peers.lock().unwrap();
@@ -221,7 +370,7 @@ async fn serve(socket: Arc<UdpSocket>, state: Arc<Mutex<State>>, lifetime: Arc<A
             }
         }
         let yes = yes.finish(Some(&key), false).unwrap();
-        socket.send_to(&yes, from).await.unwrap();
+        door.send(&yes, from).await;
     }
 }
 
@@ -243,12 +392,7 @@ fn pass(
 }
 
 /// Give the client what comes to its relayed address from those it lets in.
-async fn hear(
-    relay: Arc<UdpSocket>,
-    peers: Arc<Mutex<Peers>>,
-    server: Arc<UdpSocket>,
-    client: SocketAddr,
-) {
+async fn hear(relay: Arc<UdpSocket>, peers: Arc<Mutex<Peers>>, door: Door, client: SocketAddr) {
     let mut buf = [0u8; 4096];
     loop {
         let Ok((n, from)) = relay.recv_from(&mut buf).await else {
@@ -273,6 +417,6 @@ async fn hear(
                 .finish(None, false)
                 .unwrap(),
         };
-        let _ = server.send_to(&framed, client).await;
+        door.send(&framed, client).await;
     }
 }

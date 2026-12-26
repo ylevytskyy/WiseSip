@@ -11,14 +11,18 @@
 # they do on the internet: coturn gives a relayed address up when one cannot be sent.
 TURN_USER=anna
 TURN_PASSWORD=rig-secret-word
+TURN_NAME=turn.example.org  # what its certificate is for; the clients know it by their hosts file
 routers_rig_up() {
   local side
   docker image inspect "$PBX_IMAGE" >/dev/null || return 1
   docker build --quiet -t "$NAT_IMAGE" docker/nat >/dev/null || return 1
   for side in in in2 out; do docker network create "$NAT-$side" >/dev/null || return 1; done
-  docker run -d --rm --name "$NAT-server" --network "$NAT-out" "$COTURN_IMAGE" \
+  turn_certificates || return 1
+  docker run -d --rm --name "$NAT-server" --network "$NAT-out" -v "$PWD/$TURN_TLS:/tls:ro" "$COTURN_IMAGE" \
     -n --lt-cred-mech -r example.org -u "$TURN_USER:$TURN_PASSWORD" --min-port=49160 --max-port=49260 --listening-port=3478 \
-    --no-tls -v --log-file=stdout >/dev/null || return 1
+    --tls-listening-port=5349 --cert=/tls/server.crt --pkey=/tls/server.key -v --log-file=stdout >/dev/null || return 1
+  SERVER_IP="$(nat_ip "$NAT-server" "$NAT-out")"
+  [[ -n "$SERVER_IP" ]] || return 1
   linux_run -d --name "$NAT-proxy" --network "$NAT-out" "$LINUX_IMAGE" \
     /work/target/release/wisesip-testproxy --port 5060 >/dev/null || return 1
   pbx_create "$NAT-out" && docker start "$NAT-pbx" >/dev/null || return 1
@@ -32,14 +36,43 @@ routers_rig_up() {
   done
   ROUTER_OUT="$(nat_ip "$NAT-router" "$NAT-out")"
   ROUTER2_OUT="$(nat_ip "$NAT-router2" "$NAT-out")"
-  SERVER_IP="$(nat_ip "$NAT-server" "$NAT-out")"
   PROXY_IP="$(nat_ip "$NAT-proxy" "$NAT-out")"
   PBX_IP="$(nat_ip "$NAT-pbx" "$NAT-out")"
   CLIENT_IP="$(nat_ip "$NAT-client" "$NAT-in")"
   OTHER_IP="$(nat_ip "$NAT-other" "$NAT-in2")"
-  [[ -n "$ROUTER_OUT" && -n "$ROUTER2_OUT" && -n "$SERVER_IP" && -n "$PROXY_IP" && -n "$PBX_IP" ]] || return 1
+  [[ -n "$ROUTER_OUT" && -n "$ROUTER2_OUT" && -n "$PROXY_IP" && -n "$PBX_IP" ]] || return 1
   [[ -n "$CLIENT_IP" && -n "$OTHER_IP" ]] || return 1
   pbx_ready
+}
+
+# A certificate of this run's own for the TURN server, the authority it is from (ca.crt), and another that knows nothing of it.
+turn_certificates() {
+  TURN_TLS=".logs/nat/tls-$NAT"
+  mkdir -p "$TURN_TLS" || return 1
+  docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/$TURN_TLS:/tls" -w /tls --entrypoint sh "$PBX_IMAGE" -ec '
+    for ca in ca other; do
+      openssl req -x509 -new -newkey rsa:2048 -nodes -days 2 -subj "/CN=WiseSip NAT test $ca" \
+        -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign -keyout "$ca.key" -out "$ca.crt"
+    done
+    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" -keyout server.key -out server.csr
+    printf "subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n" "$1" >server.ext
+    openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile server.ext -out server.crt
+    chmod 644 server.key  # coturn runs as another user' sh "$TURN_NAME"
+}
+
+# no_udp on|off: router 1 passes no UDP on. `no_udp counts`: how many packets it dropped, and how many left it all the same.
+no_udp() {
+  case "$1" in
+    on) docker exec "$NAT-router" sh -ec "
+      iptables -t mangle -A POSTROUTING -p udp
+      iptables -I FORWARD -p udp$([[ "${WISESIP_NAT_BREAK:-}" == udp-passes ]] || echo ' -j DROP')" ;;
+    off) docker exec "$NAT-router" sh -ec "
+      iptables -t mangle -F POSTROUTING
+      iptables -D FORWARD 1" ;;
+    counts) docker exec "$NAT-router" sh -ec "
+      iptables -nvxL FORWARD 1
+      iptables -t mangle -nvxL POSTROUTING 1" | awk '{ print $1 }' ;;
+  esac
 }
 
 # servers_only on|off: the routers pass UDP on to the TURN server's own port and to the proxy, and nowhere else.
@@ -75,7 +108,7 @@ router_up() {  # <name> <inner network>
 }
 
 client_up() {  # <name> <inner network> <its router>
-  linux_run -d --name "$NAT-$1" --network "$2" "$LINUX_IMAGE" sleep infinity >/dev/null || return 1
+  linux_run -d --name "$NAT-$1" --network "$2" --add-host "$TURN_NAME:$SERVER_IP" "$LINUX_IMAGE" sleep infinity >/dev/null || return 1
   docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-$1" "$NAT_IMAGE" \
     ip route replace default via "$(nat_ip "$3" "$2")"
 }
@@ -85,4 +118,5 @@ routers_rig_down() {
   for name in client other router router2 server proxy pbx capture capture2 capture3 capture4; do names+=("$NAT-$name"); done
   docker rm -f -v "${names[@]}" >/dev/null 2>&1 || true
   docker network rm "$NAT-in" "$NAT-in2" "$NAT-out" >/dev/null 2>&1 || true
+  rm -rf ".logs/nat/tls-$NAT"
 }

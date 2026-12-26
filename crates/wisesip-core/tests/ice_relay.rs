@@ -6,20 +6,101 @@ mod scripted;
 use scripted::far::{Far, ice_in};
 use scripted::relay::{PASSWORD, Relay};
 use scripted::*;
-use std::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{net::UdpSocket, sync::mpsc};
 use wisesip_core::{
     AudioFeed, CallEnd, CallError, CallOptions, CallProgress, Client, Ice, IceServers, KeyExchange,
-    ListenProgress, MediaEncryption, Phone, PhoneConfig, PhoneEvent, PhoneMedia, VideoFeed,
+    ListenProgress, MediaEncryption, Phone, PhoneConfig, PhoneEvent, PhoneMedia, TlsError,
+    TlsErrorKind, TlsProvider, TlsStream, Transport, TurnServer, VideoFeed,
 };
 use wisesip_ice::{Role, turn::method::*};
 use wisesip_sip::Method;
+
+/// The messages that this thread has logged.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<String>>);
+
+impl Log {
+    /// Until the guard goes.
+    fn start() -> (Log, tracing::subscriber::DefaultGuard) {
+        let log = Log::default();
+        let guard = tracing::subscriber::set_default(log.clone());
+        (log, guard)
+    }
+
+    fn text(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl tracing::field::Visit for Log {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        *self.0.lock().unwrap() += &format!("{value:?}\n");
+    }
+}
+
+impl tracing::Subscriber for Log {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
 
 const PLAIN: [&str; 2] = ["m=audio PORT RTP/AVP 0", "a=sendrecv"];
 
 async fn client(server: &Server, relay: &Relay, ice: Ice) -> Client {
     let client = server.client_with(MediaEncryption::Off).await.0;
     client.with_ice(ice).with_turn_server(relay.access())
+}
+
+/// A TLS provider that encrypts nothing, and says what the certificate was worth.
+struct Certificate {
+    wrong: Option<TlsErrorKind>,
+    names: Mutex<Vec<String>>,
+}
+
+impl Certificate {
+    fn good() -> Arc<Certificate> {
+        Certificate::with(None)
+    }
+
+    fn with(wrong: Option<TlsErrorKind>) -> Arc<Certificate> {
+        let names = Mutex::default();
+        Arc::new(Certificate { wrong, names })
+    }
+}
+
+impl TlsProvider for Certificate {
+    fn connect(
+        &self,
+        server_name: &str,
+        tcp: tokio::net::TcpStream,
+    ) -> wisesip_core::tls::TlsConnecting {
+        self.names.lock().unwrap().push(server_name.to_string());
+        let wrong = self.wrong;
+        Box::pin(async move {
+            match wrong {
+                Some(kind) => Err(TlsError {
+                    kind,
+                    detail: String::new(),
+                }),
+                None => Ok(Box::new(tcp) as Box<dyn TlsStream>),
+            }
+        })
+    }
 }
 
 fn text(body: &[u8]) -> String {
@@ -63,11 +144,18 @@ fn lasting(seconds: u64) -> CallOptions {
 
 /// A call we make to a far end with ICE that only the relay reaches; long enough for a report.
 async fn relayed_call(ice: Ice, muxed: bool) {
+    relayed_call_over(Transport::Udp, ice, muxed).await;
+}
+
+async fn relayed_call_over(transport: Transport, ice: Ice, muxed: bool) {
     let mut far = Far::new(muxed).await;
     let lines = far.lines("farend", true);
     let server = server_that(Some(Box::new(move |_| (200, lines.clone()))), None).await;
-    let relay = Relay::new().await;
-    let client = client(&server, &relay, ice).await;
+    let relay = Relay::over(transport).await;
+    let tls = Certificate::good();
+    let client = client(&server, &relay, ice)
+        .await
+        .with_turn_tls(tls.clone());
     let (progress, mut steps) = mpsc::unbounded_channel();
     let script = async {
         server.answered_offer("audio").await;
@@ -103,6 +191,10 @@ async fn relayed_call(ice: Ice, muxed: bool) {
             assert!(heard.blocked > 0, "nobody tried the direct way");
         }
     }
+    let streams = if transport == Transport::Udp { 0 } else { 2 };
+    assert_eq!(relay.connections(), streams);
+    let names = if transport == Transport::Tls { 2 } else { 0 };
+    assert_eq!(*tls.names.lock().unwrap(), vec!["127.0.0.1"; names]);
 }
 
 #[tokio::test]
@@ -168,8 +260,14 @@ async fn plain_talk(media: &UdpSocket, to: SocketAddr) -> u32 {
 
 #[tokio::test]
 async fn relay_only_reaches_a_far_end_without_ice() {
+    for transport in [Transport::Udp, Transport::Tcp] {
+        reaches_a_far_end_without_ice(transport).await;
+    }
+}
+
+async fn reaches_a_far_end_without_ice(transport: Transport) {
     let server = server(Some(&PLAIN), None).await;
-    let relay = Relay::new().await;
+    let relay = Relay::over(transport).await;
     let client = client(&server, &relay, Ice::RelayOnly).await;
     let (progress, _steps) = mpsc::unbounded_channel();
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -177,9 +275,11 @@ async fn relay_only_reaches_a_far_end_without_ice() {
         server.answered_offer("audio").await;
         let offer = server.requests(Method::Invite).remove(0).body;
         names_only_the_relay(&offer, 2);
-        for port in relay.clients() {
-            let datagram = audio_packet(1, None);
-            stranger.send_to(&datagram, port).await.unwrap();
+        if transport == Transport::Udp {
+            for port in relay.clients() {
+                let datagram = audio_packet(1, None);
+                stranger.send_to(&datagram, port).await.unwrap();
+            }
         }
         plain_talk(&server.media, relayed(&offer)[0]).await
     };
@@ -189,10 +289,8 @@ async fn relay_only_reaches_a_far_end_without_ice() {
         heard > 20 && report.stats.received > 50,
         "{heard} {report:?}"
     );
-    assert_eq!(
-        report.rtp_foreign, 2,
-        "what came past the relay: {report:?}"
-    );
+    let strays = if transport == Transport::Udp { 2 } else { 0 };
+    assert_eq!(report.rtp_foreign, strays, "past the relay: {report:?}");
     relay.gives_back(2).await;
 }
 
@@ -248,7 +346,7 @@ async fn relay_only_makes_no_call_without_a_relay() {
     wrong.password = "another-word".into();
     let mut nobody = relay.access();
     nobody.port = silent.local_addr().unwrap().port();
-    for turn in [None, Some(nobody), Some(wrong)] {
+    for turn in [vec![], vec![nobody], vec![wrong]] {
         let server = server(Some(&PLAIN), None).await;
         let client = client(&server, &relay, Ice::RelayOnly).await;
         client.set_ice_servers(IceServers { stun: None, turn });
@@ -435,10 +533,20 @@ async fn until_event<T>(events: &mut Events, wanted: impl Fn(PhoneEvent) -> Opti
 /// The allocations of this server last 4 s, and the phone rings for longer.
 #[tokio::test]
 async fn the_relay_is_kept_while_the_phone_rings() {
+    kept_while_the_phone_rings(Transport::Udp).await;
+}
+
+#[tokio::test]
+async fn the_relay_is_kept_over_a_connection_while_the_phone_rings() {
+    kept_while_the_phone_rings(Transport::Tcp).await;
+}
+
+async fn kept_while_the_phone_rings(transport: Transport) {
     let mut far = Far::new(true).await;
     let lines = far.lines("farend", true);
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let (server, relay) = (server(None, Some(&lines)).await, Relay::new().await);
+    let server = server(None, Some(&lines)).await;
+    let relay = Relay::over(transport).await;
     relay.lifetime.store(4, Ordering::Relaxed);
     let client = client(&server, &relay, Ice::RelayOnly).await;
     let (phone, mut events) = phone(&server, client);
@@ -465,6 +573,8 @@ async fn the_relay_is_kept_while_the_phone_rings() {
         .talk(Role::Controlling, ice_in(&ok.body), None, time)
         .await;
     assert!(heard.rtp > 10, "{heard:?}");
+    let told = phone.snapshot(call).await.unwrap();
+    assert!(told.audio_rtp_sent >= heard.rtp.into(), "{told:?}");
     phone.stop();
     until_event(&mut events, |e| {
         matches!(e, PhoneEvent::Stopped).then_some(())
@@ -537,7 +647,7 @@ async fn the_servers_are_replaced_while_the_phone_runs() {
         }
     });
     settled.await.expect("no relay");
-    let turn = Some(new.access());
+    let turn = vec![new.access()];
     phone
         .set_ice_servers(IceServers { stun: None, turn })
         .unwrap();
@@ -562,7 +672,7 @@ async fn debug_output_has_no_password() {
     let client = client(&server, &relay, Ice::On).await;
     let servers = IceServers {
         stun: None,
-        turn: Some(relay.access()),
+        turn: vec![relay.access()],
     };
     let output = format!("{client:?} {servers:?}");
     assert!(
@@ -647,5 +757,207 @@ async fn relay_only_holds_and_resumes_on_the_relay() {
             assert!(!text(&offer.body).contains("typ host"));
         }
         relay.gives_back(2).await;
+    }
+}
+
+#[tokio::test]
+async fn audio_goes_through_a_relay_over_tcp() {
+    relayed_call_over(Transport::Tcp, Ice::On, true).await;
+}
+
+#[tokio::test]
+async fn audio_goes_through_a_relay_over_tls_with_rtcp_on_its_own_port() {
+    relayed_call_over(Transport::Tls, Ice::On, false).await;
+}
+
+#[tokio::test]
+async fn relay_only_uses_nothing_but_the_connection() {
+    relayed_call_over(Transport::Tls, Ice::RelayOnly, true).await;
+}
+
+/// A call to a far end without ICE, with these servers: how long it took to send the offer, and it.
+async fn offer_with(turn: Vec<TurnServer>, ice: Ice) -> (Duration, String) {
+    let server = server(Some(&PLAIN), None).await;
+    let client = server.client_with(MediaEncryption::Off).await.0;
+    let client = client.with_ice(ice).with_turn_tls(Certificate::good());
+    client.set_ice_servers(IceServers { stun: None, turn });
+    let (progress, _steps) = mpsc::unbounded_channel();
+    let start = std::time::Instant::now();
+    let script = async {
+        server.answered_offer("audio").await;
+        start.elapsed()
+    };
+    let call = client.call(server.account(), call_options(), progress);
+    let (report, took) = both(call, script).await;
+    report.unwrap();
+    client.settled().await;
+    let offer = server.requests(Method::Invite).remove(0).body;
+    (took, text(&offer))
+}
+
+#[tokio::test]
+async fn nobody_is_connected_to_while_udp_answers() {
+    let (udp, tcp) = (Relay::new().await, Relay::over(Transport::Tcp).await);
+    // The order in which they are given says nothing.
+    let (_, offer) = offer_with(vec![tcp.access(), udp.access()], Ice::On).await;
+    assert_eq!(relayed(offer.as_bytes()).len(), 2);
+    udp.gives_back(2).await;
+    assert_eq!(tcp.connections(), 0);
+
+    // It answers, each time after a little, and that is why it takes longer than the head start.
+    udp.delay.store(130, Ordering::Relaxed);
+    let (took, offer) = offer_with(vec![tcp.access(), udp.access()], Ice::On).await;
+    assert!(took > Duration::from_millis(250), "{took:?}");
+    assert_eq!(relayed(offer.as_bytes()).len(), 2);
+    udp.gives_back(4).await;
+    assert_eq!(tcp.connections(), 0);
+}
+
+#[tokio::test]
+async fn a_connection_is_made_when_udp_is_silent() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tcp = Relay::over(Transport::Tcp).await;
+    let mut udp = tcp.access();
+    (udp.transport, udp.port) = (Transport::Udp, silent.local_addr().unwrap().port());
+    let (took, offer) = offer_with(vec![udp, tcp.access()], Ice::On).await;
+    assert_eq!(relayed(offer.as_bytes()).len(), 2);
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert!(took < Duration::from_millis(700), "{took:?}");
+    tcp.gives_back(2).await;
+    assert_eq!(tcp.connections(), 2);
+}
+
+/// A server that has said no over UDP is not waited for.
+#[tokio::test]
+async fn a_connection_is_made_at_once_when_udp_has_failed() {
+    let (udp, tcp) = (Relay::new().await, Relay::over(Transport::Tcp).await);
+    let mut wrong = udp.access();
+    wrong.password = "another-word".into();
+    for turn in [vec![wrong, tcp.access()], vec![tcp.access()]] {
+        // One of them can be slow because the machine is busy.
+        let mut fastest = Duration::MAX;
+        for _ in 0..3 {
+            let (took, offer) = offer_with(turn.clone(), Ice::On).await;
+            assert_eq!(relayed(offer.as_bytes()).len(), 2);
+            fastest = fastest.min(took);
+        }
+        assert!(fastest < Duration::from_millis(190), "{fastest:?}");
+    }
+    tcp.gives_back(12).await;
+}
+
+/// Of two that both give a relay the call has one, and the other gets its own back at once.
+#[tokio::test]
+async fn the_relay_that_comes_second_is_given_back() {
+    let (udp, tcp) = (Relay::new().await, Relay::over(Transport::Tcp).await);
+    // The head start is over at 200 ms. UDP has its relay at 600; the other is asked for with the
+    // password at 450, and there at 700.
+    udp.delay.store(300, Ordering::Relaxed);
+    tcp.delay.store(250, Ordering::Relaxed);
+    let server = server(Some(&PLAIN), None).await;
+    let client = client(&server, &udp, Ice::RelayOnly).await;
+    let client = client.with_turn_server(tcp.access());
+    let (progress, _steps) = mpsc::unbounded_channel();
+    let script = async {
+        server.answered_offer("audio").await;
+        let offer = server.requests(Method::Invite).remove(0).body;
+        assert_eq!(relayed(&offer).len(), 2);
+        assert_eq!(udp.allocations(), (2, 0));
+        tcp.gives_back(2).await;
+        assert_eq!(udp.allocations(), (2, 0));
+    };
+    let (report, ()) = both(client.call(server.account(), lasting(4), progress), script).await;
+    report.unwrap();
+    udp.gives_back(2).await;
+}
+
+/// Without a certificate that counts, the server gets nothing: no name, no password, no request.
+#[tokio::test]
+async fn a_server_with_a_wrong_certificate_gets_nothing() {
+    use TlsErrorKind::*;
+    for (wrong, why) in [
+        (Some(UnknownIssuer), "comes from an unknown issuer"),
+        (Some(WrongName), "is for another name"),
+        (None, "the app has no TLS for it"),
+    ] {
+        let (log, _logging) = Log::start();
+        let relay = Relay::over(Transport::Tls).await;
+        let server = server(Some(&PLAIN), None).await;
+        let client = client(&server, &relay, Ice::RelayOnly).await;
+        let client = match wrong {
+            Some(_) => client.with_turn_tls(Certificate::with(wrong)),
+            // An app that has not said what makes TLS connections.
+            None => client,
+        };
+        let (progress, _steps) = mpsc::unbounded_channel();
+        let call = client.call(server.account(), call_options(), progress);
+        let error = to_its_end(call).await.unwrap_err();
+        assert!(matches!(error, CallError::Relay(_)), "{error:?}");
+        assert!(server.requests(Method::Invite).is_empty());
+        // One for each socket at most: the first that is refused ends the other.
+        let most = if wrong.is_some() { 2 } else { 0 };
+        assert!(relay.connections() <= most, "{}", relay.connections());
+        assert_eq!((relay.datagrams(), relay.allocations()), (0, (0, 0)));
+        let log = log.text();
+        assert!(log.contains("no relay for this call: "), "{log}");
+        assert!(log.contains(why) && !log.contains(PASSWORD), "{log}");
+    }
+}
+
+/// What the server sees of a connection is no address for audio, and a connection needs no packets
+/// that keep it.
+#[tokio::test]
+async fn the_address_of_a_connection_is_not_offered() {
+    let tcp = Relay::over(Transport::Tcp).await;
+    let (_, offer) = offer_with(vec![tcp.access()], Ice::On).await;
+    assert_eq!(relayed(offer.as_bytes()).len(), 2);
+    assert!(!offer.contains("srflx"), "{offer}");
+    let host = offer.lines().find(|l| l.contains("typ host")).unwrap();
+    let port = port_of(&offer, "audio");
+    assert!(host.contains(&format!(" {port} typ host")), "{offer}");
+
+    // A far end without ICE is not told of the relay, and there is nothing else to ask this one.
+    let server = server(None, Some(&PLAIN)).await;
+    let client = client(&server, &tcp, Ice::On).await;
+    let (progress, _steps) = mpsc::unbounded_channel();
+    let before = tcp.connections();
+    let ok = listen_with(&server, client, progress, server.final_response()).await;
+    assert_eq!((ok.status, tcp.connections()), (200, before));
+}
+
+/// The connections end in the middle of the call. With a direct way nobody hears of it, and without
+/// one the call goes on in silence.
+#[tokio::test]
+async fn a_lost_connection_does_not_end_the_call() {
+    for direct in [true, false] {
+        let (log, _logging) = Log::start();
+        let mut far = Far::new(true).await;
+        let lines = far.lines("farend", true);
+        let server = server_that(Some(Box::new(move |_| (200, lines.clone()))), None).await;
+        let relay = Relay::over(Transport::Tcp).await;
+        let client = client(&server, &relay, Ice::On).await;
+        let (progress, _steps) = mpsc::unbounded_channel();
+        let script = async {
+            server.answered_offer("audio").await;
+            let offer = server.requests(Method::Invite).remove(0).body;
+            if !direct {
+                far.hears_only = relayed(&offer);
+            }
+            let time = Duration::from_millis(1500);
+            let ice = ice_in(&offer);
+            let before = far.talk(Role::Controlled, ice.clone(), None, time).await;
+            assert_eq!(relay.open_connections(), 1, "RTCP needs none of its own");
+            relay.cut();
+            let after = far.talk(Role::Controlled, ice, None, time).await;
+            (before.rtp, after.rtp)
+        };
+        let call = client.call(server.account(), lasting(4), progress);
+        let (report, (before, after)) = both(call, script).await;
+        report.unwrap();
+        assert!(before > 10, "{before}");
+        assert_eq!(after > 10, direct, "{after}");
+        assert_eq!(relay.connections(), 2, "a new one was made");
+        let lost = log.text().matches("the relay of this call is lost").count();
+        assert_eq!(lost, 1, "{}", log.text());
     }
 }

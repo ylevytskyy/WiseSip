@@ -1,8 +1,9 @@
-//! The client of a relay (TURN, RFC 8656) over UDP.
+//! The client of a relay (TURN, RFC 8656), over UDP or a stream.
 //!
 //! One client asks for one relayed address, for one socket of ours. It keeps the address until it is
 //! released, and it wraps and unwraps what goes to a peer through it.
 
+use crate::framing::CHANNEL_HEADER;
 use crate::stun::attr;
 use crate::{Builder, Class, IntegrityError, Message, Timing, TransactionId, long_term_key};
 use std::{
@@ -39,7 +40,6 @@ const MAX_CHANNELS: usize = 16;
 /// Datagrams that wait for their permission.
 const MAX_HELD: usize = 64;
 const FIRST_CHANNEL: u16 = 0x4000;
-const CHANNEL_HEADER: usize = 4;
 const UDP: u8 = 17;
 
 pub struct TurnConfig {
@@ -71,6 +71,8 @@ pub enum TurnError {
     },
     /// The server answered with something we cannot use.
     Unusable,
+    /// The connection to the server has ended.
+    Lost(String),
 }
 
 impl fmt::Display for TurnError {
@@ -84,6 +86,7 @@ impl fmt::Display for TurnError {
                 write!(f, "the TURN server refused with {code} {reason:?}")
             }
             TurnError::Unusable => f.write_str("the TURN server's answer is not usable"),
+            TurnError::Lost(why) => write!(f, "the connection to the TURN server is lost: {why}"),
         }
     }
 }
@@ -315,6 +318,18 @@ impl Turn {
         if may_exist {
             self.state = TurnState::Releasing;
             self.ask(Ask::Release, false, now);
+        }
+    }
+
+    /// The connection to the server has ended: over a stream, the relayed address ends with it.
+    pub fn lose(&mut self, why: String) {
+        match self.state {
+            TurnState::Releasing | TurnState::Released => {
+                self.pending.clear();
+                self.state = TurnState::Released;
+            }
+            TurnState::Failed(_) => {}
+            TurnState::Asking | TurnState::Allocated(_) => self.fail(TurnError::Lost(why)),
         }
     }
 

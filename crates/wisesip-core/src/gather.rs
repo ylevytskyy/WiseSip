@@ -1,9 +1,11 @@
 //! What the servers give a call's audio before its description goes out: our public addresses and a
 //! relay. One task asks for both and keeps them until the media starts, however long a phone rings.
 
-use crate::client::Leaving;
+use crate::client::{Leaving, Transport};
+use crate::line::{self, Came, Line, WAITING};
 use crate::lookup::lookup;
 use crate::stun::random_transaction;
+use crate::tls::{TlsProvider, TlsStream};
 use std::{
     collections::VecDeque,
     fmt, io,
@@ -12,7 +14,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, sync::oneshot, task::JoinHandle, time::sleep_until};
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+    time::sleep_until,
+};
 use wisesip_ice::{
     Allocation, Binding, Builder, Class, Received, Step, Timing, Turn, TurnConfig, TurnError,
     TurnState, TurnStep, stun::BINDING,
@@ -20,6 +27,8 @@ use wisesip_ice::{
 
 /// How long the servers may hold up an offer or an answer, their names included.
 const GATHERING: Duration = Duration::from_secs(1);
+/// How long only servers over UDP are asked. Audio does better there, and most networks let it out.
+const HEAD_START: Duration = Duration::from_millis(200);
 /// A router forgets a flow that nothing goes through; no usual one does so sooner than 30 s.
 const KEPT_ALIVE_EVERY: Duration = Duration::from_secs(15);
 /// How long we try to give a relay back. One that is not given back ends by itself.
@@ -29,11 +38,13 @@ const MAX_EARLY: usize = 128;
 /// Any datagram fits: on Windows, one that does not is an error, and anyone can send it.
 const LARGEST: usize = 65_535;
 
-/// A TURN server (RFC 8656), which passes audio on where nothing goes directly. Over UDP.
+/// A TURN server (RFC 8656), which passes audio on where nothing goes directly.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TurnServer {
     pub host: String,
     pub port: u16,
+    /// How we reach it. TLS needs [`Client::with_turn_tls`](crate::Client::with_turn_tls).
+    pub transport: Transport,
     pub username: String,
     pub password: String,
 }
@@ -44,9 +55,20 @@ impl fmt::Debug for TurnServer {
         f.debug_struct("TurnServer")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("transport", &self.transport)
             .field("username", &self.username)
             .field("password", &"<hidden>")
             .finish()
+    }
+}
+
+/// What makes the TLS connections to TURN servers.
+#[derive(Clone)]
+pub(crate) struct TurnTls(pub(crate) Arc<dyn TlsProvider>);
+
+impl fmt::Debug for TurnTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TurnTls")
     }
 }
 
@@ -54,9 +76,11 @@ impl fmt::Debug for TurnServer {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IceServers {
     /// Host and port of the server that is asked for our public address. Without one the TURN
-    /// server tells it.
+    /// server tells it, over UDP.
     pub stun: Option<(String, u16)>,
-    pub turn: Option<TurnServer>,
+    /// The first that gives a relay has the call. Those over UDP are asked first, and the others
+    /// when no answer comes that way.
+    pub turn: Vec<TurnServer>,
 }
 
 /// Where a datagram goes, and whether the relay takes it there.
@@ -68,32 +92,74 @@ pub(crate) struct Way {
 
 /// A relayed address for each of the sockets of a call's audio: component 1 is RTP, 2 is RTCP.
 struct Relay {
+    /// Which of the client's TURN servers it is.
+    number: usize,
     server: SocketAddr,
     turns: [Turn; 2],
+    /// Over TCP and TLS, the connection of each that still needs one.
+    lines: Option<[Option<Line>; 2]>,
+    /// The server has said something.
+    heard: bool,
+    /// The call does not use it, or not any more.
+    given_up: bool,
     /// It was said that the relay is lost.
     told: bool,
 }
 
 impl Relay {
-    fn new(server: SocketAddr, access: &TurnServer, now: Instant) -> Relay {
+    fn new(number: usize, server: SocketAddr, access: &TurnServer, now: Instant) -> Relay {
+        let timing = match access.transport {
+            Transport::Udp => Timing::default(),
+            Transport::Tcp | Transport::Tls => Timing::reliable(),
+        };
         let turn = || {
             let config = TurnConfig {
                 username: access.username.clone(),
                 password: access.password.clone(),
                 transactions: Box::new(random_transaction),
-                timing: Timing::default(),
+                timing,
             };
             Turn::new(config, now)
         };
         Relay {
+            number,
             server,
             turns: [turn(), turn()],
+            lines: None,
+            heard: false,
+            given_up: false,
             told: false,
         }
     }
 
     fn turn(&mut self, component: u8) -> &mut Turn {
         &mut self.turns[usize::from(component != 1)]
+    }
+
+    fn poll(&mut self, now: Instant) -> Act {
+        let mut wait = None;
+        for (at, turn) in self.turns.iter_mut().enumerate() {
+            loop {
+                match (turn.poll(now), &mut self.lines) {
+                    (TurnStep::Send(datagram), None) => {
+                        return Act::Send(at as u8 + 1, self.server, datagram);
+                    }
+                    (TurnStep::Send(message), Some(lines)) => {
+                        if let Some(line) = &lines[at] {
+                            line.send(message);
+                        }
+                    }
+                    (TurnStep::Wait(until), lines) => {
+                        wait = wait.into_iter().chain(until).min();
+                        if let Some(lines) = lines.as_mut().filter(|_| is_over(turn)) {
+                            lines[at] = None;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Act::Wait(wait)
     }
 
     fn allocations(&self) -> Option<[Allocation; 2]> {
@@ -108,16 +174,20 @@ impl Relay {
     }
 
     fn release(&mut self, now: Instant) {
+        self.given_up = true;
         for turn in &mut self.turns {
             turn.release(now);
         }
     }
 
     fn is_over(&self) -> bool {
-        self.turns
-            .iter()
-            .all(|turn| matches!(turn.state(), TurnState::Released | TurnState::Failed(_)))
+        self.turns.iter().all(is_over)
     }
+}
+
+/// Whether this one needs the server no more.
+fn is_over(turn: &Turn) -> bool {
+    matches!(turn.state(), TurnState::Released | TurnState::Failed(_))
 }
 
 /// What came before the media started.
@@ -130,16 +200,46 @@ pub(crate) struct Early {
 
 /// What has to go on as long as the call does: packets that keep the routers' mappings, and the
 /// relay. It has no sockets: whoever reads them drives it.
-#[derive(Default)]
 pub(crate) struct Kept {
     /// The servers that get a packet now and then.
     alive: Vec<SocketAddr>,
     next: Option<Instant>,
     due: VecDeque<(u8, SocketAddr, Vec<u8>)>,
+    /// The call's.
     relay: Option<Relay>,
+    /// Those that may become the call's, and those that have to be given back.
+    others: Vec<Relay>,
+    /// What comes over connections, for [`take`](Self::take).
+    pub(crate) came: mpsc::Receiver<Came>,
+    to_came: mpsc::Sender<Came>,
     early: VecDeque<Early>,
     /// A phone that stops waits for this: the relay may have to be given back.
     _leaving: Option<Leaving>,
+}
+
+impl Default for Kept {
+    fn default() -> Kept {
+        let (to_came, came) = mpsc::channel(WAITING);
+        Kept {
+            alive: Vec::new(),
+            next: None,
+            due: VecDeque::new(),
+            relay: None,
+            others: Vec::new(),
+            came,
+            to_came,
+            early: VecDeque::new(),
+            _leaving: None,
+        }
+    }
+}
+
+/// How a packet goes out.
+pub(crate) enum Out {
+    /// As this datagram, from the socket of the component.
+    Datagram(SocketAddr, Vec<u8>),
+    /// Over the relay's connection, which has it already.
+    Taken,
 }
 
 /// What to do now.
@@ -166,23 +266,53 @@ impl Kept {
             return Act::Send(component, to, datagram);
         }
         let mut wait = self.next;
-        if let Some(relay) = &mut self.relay {
-            for (component, turn) in (1..).zip(&mut relay.turns) {
-                match turn.poll(now) {
-                    TurnStep::Send(datagram) => {
-                        return Act::Send(component, relay.server, datagram);
-                    }
-                    TurnStep::Wait(until) => wait = wait.into_iter().chain(until).min(),
-                }
-            }
-            if !relay.told
-                && let Some(why) = relay.failure()
-            {
-                tracing::warn!("no relay for this call: {why}");
-                relay.told = true;
+        for relay in self.relay.iter_mut().chain(&mut self.others) {
+            match relay.poll(now) {
+                Act::Wait(until) => wait = wait.into_iter().chain(until).min(),
+                send => return send,
             }
         }
+        self.others
+            .retain(|relay| !(relay.given_up && relay.is_over()));
+        if let Some(relay) = self.relay.as_mut().filter(|relay| !relay.told)
+            && let Some(why) = relay.failure()
+        {
+            tracing::warn!("the relay of this call is lost: {why}");
+            relay.told = true;
+        }
         Act::Wait(wait)
+    }
+
+    /// Ask a server that was reached for a relay.
+    fn ask(&mut self, number: usize, access: &TurnServer, reached: Reached) {
+        let mut relay = Relay::new(number, reached.server, access, Instant::now());
+        relay.lines = reached.streams.map(|[rtp, rtcp]| {
+            let line = |stream, component| {
+                let to = self.to_came.clone();
+                Some(Line::new(stream, (number, component), to))
+            };
+            [line(rtp, 1), line(rtcp, 2)]
+        });
+        self.others.push(relay);
+    }
+
+    /// Take what came over a connection. What a peer sent through the call's relay is given back,
+    /// with its component and the peer.
+    pub(crate) fn take(&mut self, came: Came) -> Option<(u8, SocketAddr, Vec<u8>)> {
+        let mut relays = self.relay.iter_mut().chain(&mut self.others);
+        let relay = relays.find(|relay| relay.number == came.relay)?;
+        relay.heard = true;
+        let turn = relay.turn(came.component);
+        match came.what {
+            Ok(message) => match turn.receive(&message, Instant::now()) {
+                Received::Data { peer, data } => Some((came.component, peer, data.to_vec())),
+                Received::Handled | Received::Other => None,
+            },
+            Err(why) => {
+                turn.lose(why);
+                None
+            }
+        }
     }
 
     /// Take a datagram that came to the socket of `component`, if it is from the relay.
@@ -192,28 +322,32 @@ impl Kept {
         from: SocketAddr,
         datagram: &'a [u8],
     ) -> Received<'a> {
-        match &mut self.relay {
-            Some(relay) if relay.server == from => {
-                relay.turn(component).receive(datagram, Instant::now())
+        // Of a connection nothing comes to our sockets, whoever says so.
+        let over_udp = |relay: &&mut Relay| relay.lines.is_none() && relay.server == from;
+        let relays = self.relay.iter_mut().chain(&mut self.others);
+        for relay in relays.filter(over_udp) {
+            let received = relay.turn(component).receive(datagram, Instant::now());
+            if received != Received::Other {
+                relay.heard = true;
+                return received;
             }
-            _ => Received::Other,
         }
+        Received::Other
     }
 
-    /// What to send, and where, for `packet` to go `way` from the socket of `component`. None when
-    /// it needs the relay, and that would not take it there, or not yet.
-    pub(crate) fn frame(
-        &mut self,
-        component: u8,
-        way: Way,
-        packet: Vec<u8>,
-    ) -> Option<(SocketAddr, Vec<u8>)> {
+    /// How `packet` goes `way` from the socket of `component`. None when it needs the relay, and that
+    /// would not take it there, or not yet.
+    pub(crate) fn frame(&mut self, component: u8, way: Way, packet: Vec<u8>) -> Option<Out> {
         if !way.relayed {
-            return Some((way.to, packet));
+            return Some(Out::Datagram(way.to, packet));
         }
         let relay = self.relay.as_mut()?;
         let framed = relay.turn(component).wrap(way.to, &packet)?;
-        Some((relay.server, framed))
+        let Some(lines) = &relay.lines else {
+            return Some(Out::Datagram(relay.server, framed));
+        };
+        lines[usize::from(component != 1)].as_ref()?.send(framed);
+        Some(Out::Taken)
     }
 
     /// Send `datagram` to `to` through the relay as soon as it will take it.
@@ -252,6 +386,17 @@ impl Kept {
         }
     }
 
+    fn keep_early(&mut self, component: u8, relayed: bool, from: SocketAddr, datagram: Vec<u8>) {
+        if self.early.len() < MAX_EARLY {
+            self.early.push_back(Early {
+                component,
+                relayed,
+                from,
+                datagram,
+            });
+        }
+    }
+
     pub(crate) fn take_early(&mut self) -> VecDeque<Early> {
         std::mem::take(&mut self.early)
     }
@@ -261,21 +406,30 @@ impl Kept {
         let end = Instant::now() + LEAVING;
         self.next = None;
         self.due.clear();
-        let Some(relay) = &mut self.relay else {
-            return;
-        };
-        relay.release(Instant::now());
+        for relay in self.relay.iter_mut().chain(&mut self.others) {
+            relay.release(Instant::now());
+        }
         let mut buffers = [vec![0; LARGEST], vec![0; LARGEST]];
         loop {
             let wake = self.send_due(&sockets).await.map_or(end, |at| at.min(end));
-            if self.relay.as_ref().is_none_or(Relay::is_over) || Instant::now() >= end {
+            if self.has_left() || Instant::now() >= end {
                 return;
             }
-            if let Some((component, len, from)) = arrival(&sockets, &mut buffers, wake).await {
-                let datagram = &buffers[usize::from(component - 1)][..len];
-                let _ = self.receive(component, from, datagram);
+            tokio::select! {
+                came = arrival(&sockets, &mut buffers, wake) => {
+                    let Some((component, len, from)) = came else { continue };
+                    let datagram = &buffers[usize::from(component - 1)][..len];
+                    let _ = self.receive(component, from, datagram);
+                }
+                Some(came) = self.came.recv() => {
+                    let _ = self.take(came);
+                }
             }
         }
+    }
+
+    fn has_left(&self) -> bool {
+        self.relay.iter().chain(&self.others).all(Relay::is_over)
     }
 
     /// Send all there is to send now. When to come back?
@@ -346,11 +500,12 @@ pub(crate) type Gathering = Pin<Box<dyn Future<Output = Gathered> + Send>>;
 pub(crate) fn gather(
     sockets: [Arc<UdpSocket>; 2],
     servers: IceServers,
+    tls: Option<TurnTls>,
     leaving: Leaving,
 ) -> Gathering {
     let (stop, stopped) = oneshot::channel();
     let (ready, found) = oneshot::channel();
-    let task = tokio::spawn(keep(sockets, servers, leaving, ready, stopped));
+    let task = tokio::spawn(keep(sockets, servers, tls, leaving, ready, stopped));
     let keeper = Keeper {
         stop: Some(stop),
         task: Some(task),
@@ -442,9 +597,157 @@ async fn server_at(host: &str, port: u16, ipv4: bool) -> io::Result<SocketAddr> 
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address of the socket's family"))
 }
 
+/// A TURN server that can be asked: over TCP and TLS by its connections, RTP's first.
+struct Reached {
+    server: SocketAddr,
+    streams: Option<[Box<dyn TlsStream>; 2]>,
+}
+
+async fn reach(access: TurnServer, tls: Option<TurnTls>, ipv4: bool) -> io::Result<Reached> {
+    let provider = match (access.transport, &tls) {
+        (Transport::Udp | Transport::Tcp, _) => None,
+        (Transport::Tls, Some(TurnTls(provider))) => Some((&access.host[..], &**provider)),
+        (Transport::Tls, None) => return Err(io::Error::other("the app has no TLS for it")),
+    };
+    let server = server_at(&access.host, access.port, ipv4).await?;
+    let streams = match access.transport {
+        Transport::Udp => None,
+        Transport::Tcp | Transport::Tls => {
+            let connect = || line::connect(server, provider);
+            let (rtp, rtcp) = tokio::try_join!(connect(), connect())?;
+            Some([rtp, rtcp])
+        }
+    };
+    Ok(Reached { server, streams })
+}
+
+/// The search for a relay: among the servers over UDP first.
+struct Search {
+    servers: Vec<TurnServer>,
+    tls: Option<TurnTls>,
+    ipv4: bool,
+    reaching: JoinSet<(usize, io::Result<Reached>)>,
+    /// The servers that may still give one, by their number.
+    open: Vec<usize>,
+    /// When those over TCP and TLS are asked, unless they are already.
+    connect_at: Option<Instant>,
+    failed: Vec<String>,
+}
+
+impl Search {
+    fn new(servers: Vec<TurnServer>, tls: Option<TurnTls>, ipv4: bool) -> Search {
+        let mut search = Search {
+            servers,
+            tls,
+            ipv4,
+            reaching: JoinSet::new(),
+            open: Vec::new(),
+            connect_at: None,
+            failed: Vec::new(),
+        };
+        search.begin(true);
+        if search.open.len() < search.servers.len() {
+            search.connect_at = Some(Instant::now() + HEAD_START);
+        }
+        search
+    }
+
+    /// Reach for all servers over UDP, or for all others.
+    fn begin(&mut self, over_udp: bool) {
+        for (number, access) in self.servers.iter().enumerate() {
+            if (access.transport == Transport::Udp) == over_udp {
+                let reached = reach(access.clone(), self.tls.clone(), self.ipv4);
+                self.reaching.spawn(async move { (number, reached.await) });
+                self.open.push(number);
+            }
+        }
+    }
+
+    fn reached(&mut self, number: usize, reached: io::Result<Reached>, kept: &mut Kept) {
+        match reached {
+            Ok(reached) => kept.ask(number, &self.servers[number], reached),
+            Err(e) => self.fail(number, &e.to_string()),
+        }
+    }
+
+    fn fail(&mut self, number: usize, why: &str) {
+        let TurnServer {
+            host,
+            port,
+            transport,
+            ..
+        } = &self.servers[number];
+        let why = format!("{host}:{port} over {transport:?}: {why}");
+        self.failed.push(why);
+        self.open.retain(|open| *open != number);
+    }
+
+    fn is_over(&self) -> bool {
+        self.open.is_empty() && self.connect_at.is_none()
+    }
+
+    /// Look at what has come of it, and go on. When to look again, if nothing comes before?
+    fn step(&mut self, kept: &mut Kept, now: Instant) -> Option<Instant> {
+        let mut won = None;
+        let mut heard = false;
+        for (at, relay) in kept.others.iter_mut().enumerate() {
+            if !self.open.contains(&relay.number) {
+                continue;
+            }
+            heard |= relay.heard;
+            let why = match (relay.failure(), relay.allocations()) {
+                (Some(why), _) => why.to_string(),
+                (None, Some(both)) if both.iter().all(|a| is_usable(&a.relayed)) => {
+                    won = won.or(Some(at));
+                    continue;
+                }
+                (None, Some(both)) => format!("the TURN server gave {both:?}"),
+                (None, None) => continue,
+            };
+            relay.release(now);
+            self.fail(relay.number, &why);
+        }
+        if let Some(at) = won {
+            kept.relay = Some(kept.others.remove(at));
+            self.stop(kept, now);
+        }
+        let at = self.connect_at?;
+        let over_udp = |number: &usize| self.servers[*number].transport == Transport::Udp;
+        if !self.open.iter().any(over_udp) || (now >= at && !heard) {
+            self.connect_at = None;
+            self.begin(false);
+            return None;
+        }
+        // One that has answered is waited for, unless it fails.
+        (!heard).then_some(at)
+    }
+
+    /// The call has a relay, or goes without.
+    fn stop(&mut self, kept: &mut Kept, now: Instant) {
+        self.open.clear();
+        self.connect_at = None;
+        self.reaching = JoinSet::new();
+        for relay in &mut kept.others {
+            relay.release(now);
+        }
+    }
+
+    /// The time is over.
+    fn end(&mut self, kept: &mut Kept) {
+        for number in std::mem::take(&mut self.open) {
+            self.fail(number, "it took too long");
+        }
+        self.stop(kept, Instant::now());
+        if kept.relay.is_none() && !self.servers.is_empty() {
+            tracing::warn!("no relay for this call: {}", self.failed.join("; "));
+        }
+    }
+}
+
 async fn keep(
     sockets: [Arc<UdpSocket>; 2],
     servers: IceServers,
+    tls: Option<TurnTls>,
     leaving: Leaving,
     ready: oneshot::Sender<Found>,
     mut stopped: oneshot::Receiver<()>,
@@ -456,8 +759,9 @@ async fn keep(
         ..Kept::default()
     };
     let mut ready = Some(ready);
-    // What is still open, and why there is no public address.
-    let (mut find_stun, mut find_turn) = (servers.stun.is_some(), servers.turn.is_some());
+    let mut search = Search::new(servers.turn, tls, ipv4);
+    // Whether we still look for the STUN server, and why there is no public address.
+    let mut find_stun = servers.stun.is_some();
     let mut questions: Option<Questions> = None;
     let mut no_public: Option<String> = None;
     let mut stun = pin!(async {
@@ -466,15 +770,10 @@ async fn keep(
             None => std::future::pending().await,
         }
     });
-    let mut turn = pin!(async {
-        match &servers.turn {
-            Some(server) => server_at(&server.host, server.port, ipv4).await,
-            None => std::future::pending().await,
-        }
-    });
     let mut buffers = [vec![0; LARGEST], vec![0; LARGEST]];
     loop {
-        let mut wake = kept.send_due(&sockets).await;
+        let look = search.step(&mut kept, Instant::now());
+        let mut wake = kept.send_due(&sockets).await.into_iter().chain(look).min();
         if let Some(asked) = &mut questions {
             match asked.send_due(&sockets).await {
                 Ok(until) => wake = wake.into_iter().chain(until).min(),
@@ -482,19 +781,15 @@ async fn keep(
             }
         }
         if ready.is_some() {
-            let relay = kept.relay.as_ref();
             let settled = !find_stun
-                && !find_turn
-                && questions.as_ref().is_none_or(|q| q.addresses().is_some())
-                && relay.is_none_or(|r| r.allocations().is_some() || r.failure().is_some());
+                && search.is_over()
+                && questions.as_ref().is_none_or(|q| q.addresses().is_some());
             if settled || Instant::now() >= deadline {
-                if find_turn {
-                    tracing::warn!("no relay for this call: the TURN server took too long");
-                }
                 if find_stun {
                     no_public = Some("the STUN server took too long".to_string());
                 }
-                (find_stun, find_turn) = (false, false);
+                find_stun = false;
+                search.end(&mut kept);
                 let found = conclude(&mut kept, questions.take(), no_public.take());
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(found);
@@ -522,14 +817,12 @@ async fn keep(
                     Err(e) => no_public = Some(e.to_string()),
                 }
             }
-            found = &mut turn, if find_turn => {
-                find_turn = false;
-                match (found, &servers.turn) {
-                    (Ok(server), Some(access)) => {
-                        kept.relay = Some(Relay::new(server, access, Instant::now()));
-                    }
-                    (Err(e), _) => tracing::warn!("no relay for this call: {e}"),
-                    _ => {}
+            Some(Ok((number, reached))) = search.reaching.join_next() => {
+                search.reached(number, reached, &mut kept);
+            }
+            Some(came) = kept.came.recv() => {
+                if let Some((component, from, datagram)) = kept.take(came) {
+                    kept.keep_early(component, true, from, datagram);
                 }
             }
             came = arrival(&sockets, &mut buffers, wake) => {
@@ -550,10 +843,7 @@ async fn keep(
                     Received::Handled => continue,
                     Received::Other => (false, from, datagram),
                 };
-                if kept.early.len() < MAX_EARLY {
-                    let datagram = datagram.to_vec();
-                    kept.early.push_back(Early { component, relayed, from, datagram });
-                }
+                kept.keep_early(component, relayed, from, datagram.to_vec());
             }
         }
     }
@@ -562,25 +852,14 @@ async fn keep(
 /// The time to gather is over: what there is, and only that is kept.
 fn conclude(kept: &mut Kept, questions: Option<Questions>, no_public: Option<String>) -> Found {
     let relayed = kept.relay.as_ref().and_then(Relay::allocations);
-    let relayed = relayed.filter(|both| {
-        let usable = both.iter().all(|a| is_usable(&a.relayed));
-        if !usable {
-            tracing::warn!("no relay for this call: the TURN server gave {both:?}");
-        }
-        usable
-    });
-    if relayed.is_none()
-        && let Some(relay) = &mut kept.relay
-    {
-        if relay.failure().is_none() && relay.allocations().is_none() {
-            tracing::warn!("no relay for this call: the TURN server took too long");
-        }
-        relay.release(Instant::now());
-    }
+    // Of a connection the server sees another address than of our sockets, and no router needs
+    // packets to keep it.
+    let over_udp = kept.relay.as_ref().filter(|relay| relay.lines.is_none());
     let asked = questions.is_some() || no_public.is_some();
     let from_stun = questions.as_ref().and_then(Questions::addresses);
     let by_stun = from_stun.filter(|both| both.iter().all(is_usable));
-    let from_turn = relayed.map(|both| both.map(|a| a.mapped));
+    let from_turn = over_udp.and_then(Relay::allocations);
+    let from_turn = from_turn.map(|both| both.map(|a| a.mapped));
     let by_turn = from_turn.filter(|both| both.iter().all(is_usable));
     let public = by_stun.or(by_turn);
     if public.is_none() && asked {
@@ -593,7 +872,7 @@ fn conclude(kept: &mut Kept, questions: Option<Questions>, no_public: Option<Str
     if let (Some(_), Some(questions)) = (by_stun, &questions) {
         kept.alive.push(questions.server);
     }
-    if let (Some(_), Some(relay)) = (relayed, &kept.relay)
+    if let Some(relay) = over_udp
         && !kept.alive.contains(&relay.server)
     {
         kept.alive.push(relay.server);
@@ -616,7 +895,7 @@ mod tests {
         let calls = tokio::sync::watch::Sender::new(1);
         let sockets = [rtp.clone(), rtcp.clone()];
         let leaving = Leaving(calls);
-        let found = gather(sockets, IceServers::default(), leaving).await;
+        let found = gather(sockets, IceServers::default(), None, leaving).await;
         assert!(found.public.is_none() && found.relayed.is_none());
         let to = rtcp.local_addr().unwrap();
         far.send_to(b"reports", to).await.unwrap();
