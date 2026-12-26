@@ -61,7 +61,8 @@ wisesip call 1003 --ice on --stun stun.example.com --turn turn.example.com --tur
 - **The relay is the last choice.** ICE takes it when no direct pair works. A direct pair that is slow to answer can lose to it.
 - **A relay costs its owner traffic**, so a phone asks for one only when a call begins, and gives it back when the call is over or
   is refused, or when the far end has no ICE. It is held, without media, for the length of a call that goes directly. A far end
-  without ICE is not given the relay's address, but the public one, or the phone's own.
+  without ICE is told to send to the public address, or to the phone's own, not to the relay's; the offer of a call that goes out
+  still lists the relay for ICE.
 - **It lasts as long as the call:** the phone renews its hold on the relay before the server's limits end it.
 - **No relay in time, or a wrong password:** after a second at most the call goes on without one, and a warning in the log says why.
 - **Another password while the phone runs:** in the Core, `Client::set_ice_servers` and `PhoneHandle::set_ice_servers` replace the servers
