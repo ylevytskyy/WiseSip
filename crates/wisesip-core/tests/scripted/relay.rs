@@ -83,6 +83,7 @@ struct Server {
     state: Arc<Mutex<State>>,
     lifetime: Arc<AtomicU32>,
     delay: Arc<AtomicU32>,
+    most: Arc<AtomicU32>,
 }
 
 pub struct Relay {
@@ -93,6 +94,8 @@ pub struct Relay {
     pub lifetime: Arc<AtomicU32>,
     /// Milliseconds that it takes for an answer.
     pub delay: Arc<AtomicU32>,
+    /// How many allocations it gives before it is full.
+    pub most: Arc<AtomicU32>,
     task: JoinHandle<()>,
 }
 
@@ -113,9 +116,10 @@ impl Relay {
             state: Arc::default(),
             lifetime: Arc::new(AtomicU32::new(600)),
             delay: Arc::default(),
+            most: Arc::new(AtomicU32::new(u32::MAX)),
         };
         let (state, lifetime) = (server.state.clone(), server.lifetime.clone());
-        let delay = server.delay.clone();
+        let (delay, most) = (server.delay.clone(), server.most.clone());
         let (port, task) = if transport == Transport::Udp {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let port = socket.local_addr().unwrap().port();
@@ -131,6 +135,7 @@ impl Relay {
             state,
             lifetime,
             delay,
+            most,
             task,
         }
     }
@@ -326,6 +331,18 @@ impl Server {
             return;
         }
         state.lock().unwrap().asked.push(method);
+        let full = {
+            let given = state.lock().unwrap().allocated;
+            method == ALLOCATE && given >= self.most.load(Ordering::Relaxed) as usize
+        };
+        if full {
+            let no = answer(Class::Error)
+                .attribute(attr::ERROR_CODE, &[0, 0, 4, 86, b'N', b'o'])
+                .finish(Some(&key), false)
+                .unwrap();
+            door.send(&no, from).await;
+            return;
+        }
         let mut yes = answer(Class::Success);
         let lasts = lifetime.load(Ordering::Relaxed).to_be_bytes();
         match method {

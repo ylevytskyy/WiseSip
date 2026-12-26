@@ -1,4 +1,4 @@
-//! ICE for the audio of a call (RFC 8445): our candidates and password, and the way to the far end.
+//! ICE for a stream of a call (RFC 8445): our candidates and password, and the way to the far end.
 
 use crate::gather::{Gathered, Way};
 use std::{
@@ -9,7 +9,7 @@ use std::{
 use wisesip_ice::{
     Agent, AgentStep, Allocation, Candidate, Config, Credentials, Kind, Remote, Role, State,
 };
-use wisesip_sdp::{IceCandidate, IceDescription, IceKind, LocalAudio};
+use wisesip_sdp::{IceCandidate, IceDescription, IceKind, LocalAudio, LocalVideo};
 
 /// Whether calls look for a way to the far end with ICE.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -17,10 +17,10 @@ pub enum Ice {
     /// Media goes to the address in the far end's description.
     #[default]
     Off,
-    /// Offered, and used when the far end has it too. A call with video or with DTLS goes without.
+    /// Offered, and used when the far end has it too, for the audio and the video each by itself.
     On,
-    /// All audio goes through the TURN server, to a far end without ICE too, and the descriptions
-    /// name no address of ours. There is no call without a relay, and none with video or DTLS yet.
+    /// All media goes through the TURN server, to a far end without ICE too, and the descriptions
+    /// name no address of ours. There is no call without a relay for each of its streams.
     RelayOnly,
 }
 
@@ -87,23 +87,31 @@ fn add_relayed(ours: &mut IceDescription, relayed: [Allocation; 2], hidden: bool
     ours.candidates.extend(found);
 }
 
-/// Name in `local` what the servers gave. Whether it can be told to the far end: with
+/// Name in `local` what the servers gave for the audio. Whether it can be told to the far end: with
 /// [`Ice::RelayOnly`] and no relay it cannot.
 pub(crate) fn name(local: &mut LocalAudio, found: &Gathered, ice: Ice) -> bool {
+    let relay = add(&mut local.ice, found, ice);
+    if let Some(relay) = relay {
+        (local.address, local.port) = (relay.ip(), relay.port());
+    }
+    relay.is_some() || ice != Ice::RelayOnly
+}
+
+/// [`name`] for the video, whose address is always taken from its ICE.
+pub(crate) fn name_video(local: &mut LocalVideo, found: &Gathered, ice: Ice) -> bool {
+    add(&mut local.ice, found, ice).is_some() || ice != Ice::RelayOnly
+}
+
+/// Add to `ours` what was `found`. The address of a relay that has to stand for ours.
+fn add(ours: &mut Option<IceDescription>, found: &Gathered, ice: Ice) -> Option<SocketAddr> {
     let hidden = ice == Ice::RelayOnly;
-    let Some(ours) = &mut local.ice else {
-        return !hidden;
-    };
+    let ours = ours.as_mut()?;
     if let Some(public) = found.public.filter(|_| !hidden) {
         add_public(ours, public);
     }
-    if let Some(relayed) = found.relayed {
-        add_relayed(ours, relayed, hidden);
-        if hidden {
-            (local.address, local.port) = (relayed[0].relayed.ip(), relayed[0].relayed.port());
-        }
-    }
-    !hidden || found.relayed.is_some()
+    let relayed = found.relayed?;
+    add_relayed(ours, relayed, hidden);
+    hidden.then_some(relayed[0].relayed)
 }
 
 /// `length` characters of six random bits each, from the operating system.

@@ -35,6 +35,7 @@ fn ours(optional: Option<bool>) -> (LocalAudio, LocalVideo) {
     let video = LocalVideo {
         port: 40002,
         crypto: optional.map(|_| key(2)),
+        ice: None,
     };
     (audio, video)
 }

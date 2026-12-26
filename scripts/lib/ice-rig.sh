@@ -6,17 +6,27 @@
 # media gets through there: a call has sound only over the second candidate, the PBX's address on the other network.
 PBX_IMAGE="${WISESIP_PBX_IMAGE:-wisesip-asterisk:latest}"
 
-pbx_create() {  # <network>: the PBX, not started yet
+pbx_create() {  # <network> [<ca.crt, server.crt and server.key for SIP over TLS>]: the PBX, not started yet
   local name conf
   conf="$(mktemp -d)"
   cp docker/asterisk/config/pjsip.conf "$conf/"
   for name in 1251:yes 1252:no; do
     ice_endpoint "${name%:*}" "${name#*:}" >>"$conf/pjsip.conf"
   done
+  for name in 1261:dtls 1262:dtls 1263:sdes 1264:sdes; do
+    secure_endpoint "${name%:*}" "${name#*:}" >>"$conf/pjsip.conf"
+  done
+  if [[ -n "${2:-}" ]]; then
+    mkdir "$conf/tls"
+    cp "$2/ca.crt" "$conf/tls/ca.pem"
+    cp "$2/server.crt" "$2/server.key" "$conf/tls/"
+    cat "$2/server.crt" "$2/server.key" >"$conf/tls/server.pem"
+  fi
   printf '[general]\n[logfiles]\nconsole => notice,warning,error,debug,verbose\n' >"$conf/logger.conf"
   docker create --name "$NAT-pbx" --network "$1" "$PBX_IMAGE" >/dev/null \
     && docker cp -q "$conf/pjsip.conf" "$NAT-pbx:/etc/asterisk/" \
     && docker cp -q "$conf/logger.conf" "$NAT-pbx:/etc/asterisk/" || return 1
+  [[ ! -d "$conf/tls" ]] || docker cp -q "$conf/tls" "$NAT-pbx:/etc/asterisk/" || return 1
   rm -rf "$conf"
 }
 
@@ -71,6 +81,20 @@ password=test$1
 type=aor
 max_contacts=5
 X
+}
+
+# An account with video and keys, for a client behind a router: the PBX calls it by the connection it registered over.
+# WISESIP_NAT_BREAK=plain: without the keys.
+secure_endpoint() {  # <user> <dtls|sdes>
+  ice_endpoint "$1" yes | sed 's/^allow=ulaw$/allow=ulaw,h264/' | awk -v keys="$2" -v plain="${WISESIP_NAT_BREAK:-}" '
+    { print }
+    /^type=endpoint$/ {
+      print "max_audio_streams=1\nmax_video_streams=1\nforce_rport=yes\nrewrite_contact=yes"
+      if (plain == "plain") next
+      print "media_encryption=" keys
+      if (keys == "dtls") print "dtls_verify=fingerprint\ndtls_cert_file=/etc/asterisk/keys/asterisk.pem\ndtls_setup=actpass"
+    }
+    /^type=aor$/ { print "remove_existing=yes" }'
 }
 
 # Drop all UDP but SIP to and from the PBX's first address, each on arrival, so that the client's capture still shows it.

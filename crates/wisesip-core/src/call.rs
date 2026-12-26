@@ -7,15 +7,17 @@ use crate::client::{
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
+use crate::gather::together;
 use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
-use crate::ice::{Ice, IcePair, name};
+use crate::ice::{Ice, IcePair, name, name_video};
+use crate::line::Patience;
 use crate::live::VideoIo;
 use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
     MediaHandle, SilenceGuard, new_pair,
 };
 use crate::state::CallId;
-use crate::video::{VideoHandle, VideoOptions, VideoReport};
+use crate::video::{VideoHandle, VideoOptions, VideoReport, VideoSession};
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -287,8 +289,8 @@ pub enum CallError {
     InvalidCall(String),
     /// The audio source or sink cannot be used; nothing was sent.
     Audio(AudioSetupError),
-    /// The audio may only go through a relay ([`Ice::RelayOnly`]), and that is not possible; nothing
-    /// was sent.
+    /// The media may only go through relays ([`Ice::RelayOnly`]), and there is not one for each
+    /// stream; nothing was sent.
     Relay(&'static str),
 }
 
@@ -490,32 +492,26 @@ impl Client {
         let proxy = proxy.map_err(CallError::Transport)?;
         let contact = self.driver.contact_addr(proxy);
         let relay_only = self.ice == Ice::RelayOnly;
-        let (media, mut crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
-        let offers_dtls = |key: &LocalKey| key.dtls.is_some_and(|dtls| dtls.offered);
-        if relay_only && (video.enabled() || crypto.as_ref().is_some_and(offers_dtls)) {
-            return Err(CallError::Relay(
-                "a call with video or DTLS cannot use a relay yet",
-            ));
-        }
-        if let Some(key) = crypto.as_mut().filter(|_| relay_only) {
-            key.dtls = None;
-        }
-        let (video_session, local_video) = self
+        let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
+        let (mut video_session, mut local_video) = self
             .bind_video(&video)
             .await
             .map_err(CallError::Transport)?
             .unzip();
         let ids = Ids::new();
-        let dtls = crypto.as_ref().and_then(|key| key.dtls);
-        let without_ice = local_video.is_some() || dtls.is_some_and(|dtls| dtls.offered);
         let ice = self
             .describe_ice(&media, contact.ip())
             .map_err(CallError::Transport)?;
-        if ice.is_some() && without_ice {
-            tracing::warn!("no ICE: a call with video or DTLS cannot use it yet");
+        if let Some((session, local)) = video_session.as_ref().zip(local_video.as_mut()) {
+            local.ice = self
+                .describe_ice(session.sockets(), contact.ip())
+                .map_err(CallError::Transport)?;
         }
-        let ice = ice.filter(|_| !without_ice);
-        let gathering = ice.as_ref().and_then(|_| self.gather(&media, true));
+        let of_video = video_session.as_ref().map(VideoSession::sockets);
+        let gathering = together(
+            self.gather(&media, Patience::AUDIO, true),
+            of_video.and_then(|sockets| self.gather(sockets, Patience::VIDEO, true)),
+        );
         let mut local = LocalAudio {
             address: contact.ip(),
             port: media.local_port(),
@@ -527,13 +523,24 @@ impl Client {
         let mut media = media;
         if let Some(gathering) = gathering {
             let found = unless_ended(control, gathering).await?;
-            if !name(&mut local, &found, self.ice) {
-                return Err(CallError::Relay("there is no relay"));
+            let no_relay = CallError::Relay("there is no relay");
+            if let Some(found) = found.audio {
+                if !name(&mut local, &found, self.ice) {
+                    return Err(no_relay);
+                }
+                media = media.keeping(found.keeper, relay_only);
             }
-            media = media.keeping(found.keeper, relay_only);
+            if let Some((found, local)) = found.video.zip(local_video.as_mut()) {
+                if !name_video(local, &found, self.ice) {
+                    return Err(no_relay);
+                }
+                video_session = video_session.map(|v| v.keeping(found.keeper, relay_only));
+            }
         }
         let cname = format!("{}@{}", account.user, local.address);
         let media = media.with_ice(local.ice.clone(), Role::Controlling);
+        let video_ice = local_video.as_ref().and_then(|local| local.ice.clone());
+        let video_session = video_session.map(|v| v.with_ice(video_ice, Role::Controlling));
         let describe = |local: &LocalAudio| match &local_video {
             Some(local_video) => call_offer(local, local_video),
             None => audio_offer(local),

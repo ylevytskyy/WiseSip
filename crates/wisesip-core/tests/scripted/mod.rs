@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod far;
+pub mod log;
 pub mod relay;
 
 use bytes::Bytes;
@@ -775,4 +776,23 @@ pub fn audio_packet(seq: u16, n: Option<u8>) -> Vec<u8> {
 pub fn port_of(description: &str, kind: &str) -> u16 {
     let (_, line) = description.split_once(&format!("m={kind} ")).unwrap();
     line.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// Offer `lines` in the call that `ok` began, and give the answer.
+pub async fn offer_again(server: &Server, ok: &Response, cseq: u32, lines: &[String]) -> String {
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let offer = description(server.media.local_addr().unwrap().port(), &lines)
+        .replace("o=- 5 5", &format!("o=- 5 {}", 5 + cseq));
+    let to = ok.headers.get("To").unwrap();
+    server
+        .send
+        .send(request(server.port, Method::Invite, cseq, to, &offer))
+        .unwrap();
+    let answer = server.final_response_to(cseq).await;
+    assert_eq!(answer.status, 200);
+    server
+        .send
+        .send(request(server.port, Method::Ack, cseq, to, ""))
+        .unwrap();
+    String::from_utf8(answer.body.to_vec()).unwrap()
 }

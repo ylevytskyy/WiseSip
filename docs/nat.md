@@ -3,20 +3,20 @@
 Back to the [README](../README.md).
 
 A phone behind a router has a private address, which the other side cannot send media to. WiseSip is getting its own STUN, TURN and
-ICE for this. **The work is under way:** what there is today is in the Core and the `wisesip` CLI only. It takes audio calls through
+ICE for this. **The work is under way:** what there is today is in the Core and the `wisesip` CLI only. It takes calls through
 a router that keeps one public port for a phone's socket; it has been tested with Linux routers only. Where nothing goes directly,
-such as behind a router that gives a phone another public port for every destination, or in a network that blocks UDP, the audio can go
+such as behind a router that gives a phone another public port for every destination, or in a network that blocks UDP, a call can go
 through a TURN server.
 
 | | Today |
 | --- | --- |
 | STUN | `wisesip stun` asks a server for the public address. With `--stun <server>` a call offers that address |
-| ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default. Audio only, with the phone's own address and the public one |
-| TURN (a relay) | `--turn <server>` for the same calls, over UDP; `--turn-tcp` and `--turn-tls` for networks that block UDP. `--ice relay` sends all audio that way |
+| ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default: audio and video, with SDES or DTLS keys or without, with the phone's own address and the public one |
+| TURN (a relay) | `--turn <server>` for the same calls, over UDP; `--turn-tcp` and `--turn-tls` for networks that block UDP. `--ice relay` sends all media that way |
 | C ABI and the SDKs | No setting yet: their calls go without ICE |
 
 Without these, a call from behind a router needs a server that sends media back to where it came from, as Asterisk does with
-`rtp_symmetric=yes`. Use SDES keys there, not DTLS: see [Encrypted media](srtp.md#limits).
+`rtp_symmetric=yes`. Use SDES keys there, not DTLS: see [Encrypted media](srtp.md#limits). With ICE both work.
 
 SIP itself needs a server that answers to where a request came from (`rport`, RFC 3581, which our requests ask for over UDP) and
 reaches the phone there, or a connection over TCP or TLS: the phone's `Contact` still has its private address. In Asterisk these are
@@ -33,23 +33,26 @@ prints `public address <ip>:<port>`, as the server sees it. The server is `host`
 ## A call with ICE
 
 With `--ice on` each side lists its address in the call's description, both check which pair of addresses works, and the audio takes the
-pair that they agree on. The CLI then prints `ICE local=<address> remote=<address>`.
+pair that they agree on. The CLI then prints `ICE local=<address> remote=<address>`. The video has addresses and a pair of its own,
+which only the Core's log names.
 
-- **Behind a router, add `--stun <server>`.** The phone then asks for the public address of its audio before each call that it makes or
-  answers, offers it, and names it as the address of the call, so a far end without ICE gets it too. The asking takes at most a second:
-  after that the call goes on with the phone's own address. An incoming call rings at once and is answered when the asking is done.
+- **Behind a router, add `--stun <server>`.** The phone then asks for the public address of its audio, and of its video, before each call that it makes or
+  answers, offers it, and names it as the address of the call, so a far end without ICE gets it too. The asking takes at most a second, for both
+  together: after that the call goes on with the phone's own address. An incoming call rings at once and is answered when the asking is done.
   While the phone rings and during the call, a small packet to the STUN server every 15 s keeps the router from forgetting the address.
 - **A server on the phone's own network or VPN** is given the public address as well. If the call goes without ICE, it sends the audio
   there, and few routers take it back in: leave `--stun` out for such a server.
-- **The far end needs ICE too.** Without it the call is an ordinary one, and the audio goes to the address in the description. The same
-  holds when a server on the way has rewritten the address in the offer.
+- **The far end needs ICE too.** Without it the call is an ordinary one, and the media goes to the address in the description. The same
+  holds when a server on the way has rewritten the address in the offer. Audio and video are apart in this: one can have ICE and the
+  other not.
 - **A known gap:** when a server rewrites the address in the answer only, the side that called goes on without ICE and the side that
   answered still waits for it and sends nothing. The caller hears nothing, and with some servers neither side does. Leave ICE off behind
   such a server.
-- **Calls with video or with DTLS keys go without ICE.** SDES keys work with it.
-- **When no pair works**, no audio goes out, and a call in which nothing is heard ends after 30 s with `reason=media-timeout`. The CLI does
-  not say that ICE was the cause.
-- **Hold and resume** keep the pair. If the far end starts ICE again during the call, the call goes on without it.
+- **Nothing goes out before a pair works,** the DTLS handshake included, which begins on the pair.
+- **When no pair works**, no media goes out, and a call in which nothing is heard ends after 30 s with `reason=media-timeout`. The CLI does
+  not say that ICE was the cause. A call with DTLS keys that is still up when ICE gives up on the audio, after about 40 s, ends then
+  with `reason=no-media-keys`. When there is a pair for the audio only, the call goes on without pictures.
+- **Hold and resume** keep the pair. If the far end starts ICE again during the call, the stream that it began for goes on without it.
 
 ## A call through a relay
 
@@ -60,6 +63,7 @@ wisesip call 1003 --ice on --stun stun.example.com --turn turn.example.com --tur
 - **The server** is `host` or `host:port` (3478 when the port is left out) and speaks TURN with a long-term user name and password, as
   coturn does with `lt-cred-mech`. Tested with coturn 4.18. Without `--stun` it tells the phone its public address too, over UDP.
 - **The relay is the last choice.** ICE takes it when no direct pair works. A direct pair that is slow to answer can lose to it.
+- **The audio and the video have a relay each,** and one more each for RTCP when it has a port of its own.
 - **A relay costs its owner traffic**, so a phone asks for one only when a call begins, and gives it back when the call is over or
   is refused, or when the far end has no ICE. It is held, without media, for the length of a call that goes directly. A far end
   without ICE is told to send to the public address, or to the phone's own, not to the relay's; the offer of a call that goes out
@@ -88,8 +92,8 @@ wisesip call 1003 --transport tls --ice on --turn turn.example.com --turn-tls tu
 - **A far end without ICE needs `--ice relay`.** With `--ice on` it is told to send to the phone itself, which such a network blocks.
 - **The certificate** of the TURN server has to be for the host in `--turn-tls`, from an authority that the operating system trusts or
   that is in `--ca-file`. Otherwise the phone closes the connection before it names its user, and goes on without that server.
-- **When the connection stalls,** audio that has waited for 0.2 s is not sent any more, but what the system already holds, up to about
-  three seconds, still reaches the far end late. Of what reaches the phone late it plays half a second or so, throws the rest away
+- **When the connection stalls,** audio that has waited for 0.2 s is not sent any more, and video after a second, but what the system
+  already holds, up to about three seconds of audio, still reaches the far end late. Of the audio that reaches the phone late it plays half a second or so, throws the rest away
   and is in time again: in our live check within two seconds after a stall of 2.5 s. When the stall was shorter, up to about a
   second, and what has waited then comes slowly, less than twice as fast as it plays, that can take up to 22 seconds.
 - **When the connection is lost** during the call, the relay is lost with it. A call that goes directly goes on; one that needed the
@@ -100,15 +104,13 @@ An app gives the Core each way as a `TurnServer` of its own, with a `transport`,
 
 ### Relay only
 
-`--ice relay` sends and takes audio through the TURN server only, with a far end without ICE too. The description, the audio and its
-reports then name no address of the phone to the far end.
+`--ice relay` sends and takes audio and video through the TURN server only, with a far end without ICE too. The description, the media
+and its reports then name no address of the phone to the far end.
 
 - **SIP still names it:** the `Via`, `Contact` and `Call-ID` headers have the phone's own address. Whether the far end sees them is up
   to the SIP server.
-- **There is no call without a relay.** A call that goes out fails (`FAILED relay: …` in the CLI); one that comes in gets `480
-  Temporarily Unavailable`.
-- **Audio only, without DTLS keys.** A call out with video or DTLS keys is refused, a video call that comes in is answered without the
-  video, and one that has DTLS keys only is refused.
+- **There is no call without a relay,** for the video as well if there is one. A call that goes out fails (`FAILED relay: …` in the
+  CLI); one that comes in gets `480 Temporarily Unavailable`.
 
 ## Try it
 
@@ -159,6 +161,11 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 | `relay-tcp` | The router passes no UDP: a call to Asterisk has sound both ways through coturn over TCP, and is in time again 2 s after its connection stalled for a second |
 | `relay-tls` | The same over TLS with a stall of 2.5 s, and with `--ice relay` sound with an extension without ICE |
 | `relay-tls-badcert` | A TURN server whose certificate the client does not trust gets no message and no user name |
+| `nat-dtls-video` | Two clients behind a router each have a video call through Asterisk with DTLS keys: both hear and see the other, nothing is in the clear, and no media and no handshake leaves before ICE has a way |
+| `nat-sdes-video` | The same with SDES keys |
+| `relay-dtls-video` | `nat-dtls-video` where the routers pass UDP to the TURN server only |
+| `relay-tls-video` | `nat-dtls-video` where the caller's router passes no UDP: its audio and video go through coturn over TLS |
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
-`crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs` and `crates/wisesip-core/src/line.rs`.
+`crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs`,
+`crates/wisesip-core/src/path.rs` and `crates/wisesip-core/src/line.rs`.

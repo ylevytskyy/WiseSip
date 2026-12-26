@@ -11,7 +11,9 @@
 # they do on the internet: coturn gives a relayed address up when one cannot be sent.
 TURN_USER=anna
 TURN_PASSWORD=rig-secret-word
-TURN_NAME=turn.example.org  # what its certificate is for; the clients know it by their hosts file
+# What the certificate of both servers is for; the clients know them by their hosts file.
+TURN_NAME=turn.example.org
+PBX_NAME=pbx.example.org
 routers_rig_up() {
   local side
   docker image inspect "$PBX_IMAGE" >/dev/null || return 1
@@ -25,7 +27,9 @@ routers_rig_up() {
   [[ -n "$SERVER_IP" ]] || return 1
   linux_run -d --name "$NAT-proxy" --network "$NAT-out" "$LINUX_IMAGE" \
     /work/target/release/wisesip-testproxy --port 5060 >/dev/null || return 1
-  pbx_create "$NAT-out" && docker start "$NAT-pbx" >/dev/null || return 1
+  pbx_create "$NAT-out" "$TURN_TLS" && docker start "$NAT-pbx" >/dev/null || return 1
+  PBX_IP="$(nat_ip "$NAT-pbx" "$NAT-out")"
+  [[ -n "$PBX_IP" ]] || return 1
   router_up "$NAT-router" "$NAT-in" && router_up "$NAT-router2" "$NAT-in2" || return 1
   client_up client "$NAT-in" "$NAT-router" && client_up other "$NAT-in2" "$NAT-router2" || return 1
   docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-server" "$NAT_IMAGE" \
@@ -37,15 +41,14 @@ routers_rig_up() {
   ROUTER_OUT="$(nat_ip "$NAT-router" "$NAT-out")"
   ROUTER2_OUT="$(nat_ip "$NAT-router2" "$NAT-out")"
   PROXY_IP="$(nat_ip "$NAT-proxy" "$NAT-out")"
-  PBX_IP="$(nat_ip "$NAT-pbx" "$NAT-out")"
   CLIENT_IP="$(nat_ip "$NAT-client" "$NAT-in")"
   OTHER_IP="$(nat_ip "$NAT-other" "$NAT-in2")"
-  [[ -n "$ROUTER_OUT" && -n "$ROUTER2_OUT" && -n "$PROXY_IP" && -n "$PBX_IP" ]] || return 1
+  [[ -n "$ROUTER_OUT" && -n "$ROUTER2_OUT" && -n "$PROXY_IP" ]] || return 1
   [[ -n "$CLIENT_IP" && -n "$OTHER_IP" ]] || return 1
   pbx_ready
 }
 
-# A certificate of this run's own for the TURN server, the authority it is from (ca.crt), and another that knows nothing of it.
+# A certificate of this run's own for the TURN server and the PBX, the authority it is from (ca.crt), and another that knows nothing of it.
 turn_certificates() {
   TURN_TLS=".logs/nat/tls-$NAT"
   mkdir -p "$TURN_TLS" || return 1
@@ -55,9 +58,9 @@ turn_certificates() {
         -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign -keyout "$ca.key" -out "$ca.crt"
     done
     openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" -keyout server.key -out server.csr
-    printf "subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n" "$1" >server.ext
+    printf "subjectAltName=DNS:%s,DNS:%s\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n" "$1" "$2" >server.ext
     openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile server.ext -out server.crt
-    chmod 644 server.key  # coturn runs as another user' sh "$TURN_NAME"
+    chmod 644 server.key  # coturn runs as another user' sh "$TURN_NAME" "$PBX_NAME"
 }
 
 # no_udp on|off: router 1 passes no UDP on. `no_udp counts`: how many packets it dropped, and how many left it all the same.
@@ -108,7 +111,8 @@ router_up() {  # <name> <inner network>
 }
 
 client_up() {  # <name> <inner network> <its router>
-  linux_run -d --name "$NAT-$1" --network "$2" --add-host "$TURN_NAME:$SERVER_IP" "$LINUX_IMAGE" sleep infinity >/dev/null || return 1
+  linux_run -d --name "$NAT-$1" --network "$2" --add-host "$TURN_NAME:$SERVER_IP" --add-host "$PBX_NAME:$PBX_IP" \
+    "$LINUX_IMAGE" sleep infinity >/dev/null || return 1
   docker run --rm --init --cap-add NET_ADMIN --network "container:$NAT-$1" "$NAT_IMAGE" \
     ip route replace default via "$(nat_ip "$3" "$2")"
 }

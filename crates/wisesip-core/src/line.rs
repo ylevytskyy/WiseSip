@@ -1,6 +1,6 @@
-//! A connection to a TURN server, over TCP or TLS, for one of the sockets of a call's audio.
+//! A connection to a TURN server, over TCP or TLS, for one of the sockets of a call's stream.
 //!
-//! A connection that stalls keeps everything and brings it late, when audio is of no use any more. So
+//! A connection that stalls keeps everything and brings it late, when it is of no use any more. So
 //! little may wait in the system, and what waits here for too long is thrown away.
 
 use crate::tls::{TlsProvider, TlsStream};
@@ -19,12 +19,31 @@ use tokio::{
 };
 use wisesip_ice::{Class, Framer, Message, framed};
 
-/// Audio that has waited longer than this is not sent any more.
-const OLDEST: Duration = Duration::from_millis(200);
-/// How much the system may hold that the server has not got yet: a second and a half of audio, and on
-/// Linux, which doubles it, up to three. Less would be too little for a slow round trip, and what it
-/// holds cannot be thrown away.
-const UNSENT: u32 = 16 * 1024;
+/// How much of a stream may wait for a connection that is slower than it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Patience {
+    /// Media that has waited longer than this is not sent any more.
+    oldest: Duration,
+    /// How much the system may hold that the server has not got yet. What it holds cannot be thrown
+    /// away. Linux doubles this.
+    unsent: u32,
+}
+
+impl Patience {
+    /// The system holds a second and a half of audio, and on Linux up to three. Less would be too
+    /// little for a slow round trip.
+    pub(crate) const AUDIO: Patience = Patience {
+        oldest: Duration::from_millis(200),
+        unsent: 16 * 1024,
+    };
+    /// A whole picture goes out at once, and a slow connection needs its time for it. Without its
+    /// end it is of no use, and the next one is as big.
+    pub(crate) const VIDEO: Patience = Patience {
+        oldest: Duration::from_secs(1),
+        unsent: 64 * 1024,
+    };
+}
+
 /// How many messages of a relay wait for the call to take them, before the server has to wait.
 pub(crate) const WAITING: usize = 64;
 
@@ -40,14 +59,15 @@ pub(crate) struct Came {
 pub(crate) async fn connect(
     server: SocketAddr,
     tls: Option<(&str, &dyn TlsProvider)>,
+    patience: Patience,
 ) -> io::Result<Box<dyn TlsStream>> {
     let socket = match server {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
-    socket.set_send_buffer_size(UNSENT)?;
+    socket.set_send_buffer_size(patience.unsent)?;
     let stream = socket.connect(server).await?;
-    // Each packet of audio matters now.
+    // Each packet matters now.
     stream.set_nodelay(true)?;
     Ok(match tls {
         Some((name, provider)) => provider.connect(name, stream).await?,
@@ -73,8 +93,9 @@ impl Line {
         stream: Box<dyn TlsStream>,
         (relay, component): (usize, u8),
         to: mpsc::Sender<Came>,
+        patience: Patience,
     ) -> Line {
-        let out = Arc::<Outbox>::default();
+        let out = Arc::new(Outbox::new(patience.oldest));
         let waiting = out.clone();
         let task = tokio::spawn(async move {
             let (reader, writer) = tokio::io::split(stream);
@@ -137,25 +158,33 @@ async fn write(mut stream: impl AsyncWrite + Unpin, waiting: &Outbox) -> io::Err
 }
 
 /// What waits to go out.
-#[derive(Default)]
 struct Outbox {
+    oldest: Duration,
     waiting: Mutex<VecDeque<(Instant, Vec<u8>)>>,
     more: Notify,
 }
 
-/// What the server has to get, however late: all but audio, and what is lost like audio.
+/// What the server has to get, however late: all but media, and what is lost like media.
 fn is_request(message: &[u8]) -> bool {
     Message::parse(message).is_ok_and(|message| message.class() == Class::Request)
 }
 
 impl Outbox {
+    fn new(oldest: Duration) -> Outbox {
+        Outbox {
+            oldest,
+            waiting: Mutex::default(),
+            more: Notify::new(),
+        }
+    }
+
     fn locked(&self) -> MutexGuard<'_, VecDeque<(Instant, Vec<u8>)>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn push(&self, message: Vec<u8>) {
         let mut waiting = self.locked();
-        waiting.retain(|(since, message)| since.elapsed() <= OLDEST || is_request(message));
+        waiting.retain(|(since, message)| since.elapsed() <= self.oldest || is_request(message));
         waiting.push_back((Instant::now(), framed(message)));
         drop(waiting);
         self.more.notify_one();
@@ -164,7 +193,7 @@ impl Outbox {
     fn take(&self) -> Option<Vec<u8>> {
         let mut waiting = self.locked();
         while let Some((since, message)) = waiting.pop_front() {
-            if since.elapsed() <= OLDEST || is_request(&message) {
+            if since.elapsed() <= self.oldest || is_request(&message) {
                 return Some(message);
             }
         }
@@ -210,11 +239,12 @@ mod tests {
         listener.set_recv_buffer_size(4096).unwrap();
         listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener: TcpListener = listener.listen(1).unwrap();
-        let connected = connect(listener.local_addr().unwrap(), None);
+        let connected = connect(listener.local_addr().unwrap(), None, Patience::AUDIO);
         let (stream, accepted) = tokio::join!(connected, listener.accept());
         let (to, _come) = mpsc::channel(WAITING);
-        let line = Line::new(stream.unwrap(), (0, 1), to);
+        let line = Line::new(stream.unwrap(), (0, 1), to, Patience::AUDIO);
         let mut server = accepted.unwrap().0;
+        const OLDEST: Duration = Patience::AUDIO.oldest;
         let start = Instant::now();
         let stall = Duration::from_secs(2);
 
@@ -267,13 +297,44 @@ mod tests {
         assert_eq!(requests, 1);
     }
 
+    /// A picture of 60 kB, given at once, over a connection that takes 125 kB a second.
+    #[tokio::test]
+    async fn a_big_picture_goes_whole_over_a_slow_connection() {
+        const PACKETS: usize = 60;
+        for (patience, whole) in [(Patience::AUDIO, false), (Patience::VIDEO, true)] {
+            let (ours, mut server) = tokio::io::duplex(4096);
+            let (to, _come) = mpsc::channel(WAITING);
+            let line = Line::new(Box::new(ours), (0, 1), to, patience);
+            for n in 0..PACKETS {
+                let mut message = vec![0x40, 0, 0x03, 0xe8, n as u8];
+                message.resize(4 + 1000, 0);
+                line.send(message);
+            }
+            let (mut framer, mut buffer) = (Framer::new(), vec![0; 1250]);
+            let mut come = Vec::new();
+            loop {
+                sleep(Duration::from_millis(10)).await;
+                let read = server.read(&mut buffer);
+                let Ok(read) = tokio::time::timeout(Duration::from_millis(300), read).await else {
+                    break;
+                };
+                framer.push(&buffer[..read.unwrap()]);
+                while let Some(message) = framer.next_message() {
+                    come.push(usize::from(message.unwrap()[4]));
+                }
+            }
+            let all: Vec<_> = (0..PACKETS).collect();
+            assert_eq!(come == all, whole, "{come:?} with {patience:?}");
+        }
+    }
+
     /// The end of a connection is said once, with the reason, after everything that came before it.
     #[tokio::test]
     async fn the_end_of_a_connection_is_told_after_what_came_before_it() {
         for (last, why) in [(&b""[..], "closed"), (b"HTTP", "not TURN")] {
             let (ours, mut theirs) = tokio::io::duplex(64);
             let (to, mut come) = mpsc::channel(WAITING);
-            let _line = Line::new(Box::new(ours), (3, 2), to);
+            let _line = Line::new(Box::new(ours), (3, 2), to, Patience::AUDIO);
             theirs.write_all(b"\x40\x00\x00\x01a\0\0\0").await.unwrap();
             theirs.write_all(last).await.unwrap();
             drop(theirs);

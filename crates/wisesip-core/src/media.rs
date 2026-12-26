@@ -3,10 +3,11 @@
 
 use crate::client::Ids;
 use crate::gate::{OwnedGate, SendGate};
-use crate::gather::{Act, Keeper, Kept, Out, Way};
-use crate::ice::{IcePair, Route, is_stun};
+use crate::gather::{Keeper, Kept};
+use crate::ice::{IcePair, Route};
 use crate::line::Came;
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
+use crate::path::{Change, Next, Path};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use crate::state::CallId;
 use std::{
@@ -31,7 +32,7 @@ use wisesip_audio::{
     tone::Tone,
     wav,
 };
-use wisesip_ice::{Received, Role};
+use wisesip_ice::Role;
 use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, IceDescription, Negotiated};
 
 /// The only sample rate there is before other codecs arrive.
@@ -319,19 +320,19 @@ impl SourceLock {
         false
     }
 
-    /// [`admit`](Self::admit), unless there is a `route`: then the far end's addresses are known,
-    /// and it may use any of them.
-    fn admit_by(
+    /// [`admit`](Self::admit), unless ICE has said whether it knows `from`: the far end may use any
+    /// address that ICE has of it.
+    pub(crate) fn admit_by(
         &mut self,
-        route: Option<&Route>,
+        known: Option<bool>,
         from: SocketAddr,
         expected: SocketAddr,
         is_packet: impl FnOnce() -> bool,
     ) -> bool {
-        let Some(route) = route else {
+        let Some(known) = known else {
             return self.admit(from, expected, is_packet);
         };
-        let known = route.knows(from) && is_packet();
+        let known = known && is_packet();
         self.foreign += u64::from(!known);
         known
     }
@@ -469,9 +470,46 @@ impl MediaSession {
         protection
     }
 
-    /// The next datagram that waits in the RTP socket now, though the runtime may not have seen it.
-    fn next_waiting(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
-        self.waiting.recv_from(buf).ok()
+    /// Whether the way to the far end may be another than its description says, or has to be kept.
+    pub(crate) fn needs_path(&self) -> bool {
+        self.ice.is_some() || self.keeper.is_some() || self.relay_only
+    }
+
+    /// The way of this stream to `far`, whose side of ICE is `theirs`, and the pair that ICE chooses.
+    pub(crate) fn into_path(
+        self,
+        stream: &'static str,
+        far: FarEnd,
+        theirs: Option<&IceDescription>,
+    ) -> (Path, watch::Receiver<Option<IcePair>>) {
+        let route = self.ice.as_ref().zip(theirs);
+        let route = route.and_then(|((ours, role), far)| {
+            Route::new(ours, *role, far)
+                .inspect_err(|e| tracing::warn!("no ICE for {stream}: {e}"))
+                .ok()
+        });
+        if self.ice.is_some() && route.is_none() {
+            let remote = far.remote;
+            tracing::info!("{stream} goes without ICE: the far end's is at {remote}");
+        }
+        let (paired, pair) = watch::channel(None);
+        let path = Path {
+            stream,
+            rtp: self.rtp,
+            waiting: self.waiting,
+            rtcp: self.rtcp,
+            keeper: self.keeper,
+            kept: Kept::default(),
+            route,
+            through_relay: self.relay_only,
+            relay_only: self.relay_only,
+            strays: Arc::default(),
+            no_way: false,
+            paired,
+            remote: far.remote,
+            muxed: far.rtcp_mux,
+        };
+        (path, pair)
     }
 
     /// The RTP port, for the session description.
@@ -560,46 +598,30 @@ impl MediaSession {
             negotiated.direction,
             Direction::SendRecv | Direction::SendOnly
         );
-        let route = self.ice.as_ref().zip(negotiated.ice.as_ref());
-        let route = route.and_then(|((ours, role), far)| {
-            Route::new(ours, *role, far)
-                .inspect_err(|e| tracing::warn!("no ICE: {e}"))
-                .ok()
-        });
-        if self.ice.is_some() && route.is_none() {
-            tracing::info!(
-                "this call goes without ICE: the far end's audio is at {}",
-                negotiated.remote
-            );
-        }
-        let (paired, pair) = watch::channel(None);
+        let far = FarEnd {
+            remote: negotiated.remote,
+            rtcp_mux: negotiated.rtcp_mux,
+            ice: negotiated.ice.is_some(),
+        };
+        let protection = self.protection(negotiated.crypto.as_ref(), far);
+        let far = FarEnd {
+            rtcp_mux: protection.is_muxed(),
+            ..far
+        };
+        let (path, pair) = self.into_path("audio", far, negotiated.ice.as_ref());
         let run = Run {
-            kept: Kept::default(),
-            through_relay: self.relay_only,
-            strays: 0,
-            route,
-            no_way: false,
-            paired,
+            path,
             failed,
             heard: heard.clone(),
             sent: sent.clone(),
             gate: gate.clone(),
             commands: command_rx,
-            protection: self.protection(
-                negotiated.crypto.as_ref(),
-                FarEnd {
-                    remote: negotiated.remote,
-                    rtcp_mux: negotiated.rtcp_mux,
-                    ice: negotiated.ice.is_some(),
-                },
-            ),
-            session: self,
+            protection,
             stream,
             source,
             sink,
             rtp_lock: SourceLock::default(),
             rtcp_lock: SourceLock::default(),
-            remote: negotiated.remote,
             sending,
             flowing: sending,
         };
@@ -814,25 +836,13 @@ struct Run {
     sent: Arc<AtomicU64>,
     gate: SendGate,
     commands: mpsc::UnboundedReceiver<MediaCommand>,
-    session: MediaSession,
+    path: Path,
     protection: Protection,
-    /// With ICE: it says where the far end is, and `remote` does not.
-    route: Option<Route>,
-    /// The relay, and the routers' mappings.
-    kept: Kept,
-    /// Without ICE the far end is reached through the relay.
-    through_relay: bool,
-    /// What came past the relay when nothing may.
-    strays: u64,
-    /// ICE has given up, unless the far end begins again.
-    no_way: bool,
-    paired: watch::Sender<Option<IcePair>>,
     stream: AudioStream,
     source: AudioSource,
     sink: AudioSink,
     rtp_lock: SourceLock,
     rtcp_lock: SourceLock,
-    remote: SocketAddr,
     sending: bool,
     /// We send, and there are the keys for it: the stream is not paused.
     flowing: bool,
@@ -842,7 +852,7 @@ struct Run {
 impl Run {
     /// Pause or resume the stream after a change of direction or keys.
     fn flow(&mut self) {
-        let flowing = self.sending && self.protection.is_ready() && self.rtp_to().is_some();
+        let flowing = self.sending && self.protection.is_ready() && self.path.way(1).is_some();
         if self.flowing && !flowing {
             self.stream.pause(Instant::now());
         } else if !self.flowing && flowing {
@@ -855,144 +865,19 @@ impl Run {
         self.flowing = flowing;
     }
 
-    /// Where RTP goes: with ICE, nowhere before it has found the way.
-    fn rtp_to(&self) -> Option<Way> {
-        self.way(1, self.remote)
-    }
-
-    /// The component RTCP goes by, and where to.
-    fn rtcp_to(&self) -> Option<(u8, Way)> {
-        let muxed = self.protection.is_muxed();
-        let component = if muxed { 1 } else { 2 };
-        let way = self.way(component, rtcp_address(self.remote, muxed))?;
-        Some((component, way))
-    }
-
-    /// The way of `component`, which without ICE leads to `described`.
-    fn way(&self, component: u8, described: SocketAddr) -> Option<Way> {
-        let relayed = self.through_relay;
-        match &self.route {
-            Some(route) => route.to(component),
-            None if relayed && !self.kept.reaches(component, described) => None,
-            None => Some(Way {
-                to: described,
-                relayed,
-            }),
-        }
-    }
-
-    fn socket(&self, component: u8) -> &UdpSocket {
-        match component {
-            1 => &self.session.rtp,
-            _ => &self.session.rtcp,
-        }
-    }
-
     /// Take over what was kept until now, and what came meanwhile.
     async fn begin(&mut self) {
-        if let Some(keeper) = self.session.keeper.take() {
-            self.kept = keeper.hand_over().await;
+        for (component, datagram, from) in self.path.begin().await {
+            self.take(component, &datagram, from).await;
         }
-        match &self.route {
-            Some(route) => {
-                for (component, far) in route.far() {
-                    self.kept.permit(*component, *far);
-                }
-                if !route.has_rtcp() {
-                    self.kept.release(2);
-                }
-            }
-            None if !self.through_relay => {
-                self.kept.release(1);
-                self.kept.release(2);
-            }
-            None => {}
-        }
-        self.keep().await;
-        for early in self.kept.take_early() {
-            self.take(early.component, early.relayed, &early.datagram, early.from)
-                .await;
-        }
-    }
-
-    /// Send what keeps the relay and the routers' mappings.
-    async fn keep(&mut self) {
-        let muxed = self.protection.is_muxed();
-        match &self.route {
-            Some(route) => {
-                for component in [1, 2] {
-                    if let Some(way) = route.to(component).filter(|way| way.relayed) {
-                        self.kept.bind(component, way.to);
-                    }
-                }
-            }
-            None if self.through_relay => {
-                self.kept.bind(1, self.remote);
-                if !muxed {
-                    self.kept.bind(2, rtcp_address(self.remote, false));
-                }
-            }
-            None => {}
-        }
-        while let Act::Send(component, to, datagram) = self.kept.poll(Instant::now()) {
-            let _ = self.socket(component).send_to(&datagram, to).await;
-        }
-    }
-
-    /// Go on with ICE, if there is any.
-    async fn look_for_a_way(&mut self) {
-        let Some(route) = &mut self.route else {
-            return;
-        };
-        while let Some((component, way, datagram)) = route.next() {
-            let socket = match component {
-                _ if way.relayed => {
-                    self.kept.send(component, way.to, &datagram);
-                    continue;
-                }
-                1 => &self.session.rtp,
-                _ => &self.session.rtcp,
-            };
-            let _ = socket.send_to(&datagram, way.to).await;
-        }
-        let pair = route.pair();
-        let new = self.paired.send_if_modified(|told| {
-            let new = pair != *told;
-            *told = pair;
-            new
-        });
-        if new && let Some(pair) = pair {
-            tracing::info!("ICE chose {} to {}", pair.local, pair.remote);
-        }
-        let failed = route.has_failed();
-        if failed && !self.no_way {
-            tracing::warn!("ICE found no way to the far end: no audio goes out");
-        }
-        self.no_way = failed;
-        self.keep().await;
         self.flow();
-    }
-
-    /// Take a datagram of ICE's own, and say whether it was one.
-    async fn take_check(
-        &mut self,
-        component: u8,
-        relayed: bool,
-        datagram: &[u8],
-        from: SocketAddr,
-    ) -> bool {
-        match &mut self.route {
-            Some(route) if is_stun(datagram) => route.receive(component, relayed, from, datagram),
-            _ => return false,
-        }
-        self.look_for_a_way().await;
-        true
     }
 
     /// Go on with the DTLS handshake, if there is one.
     async fn handshake(&mut self, arrived: Option<(&[u8], SocketAddr)>) {
-        for (datagram, to) in self.protection.handshake(arrived, Instant::now()) {
-            let _ = self.session.rtp.send_to(&datagram, to).await;
+        let reach = self.path.reach();
+        for (datagram, to) in self.protection.handshake(arrived, reach, Instant::now()) {
+            self.path.send_dtls(datagram, to).await;
         }
         self.failed.send_if_modified(|failed| {
             let changed = self.protection.has_failed() && !*failed;
@@ -1006,42 +891,24 @@ impl Run {
         self.flow();
     }
 
-    /// Take what came on the socket of `component`: from the relay, or from anybody else.
+    /// Take what came on the socket of `component`.
     async fn arrived(&mut self, component: u8, datagram: &[u8], from: SocketAddr) {
-        match self.kept.receive(component, from, datagram) {
-            Received::Data { peer, data } => self.take(component, true, data, peer).await,
-            Received::Handled => {
-                self.keep().await;
-                self.flow();
-            }
-            Received::Other => self.take(component, false, datagram, from).await,
+        match self.path.arrived(component, datagram, from).await {
+            Some((data, from)) => self.take(component, data, from).await,
+            None => self.flow(),
         }
     }
 
     /// Take what came over the connection to a relay.
     async fn came(&mut self, came: Came) {
-        match self.kept.take(came) {
-            Some((component, from, data)) => self.take(component, true, &data, from).await,
-            None => {
-                self.keep().await;
-                self.flow();
-            }
+        match self.path.came(came).await {
+            Some((component, data, from)) => self.take(component, &data, from).await,
+            None => self.flow(),
         }
     }
 
-    /// Take what `from` sent to `component`, through the relay when `relayed`.
-    async fn take(&mut self, component: u8, relayed: bool, datagram: &[u8], from: SocketAddr) {
-        if self.session.relay_only && !relayed {
-            self.strays += 1;
-            return;
-        }
-        // With one port for both, nothing of the call comes to the other.
-        if component == 2 && self.protection.is_muxed() {
-            return;
-        }
-        if self.take_check(component, relayed, datagram, from).await {
-            return;
-        }
+    /// Take what `from` sent to `component` of the stream.
+    async fn take(&mut self, component: u8, datagram: &[u8], from: SocketAddr) {
         if component == 2 {
             self.take_rtcp(datagram, from);
             return;
@@ -1049,6 +916,7 @@ impl Run {
         match self.protection.kind_of(datagram) {
             Arrived::Rtp => self.take_rtp(datagram, from),
             Arrived::Rtcp => self.take_rtcp(datagram, from),
+            Arrived::Dtls if self.path.knows(from) == Some(false) => {}
             Arrived::Dtls => self.handshake(Some((datagram, from))).await,
         }
     }
@@ -1058,7 +926,7 @@ impl Run {
         if let Some(packet) = self.protection.open_rtp(datagram)
             && self
                 .rtp_lock
-                .admit_by(self.route.as_ref(), from, self.remote, || {
+                .admit_by(self.path.knows(from), from, self.path.remote, || {
                     wisesip_rtp::RtpPacket::parse(&packet).is_ok()
                 })
         {
@@ -1068,11 +936,11 @@ impl Run {
     }
 
     fn take_rtcp(&mut self, datagram: &[u8], from: SocketAddr) {
-        let expected = rtcp_address(self.remote, self.protection.is_muxed());
+        let expected = rtcp_address(self.path.remote, self.path.muxed);
         if let Some(packet) = self.protection.open_rtcp(datagram)
             && self
                 .rtcp_lock
-                .admit_by(self.route.as_ref(), from, expected, || {
+                .admit_by(self.path.knows(from), from, expected, || {
                     wisesip_rtp::parse_rtcp(&packet).is_ok()
                 })
         {
@@ -1084,32 +952,9 @@ impl Run {
     /// Send `frame`, or the digit that is due instead, unless the end of the call has begun:
     /// then it does not count as sent either.
     async fn send(&mut self, frame: &[i16; FRAME_SAMPLES]) {
-        let Some(way) = self.rtp_to() else {
-            return;
-        };
-        // Made and encrypted once: a packet that has to wait for the socket goes out as it is.
-        let mut made = None;
-        while self.session.rtp.writable().await.is_ok() {
-            // Nothing may wait inside the gate.
-            let sent = self.gate.pass(|| {
-                let made = made.get_or_insert_with(|| {
-                    let packet = self.protection.seal_rtp(self.stream.send_frame(frame))?;
-                    self.kept.frame(1, way, packet)
-                });
-                match made {
-                    Some(Out::Datagram(to, packet)) => self.session.rtp.try_send_to(packet, *to),
-                    Some(Out::Taken) => Ok(0),
-                    None => Err(io::Error::other("no keys for the packet, or no way")),
-                }
-            });
-            match sent {
-                Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Some(Ok(_)) => {
-                    self.sent.fetch_add(1, Ordering::AcqRel);
-                    return;
-                }
-                Some(Err(_)) | None => return,
-            }
+        let make = || self.protection.seal_rtp(self.stream.send_frame(frame));
+        if self.path.send_rtp(&self.gate, make).await {
+            self.sent.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1118,7 +963,6 @@ impl Run {
         let mut rtp = [0u8; 2048];
         let mut rtcp = [0u8; 2048];
         self.begin().await;
-        self.flow();
         loop {
             tokio::select! {
                 // Stopped, or the handle was dropped.
@@ -1130,24 +974,15 @@ impl Run {
                         }
                     }
                     MediaCommand::Direct { sending, far, keys, applied } => {
-                        // Without ICE from here on: the address in the description counts again.
-                        let ended = self.route.is_some() && far.is_some_and(|new| !new.ice);
-                        if ended {
-                            // Where only the relay led to the far end, it still does.
-                            let relayed = self.rtp_to().is_some_and(|way| way.relayed);
-                            self.through_relay |= relayed;
-                            self.route = None;
-                        }
-                        // A session refresh, or a hold, moves nothing: the lock stays. Nor does an
-                        // address in a description when ICE has its own.
-                        let moved = self.route.is_none()
-                            && far.is_some_and(|new| new.remote != self.remote);
-                        self.remote = far.map_or(self.remote, |new| new.remote);
+                        let Change { moved, ended } =
+                            Change::of(self.path.route.is_some(), self.path.remote, far);
                         if let Some(keys) = keys {
-                            self.protection.reinvited(&keys, moved, self.remote);
+                            let remote = far.map_or(self.path.remote, |new| new.remote);
+                            self.protection.reinvited(&keys, moved, remote);
                         }
                         let other_port =
                             far.is_some_and(|new| self.protection.share_port(new.rtcp_mux));
+                        self.path.direct(far, self.protection.is_muxed()).await;
                         if moved || ended {
                             self.rtp_lock.release();
                         }
@@ -1155,7 +990,6 @@ impl Run {
                             self.rtcp_lock.release();
                         }
                         self.sending = sending;
-                        self.keep().await;
                         self.flow();
                         let _ = applied.send(Mark {
                             sent: self.sent.load(Ordering::Acquire),
@@ -1173,19 +1007,19 @@ impl Run {
                     // Before the look at the handshake: packets that wait, because we are late, are
                     // no silence of the far end.
                     for _ in 0..READS_PER_TICK {
-                        let Some((n, from)) = self.session.next_waiting(&mut rtp) else {
+                        let Some((n, from)) = self.path.next_waiting(&mut rtp) else {
                             break;
                         };
                         self.arrived(1, &rtp[..n], from).await;
                     }
                     for _ in 0..READS_PER_TICK {
-                        let Ok(came) = self.kept.came.try_recv() else {
+                        let Ok(came) = self.path.kept.came.try_recv() else {
                             break;
                         };
                         self.came(came).await;
                     }
-                    self.look_for_a_way().await;
-                    self.keep().await;
+                    self.path.look_for_a_way().await;
+                    self.path.keep().await;
                     self.handshake(None).await;
                     let now = Instant::now();
                     let frame = self.source.next_frame();
@@ -1196,30 +1030,27 @@ impl Run {
                     let received = self.stream.frame_arrival();
                     tap_received(received, || self.sink.write(&frame));
                     let report = self.stream.poll_rtcp(now);
-                    if let Some((component, way)) = self.rtcp_to()
-                        && let Some(report) = report.and_then(|r| self.protection.seal_rtcp(r))
-                        && let Some(Out::Datagram(to, report)) =
-                            self.kept.frame(component, way, report)
-                    {
-                        let _ = self.socket(component).send_to(&report, to).await;
+                    if let Some(report) = report.and_then(|r| self.protection.seal_rtcp(r)) {
+                        self.path.send_rtcp(report).await;
                     }
                 }
-                Ok((n, from)) = self.session.rtp.recv_from(&mut rtp) => {
-                    self.arrived(1, &rtp[..n], from).await;
-                }
-                Ok((n, from)) = self.session.rtcp.recv_from(&mut rtcp) => {
-                    self.arrived(2, &rtcp[..n], from).await;
-                }
-                Some(came) = self.kept.came.recv() => self.came(came).await,
+                next = self.path.next(&mut rtp, &mut rtcp) => match next {
+                    Next::Datagram(1, n, from) => self.arrived(1, &rtp[..n], from).await,
+                    Next::Datagram(component, n, from) => {
+                        self.arrived(component, &rtcp[..n], from).await;
+                    }
+                    Next::Came(came) => self.came(came).await,
+                },
             }
         }
-        tokio::spawn(self.kept.leave(self.session.sockets()));
+        let strays = self.path.strays.load(Ordering::Relaxed);
+        tokio::spawn(self.path.leave());
         self.sink.finish();
         MediaEnd {
             stats: self.stream.stats(),
             dtmf_sent: self.stream.dtmf_sent().to_string(),
             dtmf_received: self.stream.dtmf_received().to_string(),
-            foreign: self.rtp_lock.foreign() + self.rtcp_lock.foreign() + self.strays,
+            foreign: self.rtp_lock.foreign() + self.rtcp_lock.foreign() + strays,
         }
     }
 }
@@ -1245,10 +1076,16 @@ mod tests {
         let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         far.send_to(b"now", ("127.0.0.1", session.local_port()))
             .unwrap();
+        let to = FarEnd {
+            remote: far.local_addr().unwrap(),
+            rtcp_mux: false,
+            ice: false,
+        };
+        let (path, _pair) = session.into_path("audio", to, None);
         // It may be on its way for a moment. Without an `await` the runtime does not look.
         let read = (0..1000).find_map(|_| {
             std::thread::sleep(Duration::from_millis(1));
-            session.next_waiting(&mut [0; 8])
+            path.next_waiting(&mut [0; 8])
         });
         assert_eq!(read, Some((3, far.local_addr().unwrap())));
     }

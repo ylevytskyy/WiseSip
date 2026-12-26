@@ -18,9 +18,9 @@ use std::{
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
-    AgreedKeys, CallNegotiated, Direction, InlineKey, LocalAudio, LocalVideo, SessionDescription,
-    accept_call_answer, answer_call_limited, as_offer, has_unusable_video_keys, reoffer,
-    without_ice,
+    AgreedKeys, CallNegotiated, Direction, IceDescription, InlineKey, LocalAudio, LocalVideo,
+    MediaKind, SessionDescription, accept_call_answer, answer_call_limited, as_offer,
+    has_unusable_video_keys, reoffer, without_ice,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage,
@@ -297,9 +297,13 @@ fn remotes_of(agreed: &CallNegotiated) -> (SocketAddr, Option<SocketAddr>) {
 }
 
 /// The far end's ICE user name, new with every start of ICE.
-fn ice_of(agreed: &CallNegotiated) -> Option<String> {
-    let ice = agreed.audio.ice.as_ref()?;
-    Some(ice.ufrag.clone())
+fn ice_of(agreed: &CallNegotiated) -> [Option<String>; 2] {
+    let ufrag = |ice: Option<&IceDescription>| ice.map(|ice| ice.ufrag.clone());
+    let video = agreed.video.as_ref();
+    [
+        ufrag(agreed.audio.ice.as_ref()),
+        ufrag(video.and_then(|video| video.ice.as_ref())),
+    ]
 }
 
 /// The state a call needs to answer the far end's re-INVITEs and to send its own.
@@ -322,7 +326,7 @@ pub(crate) struct Reoffers {
     crypto: Option<AgreedKeys>,
     video_crypto: Option<AgreedKeys>,
     /// The ICE user name of the far end while the audio goes where ICE says.
-    ice: Option<String>,
+    ice: [Option<String>; 2],
     /// Session refreshes of ours that were answered with a 2xx.
     refreshes_sent: u32,
     /// Re-INVITEs of the far end that changed nothing.
@@ -774,11 +778,14 @@ impl Reoffers {
             self.sending = audio_sends || video_sends;
             self.crypto = agreed.audio.crypto.clone();
             if agreed.audio.ice.is_none() {
-                self.ice = None;
+                self.ice[0] = None;
             }
             // Video that is declined keeps its keys: it may come back with them.
             if let Some(video) = video_agreed {
                 self.video_crypto = video.crypto.clone();
+                if video.ice.is_none() {
+                    self.ice[1] = None;
+                }
             }
         }
         // Each stream first, so that none sends a packet after the 2xx or the 200 goes out.
@@ -809,7 +816,7 @@ impl Reoffers {
                     video_agreed.map(|v| FarEnd {
                         remote: v.remote,
                         rtcp_mux: v.rtcp_mux,
-                        ice: false,
+                        ice: v.ice.is_some(),
                     }),
                     video_agreed.and_then(|v| {
                         stream_keys(
@@ -955,10 +962,14 @@ impl Reoffers {
         let plain;
         let mut taken = offer;
         let mut agreed = answer(taken, &local, local_video.as_ref())?;
-        // ICE that begins, or begins again, is answered without: the audio then goes to the address
+        // ICE that begins, or begins again, is answered without: the stream then goes to the address
         // in the description.
-        if agreed.1.audio.ice.is_some() && ice_of(&agreed.1) != self.ice {
-            plain = without_ice(offer);
+        let new: Vec<_> = ice_of(&agreed.1).into_iter().zip(&self.ice).collect();
+        let same = |of: usize| new[of].0.is_none() || new[of].0 == *new[of].1;
+        if !same(0) || !same(1) {
+            plain = without_ice(offer, |line| {
+                same(usize::from(line.kind == MediaKind::Video))
+            });
             taken = &plain;
             agreed = answer(taken, &local, local_video.as_ref())?;
         }
@@ -1110,6 +1121,7 @@ mod tests {
         let video = LocalVideo {
             port: 4002,
             crypto: Some(key(2)),
+            ice: None,
         };
         let roles = |agreed: &CallNegotiated| {
             let video = agreed.video.as_ref().unwrap();

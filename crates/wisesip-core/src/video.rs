@@ -1,13 +1,16 @@
 //! The video of one call: two UDP sockets of their own (RTP and RTCP, never the audio's), and a
-//! thread that runs the sans-IO [`VideoStream`] on them. Encoding and decoding take whole
+//! thread that runs the sans-IO [`VideoStream`] on them, or on a [`Link`] to the task that has them
+//! when the stream goes by ICE or a relay. Encoding and decoding take whole
 //! milliseconds, so they run on that thread, away from the audio tick and the SIP timers.
 
 use crate::client::Ids;
 use crate::gate::SendGate;
+use crate::gather::Keeper;
 use crate::live::{VideoFeed, VideoIo};
 use crate::media::{
     FarEnd, Heard, KeysFailed, Mark, MediaSession, SourceLock, first_sequence, rtcp_address,
 };
+use crate::path::{Arrival, Change, Link, Reach};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use std::{
     io,
@@ -22,7 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch};
-use wisesip_sdp::{Direction, VideoNegotiated};
+use wisesip_ice::Role;
+use wisesip_sdp::{Direction, IceDescription, VideoNegotiated};
 use wisesip_video::{Camera, VideoStats, VideoStream, VideoStreamConfig};
 
 /// The environment variable that names a file to which a call writes the video it receives, as
@@ -201,6 +205,24 @@ impl VideoSession {
         }
     }
 
+    /// See [`MediaSession::with_ice`].
+    pub(crate) fn with_ice(self, ice: Option<IceDescription>, role: Role) -> VideoSession {
+        VideoSession {
+            media: self.media.with_ice(ice, role),
+        }
+    }
+
+    /// See [`MediaSession::keeping`].
+    pub(crate) fn keeping(self, keeper: Keeper, relay_only: bool) -> VideoSession {
+        VideoSession {
+            media: self.media.keeping(keeper, relay_only),
+        }
+    }
+
+    pub(crate) fn sockets(&self) -> &MediaSession {
+        &self.media
+    }
+
     /// The RTP port, for the session description.
     pub fn local_port(&self) -> u16 {
         self.media.local_port()
@@ -275,15 +297,12 @@ impl VideoSession {
         if let Some(tap) = io.tap {
             stream.on_picture(Box::new(move |frame| tap(frame)));
         }
-        let protection = self.media.protection(
-            negotiated.crypto.as_ref(),
-            FarEnd {
-                remote: negotiated.remote,
-                rtcp_mux: negotiated.rtcp_mux,
-                ice: false,
-            },
-        );
-        let (rtp, rtcp) = self.media.into_std()?;
+        let far = FarEnd {
+            remote: negotiated.remote,
+            rtcp_mux: negotiated.rtcp_mux,
+            ice: negotiated.ice.is_some(),
+        };
+        let protection = self.media.protection(negotiated.crypto.as_ref(), far);
         let stop = Arc::new(AtomicBool::new(false));
         let heard = Heard::new();
         let sent = Arc::new(AtomicU64::new(0));
@@ -295,13 +314,25 @@ impl VideoSession {
                 negotiated.direction,
                 Direction::SendRecv | Direction::SendOnly
             );
+        let wire = if self.media.needs_path() {
+            let far = FarEnd {
+                rtcp_mux: protection.is_muxed(),
+                ..far
+            };
+            let theirs = negotiated.ice.as_ref();
+            let (path, _) = self.media.into_path("video", far, theirs);
+            let link = Link::new(path, gate.clone(), stop.clone(), sent.clone());
+            Wire::Path(link)
+        } else {
+            let (rtp, rtcp) = self.media.into_std()?;
+            Wire::Sockets { rtp, rtcp }
+        };
         let run = Run {
             heard: heard.clone(),
             sent: sent.clone(),
             gate,
             commands: command_rx,
-            rtp,
-            rtcp,
+            wire,
             protection,
             stream,
             rtp_lock: SourceLock::default(),
@@ -433,13 +464,23 @@ impl Drop for VideoHandle {
     }
 }
 
+/// What the stream's datagrams go by.
+enum Wire {
+    /// Straight to the address in the far end's description, from sockets of the thread's own.
+    Sockets {
+        rtp: std::net::UdpSocket,
+        rtcp: std::net::UdpSocket,
+    },
+    /// By ICE or a relay.
+    Path(Link),
+}
+
 struct Run {
     heard: Heard,
     sent: Arc<AtomicU64>,
     gate: SendGate,
     commands: mpsc::Receiver<VideoCommand>,
-    rtp: std::net::UdpSocket,
-    rtcp: std::net::UdpSocket,
+    wire: Wire,
     protection: Protection,
     stream: VideoStream,
     rtp_lock: SourceLock,
@@ -478,7 +519,7 @@ impl Run {
     /// Pause or resume the stream after a change of direction or keys: the picture after it is a
     /// keyframe.
     fn flow(&mut self) {
-        let flowing = self.sending && self.protection.is_ready();
+        let flowing = self.sending && self.protection.is_ready() && self.reach().to.is_some();
         if self.flowing && !flowing {
             self.stream.pause(Instant::now());
         } else if !self.flowing && flowing {
@@ -491,10 +532,29 @@ impl Run {
         self.flowing = flowing;
     }
 
+    fn reach(&self) -> Reach {
+        match &self.wire {
+            Wire::Sockets { .. } => Reach {
+                to: Some(self.remote),
+                ice: false,
+                given_up: false,
+            },
+            // A call whose video finds no way goes on without it.
+            Wire::Path(link) => Reach {
+                given_up: false,
+                ..link.reach()
+            },
+        }
+    }
+
     /// Go on with the DTLS handshake, if there is one.
     fn handshake(&mut self, arrived: Option<(&[u8], SocketAddr)>) {
-        for (datagram, to) in self.protection.handshake(arrived, Instant::now()) {
-            let _ = self.rtp.send_to(&datagram, to);
+        let reach = self.reach();
+        for (datagram, to) in self.protection.handshake(arrived, reach, Instant::now()) {
+            match &self.wire {
+                Wire::Sockets { rtp, .. } => drop(rtp.send_to(&datagram, to)),
+                Wire::Path(link) => link.send_dtls(datagram, to),
+            }
         }
         self.failed.send_if_modified(|failed| {
             let changed = self.protection.has_failed() && !*failed;
@@ -509,10 +569,60 @@ impl Run {
         self.flow();
     }
 
-    fn take_rtp(&mut self, datagram: &[u8], from: SocketAddr) {
+    /// Take what `from` sent to `component`. With ICE it is `known` whether that is the far end.
+    fn take(&mut self, component: u8, datagram: &[u8], from: SocketAddr, known: Option<bool>) {
+        if component == 2 {
+            // With one port for both, nothing of the call comes here.
+            if !self.protection.is_muxed() {
+                self.take_rtcp(datagram, from, known);
+            }
+            return;
+        }
+        match self.protection.kind_of(datagram) {
+            Arrived::Rtp => self.take_rtp(datagram, from, known),
+            Arrived::Rtcp => self.take_rtcp(datagram, from, known),
+            Arrived::Dtls if known == Some(false) => {}
+            Arrived::Dtls => self.handshake(Some((datagram, from))),
+        }
+    }
+
+    /// Read what has come, but no flood of it. Whether anything had.
+    fn read(&mut self, buf: &mut [u8]) -> bool {
+        let mut busy = false;
+        for component in [1, 2] {
+            for _ in 0..READS_PER_PASS {
+                if self.stop.load(Ordering::Acquire) {
+                    return busy;
+                }
+                match &self.wire {
+                    Wire::Sockets { rtp, rtcp } => {
+                        let socket = if component == 1 { rtp } else { rtcp };
+                        let Ok((n, from)) = socket.recv_from(buf) else {
+                            break;
+                        };
+                        self.take(component, &buf[..n], from, None);
+                    }
+                    Wire::Path(link) => match link.arrivals.try_recv() {
+                        Ok(Arrival::Datagram(component, datagram, from, known)) => {
+                            self.take(component, &datagram, from, known);
+                        }
+                        Ok(Arrival::Looked) => {
+                            self.handshake(None);
+                            continue;
+                        }
+                        Err(_) => break,
+                    },
+                }
+                busy = true;
+            }
+        }
+        busy
+    }
+
+    fn take_rtp(&mut self, datagram: &[u8], from: SocketAddr, known: Option<bool>) {
         // What does not decrypt is as if it had not come: not heard, and no lock.
         if let Some(packet) = self.protection.open_rtp(datagram)
-            && self.rtp_lock.admit(from, self.remote, || {
+            && self.rtp_lock.admit_by(known, from, self.remote, || {
                 wisesip_rtp::RtpPacket::parse(&packet).is_ok()
             })
         {
@@ -521,12 +631,12 @@ impl Run {
         }
     }
 
-    fn take_rtcp(&mut self, datagram: &[u8], from: SocketAddr) {
+    fn take_rtcp(&mut self, datagram: &[u8], from: SocketAddr, known: Option<bool>) {
         let expected = rtcp_address(self.remote, self.protection.is_muxed());
         if let Some(packet) = self.protection.open_rtcp(datagram)
-            && self
-                .rtcp_lock
-                .admit(from, expected, || wisesip_rtp::parse_rtcp(&packet).is_ok())
+            && self.rtcp_lock.admit_by(known, from, expected, || {
+                wisesip_rtp::parse_rtcp(&packet).is_ok()
+            })
         {
             self.heard.mark();
             let _ = self.stream.handle_rtcp(&packet, Instant::now());
@@ -558,8 +668,8 @@ impl Run {
                         applied,
                     } => {
                         self.sending = sending && self.can_send;
-                        // A session refresh, or a hold, moves nothing: the lock stays.
-                        let moved = far.is_some_and(|new| new.remote != self.remote);
+                        let Change { moved, ended } =
+                            Change::of(self.reach().ice, self.remote, far);
                         self.remote = far.map_or(self.remote, |new| new.remote);
                         if let Some(keys) = keys {
                             self.protection.reinvited(&keys, moved, self.remote);
@@ -568,53 +678,35 @@ impl Run {
                         }
                         let other_port =
                             far.is_some_and(|new| self.protection.share_port(new.rtcp_mux));
-                        if moved {
+                        if moved || ended {
                             self.rtp_lock.release();
                         }
-                        if moved || other_port {
+                        if moved || ended || other_port {
                             self.rtcp_lock.release();
                         }
                         self.flow();
                         let stats = self.stream.stats();
-                        let _ = applied.send(Mark {
+                        let mark = Mark {
                             sent: self.sent.load(Ordering::Acquire),
                             received: stats.rtp_received,
                             decoded: stats.frames_decoded,
-                        });
+                        };
+                        match &self.wire {
+                            Wire::Sockets { .. } => drop(applied.send(mark)),
+                            Wire::Path(link) => {
+                                link.direct(far, self.protection.is_muxed(), mark, applied);
+                            }
+                        }
                     }
                 }
             }
-            for _ in 0..READS_PER_PASS {
-                if self.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok((n, from)) = self.rtp.recv_from(&mut buf) else {
-                    break;
-                };
-                busy = true;
-                match self.protection.kind_of(&buf[..n]) {
-                    Arrived::Rtp => self.take_rtp(&buf[..n], from),
-                    Arrived::Rtcp => self.take_rtcp(&buf[..n], from),
-                    Arrived::Dtls => self.handshake(Some((&buf[..n], from))),
-                }
-            }
-            for _ in 0..READS_PER_PASS {
-                if self.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok((n, from)) = self.rtcp.recv_from(&mut buf) else {
-                    break;
-                };
-                busy = true;
-                // With one port for both, nothing of the call comes here.
-                if !self.protection.is_muxed() {
-                    self.take_rtcp(&buf[..n], from);
-                }
-            }
-            if Instant::now() >= next_step {
+            busy |= self.read(&mut buf);
+            // A path says itself when it is time: what it has may not all be here yet.
+            if matches!(self.wire, Wire::Sockets { .. }) && Instant::now() >= next_step {
                 self.handshake(None);
                 next_step = Instant::now() + HANDSHAKE_STEP;
             }
+            self.flow();
             let now = Instant::now();
             // After the end of the call has begun no picture is encoded, nor counted.
             if self.flowing && now >= next_picture && !self.gate.is_closed() {
@@ -637,11 +729,16 @@ impl Run {
                     match self.stream.send_frame(&picture) {
                         Ok(packets) => {
                             send_until(&self.stop, &self.gate, packets, |packet| {
-                                let sealed = self.protection.seal_rtp(packet.to_vec());
-                                if sealed.is_some_and(|sealed| {
-                                    self.rtp.send_to(&sealed, self.remote).is_ok()
-                                }) {
-                                    self.sent.fetch_add(1, Ordering::AcqRel);
+                                let Some(sealed) = self.protection.seal_rtp(packet.to_vec()) else {
+                                    return;
+                                };
+                                match &self.wire {
+                                    Wire::Sockets { rtp, .. } => {
+                                        if rtp.send_to(&sealed, self.remote).is_ok() {
+                                            self.sent.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    Wire::Path(link) => link.send_rtp(sealed),
                                 }
                             });
                         }
@@ -657,18 +754,27 @@ impl Run {
             for report in self.stream.poll_rtcp(Instant::now()).into_iter() {
                 let muxed = self.protection.is_muxed();
                 if let Some(report) = self.protection.seal_rtcp(report) {
-                    let socket = if muxed { &self.rtp } else { &self.rtcp };
-                    let _ = socket.send_to(&report, rtcp_address(self.remote, muxed));
+                    match &self.wire {
+                        Wire::Sockets { rtp, rtcp } => {
+                            let socket = if muxed { rtp } else { rtcp };
+                            let _ = socket.send_to(&report, rtcp_address(self.remote, muxed));
+                        }
+                        Wire::Path(link) => link.send_rtcp(report),
+                    }
                 }
             }
             if !busy {
                 std::thread::sleep(IDLE);
             }
         }
+        let strays = match &self.wire {
+            Wire::Sockets { .. } => 0,
+            Wire::Path(link) => link.strays.load(Ordering::Relaxed),
+        };
         Box::new(VideoReport {
             stats: self.stream.stats(),
             config: self.stream.config().clone(),
-            foreign: self.rtp_lock.foreign() + self.rtcp_lock.foreign(),
+            foreign: self.rtp_lock.foreign() + self.rtcp_lock.foreign() + strays,
         })
     }
 }

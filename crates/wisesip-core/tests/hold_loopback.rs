@@ -1696,14 +1696,27 @@ async fn a_hold_keeps_the_pair_that_ice_chose() {
     assert_back_soon(&done, &done.caller_answered[1..]);
 }
 
-/// With ICE on one side only, or a call with video, everything is as it was without.
+/// The video has a pair of its own, and goes on over it after a hold.
+#[tokio::test]
+async fn a_hold_keeps_the_way_of_the_video_too() {
+    let holds = Side::holding(1, 1).with_ice().with_video();
+    let answers = Side::plain().with_ice().with_video();
+    let done = call_between(holds, answers, 5).await;
+    assert_eq!((done.caller_pairs.len(), done.listener_pairs.len()), (1, 1));
+    for report in [&done.caller, &done.listener] {
+        assert!(report.video_decoded_after_resume > 0, "{report:?}");
+    }
+}
+
+/// With ICE on one side only everything is as it was without.
 #[tokio::test]
 async fn a_call_that_cannot_use_ice_goes_without() {
     let (plain, ice) = (Side::plain(), Side::plain().with_ice());
     for (caller, listener) in [
         (ice, plain),
         (plain, ice),
-        (ice.with_video(), ice.with_video()),
+        (ice.with_video(), plain.with_video()),
+        (plain.with_video(), ice.with_video()),
     ] {
         let done = call_between(caller, listener, 1).await;
         assert!(done.caller_pairs.is_empty() && done.listener_pairs.is_empty());

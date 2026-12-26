@@ -17,14 +17,22 @@ relayed <pcap> <client> <router's outer> <TURN server> <any|only> [<ip:port> of 
         each way. With `only`, the client's descriptions name no address but the TURN server's, no candidate but relayed
         ones, no packet to it (such as an RTCP report) has the client's own, and the client sends UDP to nobody but it
         and the SIP servers.
+encrypted <pcap> <dtls|sdes> <direct|relayed> <address>[,<address>] <streams> <hashes>... [--video <received.h264>...]
+        The clients are seen at these addresses. Each of so many streams has at least 100 RTP packets each way, and there
+        are no others. Nothing of them is in the clear: the hash files are those of the clients' --debug-plain-hashes, the
+        pictures those they received. No media and no DTLS leaves a client's socket for where no check of ICE's from it has
+        been answered yet. With `dtls` each stream has a handshake before its media, and with `sdes` there is none. With
+        `relayed` it all goes in the TURN server's messages.
 
 The pcap is of `tcpdump -i any -w`. Exit 0: all checks pass, 1: one failed, 2: the capture cannot be judged.
 """
+import hashlib
 import re
 import struct
 import sys
 
 MIN_PACKETS = 100
+RTP_HEADER, PCMU_FRAME, TAG = 12, 160, 10
 
 
 def unusable(why):
@@ -127,6 +135,102 @@ def relayed(packets, client, outer, server, how, *sip):
     print(f"outside the router: RTP {outside[0]} out, {outside[1]} in, all in the channels of {server}")
 
 
+def stun_type(payload):
+    return struct.unpack(">H", payload[:2])[0] if len(payload) >= 20 and payload[4:8] == b"\x21\x12\xa4\x42" else None
+
+
+def in_turn(payload):
+    """What a TURN message carries of somebody else's: on a channel, or in a Send or Data indication."""
+    if len(payload) >= 4 and payload[0] >> 6 == 1:
+        return payload[4:4 + struct.unpack(">H", payload[2:4])[0]]
+    if stun_type(payload) in (0x0016, 0x0017):
+        at = 20
+        while at + 4 <= len(payload):
+            kind, size = struct.unpack(">HH", payload[at:at + 4])
+            if kind == 0x0013:
+                return payload[at + 4:at + 4 + size]
+            at += 4 + (size + 3) // 4 * 4
+    return None
+
+
+def is_plain_rtcp(payload):
+    """A whole chain of RTCP packets. SRTCP has an index and a tag after the last one."""
+    at = 0
+    while at + 4 <= len(payload):
+        if payload[at] >> 6 != 2 or not 192 <= payload[at + 1] <= 223:
+            return False
+        at += 4 * (1 + struct.unpack(">H", payload[at + 2:at + 4])[0])
+    return at == len(payload)
+
+
+def sps_of(path):
+    """The sequence parameter sets of an Annex B stream."""
+    with open(path, "rb") as f:
+        units = f.read().replace(b"\0\0\0\1", b"\0\0\1").split(b"\0\0\1")
+    return {unit.rstrip(b"\0") for unit in units if len(unit) >= 6 and unit[0] & 0x1F == 7}
+
+
+def in_the_clear(payload, plain, pictures):
+    if 192 <= payload[1] <= 223:
+        return "RTCP" if is_plain_rtcp(payload) else None
+    if payload[1] & 0x7F == 0 and len(payload) != RTP_HEADER + PCMU_FRAME + TAG:
+        return f"audio of {len(payload)} bytes"
+    if any(hashlib.sha256(payload[RTP_HEADER:end]).hexdigest() in plain for end in (len(payload) - TAG, len(payload))):
+        return "a payload"
+    return "a picture" if any(unit in payload for unit in pictures) else None
+
+
+def encrypted(packets, keys, way, clients, streams, *files):
+    clients = clients.split(",")
+    hashes, videos = files, ()
+    if "--video" in files:
+        hashes, videos = files[:files.index("--video")], files[files.index("--video") + 1:]
+    logged = {path: [line.split()[3] for line in open(path)] for path in hashes}
+    plain, pictures = set().union(*logged.values()), set().union(*map(sps_of, videos))
+    paired, shaken, counts, first = set(), set(), {}, packets[0][0] if packets else 0
+    for time, source, target, payload in packets:
+        ours = source[0] in clients
+        if not ours and target[0] not in clients:
+            continue
+        carried = in_turn(payload)
+        flow = (source, target) if ours else (target, source)
+        if carried is not None:
+            payload = carried
+        if stun_type(payload) == 0x0101 and not ours and (way == "direct" or carried is not None or source[1] != 3478):
+            paired.add(flow)
+        if len(payload) < 13 or not (20 <= payload[0] <= 63 or payload[0] >> 6 == 2):
+            continue
+        what = "DTLS" if payload[0] <= 63 else "media"
+        where = f"{what} from {source} to {target} after {time - first:.2f} s"
+        if ours and way == "relayed" and carried is None:
+            fail(f"{where}, past the relay")
+        if ours and flow not in paired:
+            fail(f"{where}, before ICE had a way")
+        if what == "DTLS":
+            if keys != "dtls":
+                fail(f"{where}, though the keys are in the description")
+            shaken.add((flow, ours))
+            continue
+        clear = in_the_clear(payload, plain, pictures)
+        if clear:
+            fail(f"{where}: {clear} in the clear")
+        if keys == "dtls" and not {(flow, True), (flow, False)} <= shaken:
+            fail(f"{where}, before the handshake")
+        if not 192 <= payload[1] <= 223:
+            counts.setdefault(flow, [0, 0])[ours] += 1
+    if len(counts) != int(streams) or any(min(count) < MIN_PACKETS for count in counts.values()):
+        fail(f"not {streams} streams with {MIN_PACKETS} packets each way: {sorted(counts.items())}")
+    if any(len(lines) < MIN_PACKETS for lines in logged.values()) or any(not sps_of(path) for path in videos):
+        fail("a client logged too few packets, or received no picture")
+    if not counts:
+        own = sum(source[0] in clients for _, source, _, _ in packets)
+        if own == 0:
+            fail(f"nothing at all from {', '.join(clients)}: the capture did not work")
+        return print(f"no media and no DTLS over UDP, in {own} packets")
+    said = ", ".join(f"{count[1]} out and {count[0]} in" for _, count in sorted(counts.items()))
+    print(f"{len(counts)} streams, encrypted, each after ICE had its way{' and a handshake' if keys == 'dtls' else ''}: {said}")
+
+
 def kept(packets, client, outer, server, table, seconds):
     ringing = next((t for t, source, _, p in packets if source[0] == client and p.startswith(b"SIP/2.0 180")), None)
     answer = next((d for d in descriptions(packets, client) if d[1].startswith("SIP/2.0 200")), None)
@@ -162,4 +266,4 @@ def offered(packets, client, server):
 
 if __name__ == "__main__":
     mode, path, *rest = sys.argv[1:]
-    {"media": media, "kept": kept, "offered": offered, "relayed": relayed}[mode](list(udp_packets(path)), *rest)
+    {"media": media, "kept": kept, "offered": offered, "relayed": relayed, "encrypted": encrypted}[mode](list(udp_packets(path)), *rest)

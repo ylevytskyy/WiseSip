@@ -4,6 +4,7 @@ use crate::driver::{Driver, TxError};
 use crate::dtls::DtlsProvider;
 use crate::gather::{Gathering, IceServers, TurnServer, TurnTls, gather};
 use crate::ice::Ice;
+use crate::line::Patience;
 use crate::media::MediaSession;
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
 use crate::tls::TlsProvider;
@@ -272,8 +273,8 @@ impl Client {
         self
     }
 
-    /// Ask the STUN server at `host` and `port` for the public address of every call's audio, and
-    /// offer that too. Only with ICE; a call with video or with DTLS goes without.
+    /// Ask the STUN server at `host` and `port` for the public address of every call's audio
+    /// and video, and offer that too. Only with ICE.
     pub fn with_stun_server(self, host: impl Into<String>, port: u16) -> Client {
         self.locked_servers().stun = Some((host.into(), port));
         self
@@ -308,7 +309,7 @@ impl Client {
         let _ = tokio::time::timeout(crate::call::SILENT_BYE_WAIT, self.all_left()).await;
     }
 
-    /// Our side of ICE for the audio on the sockets of `media`, which the far end finds at
+    /// Our side of ICE for the stream on the sockets of `media`, which the far end finds at
     /// `address`. `None` when it is off.
     pub(crate) fn describe_ice(
         &self,
@@ -325,10 +326,15 @@ impl Client {
         Ok(ours)
     }
 
-    /// Asks the servers for what `media`'s sockets need. `None` when nobody is to be asked. A far
+    /// Asks the servers for what `media`'s sockets need, for a stream of this `patience`. `None` when nobody is to be asked. A far
     /// end that has no ICE (`theirs`) is not told of a relay, unless there is nothing else: then a
     /// TURN server is only asked for the public address, which it does not see over a connection.
-    pub(crate) fn gather(&self, media: &MediaSession, theirs: bool) -> Option<Gathering> {
+    pub(crate) fn gather(
+        &self,
+        media: &MediaSession,
+        patience: Patience,
+        theirs: bool,
+    ) -> Option<Gathering> {
         let mut servers = self.locked_servers().clone();
         match self.ice {
             Ice::Off => return None,
@@ -344,6 +350,7 @@ impl Client {
                 media.sockets(),
                 servers,
                 self.turn_tls.clone(),
+                patience,
                 self.leaving(),
             )
         })
@@ -414,6 +421,7 @@ impl Client {
         let local = LocalVideo {
             port: session.local_port(),
             crypto,
+            ice: None,
         };
         Ok(Some((session, local)))
     }

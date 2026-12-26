@@ -130,7 +130,7 @@ impl fmt::Debug for IceDescription {
 }
 
 /// What a line of the far end says of ICE.
-pub(crate) enum FarIce {
+enum FarIce {
     /// Nothing, or nothing usable: the stream goes to the address of the line.
     None,
     /// It has ICE, but somebody on the way changed the address of the line: ICE would check
@@ -184,7 +184,7 @@ fn rtcp_line(ours: &IceDescription, rtcp: SocketAddr) -> Attribute {
 
 /// Say on `media`, an answer to a far end without ICE, where RTCP comes, unless that is the port
 /// after RTP's: what it expects.
-pub(crate) fn add_rtcp(media: &mut Media, ours: &IceDescription) {
+fn add_rtcp(media: &mut Media, ours: &IceDescription) {
     if let (Some(rtp), Some(rtcp)) = (named(ours, 1), named(ours, 2))
         && (rtcp.ip() != rtp.ip() || Some(rtcp.port()) != rtp.port().checked_add(1))
     {
@@ -192,19 +192,68 @@ pub(crate) fn add_rtcp(media: &mut Media, ours: &IceDescription) {
     }
 }
 
-/// `offer` as if the far end had no ICE.
-pub fn without_ice(offer: &SessionDescription) -> SessionDescription {
+/// `offer` as if the far end had ICE only for the lines that `keeps` names.
+pub fn without_ice(
+    offer: &SessionDescription,
+    keeps: impl Fn(&Media) -> bool,
+) -> SessionDescription {
     let of_ice = |a: &Attribute| a.name.starts_with("ice-") || a.name == "candidate";
     let mut offer = offer.clone();
-    offer.attributes.retain(|a| !of_ice(a));
+    // What is said for all lines goes to those that keep it.
+    let all = std::mem::take(&mut offer.attributes);
+    let (for_all, others): (Vec<_>, Vec<_>) = all.into_iter().partition(of_ice);
+    offer.attributes = others;
     for media in &mut offer.media {
-        media.attributes.retain(|a| !of_ice(a));
+        if keeps(media) {
+            let own = |all: &Attribute| media.attributes.iter().any(|a| a.name == all.name);
+            let missing: Vec<_> = for_all.iter().filter(|a| !own(a)).cloned().collect();
+            media.attributes.extend(missing);
+        } else {
+            media.attributes.retain(|a| !of_ice(a));
+        }
     }
     offer
 }
 
+/// Say of ICE on `line`, our answer to `media` of `offer`, what is due. The far end's part, when
+/// both sides use it.
+pub(crate) fn answer(
+    offer: &SessionDescription,
+    media: &Media,
+    line: &mut Media,
+    ours: &IceDescription,
+) -> Option<IceDescription> {
+    let muxed = crate::crypto::has_mux(media);
+    let theirs = of(offer, media, muxed);
+    if let FarIce::Usable(theirs) = theirs {
+        add(line, ours, muxed, false);
+        return Some(theirs);
+    }
+    if !crate::crypto::has_mux(line) {
+        add_rtcp(line, ours);
+    }
+    if let FarIce::Rewritten = theirs {
+        add_mismatch(line);
+    }
+    None
+}
+
+/// The far end's part in `media` of its `answer` to `offered`, when both sides use ICE.
+pub(crate) fn accept(
+    offered: &Media,
+    answer: &SessionDescription,
+    media: &Media,
+    muxed: bool,
+) -> Option<IceDescription> {
+    let ours = offered.attributes.iter().any(|a| a.name == "ice-ufrag");
+    match of(answer, media, muxed) {
+        FarIce::Usable(theirs) if ours => Some(theirs),
+        _ => None,
+    }
+}
+
 /// Say on `media`, our answer, that the offer's ICE could not be used (section 4.2.5).
-pub(crate) fn add_mismatch(media: &mut Media) {
+fn add_mismatch(media: &mut Media) {
     media.attributes.push(attribute(MISMATCH, None));
 }
 
@@ -237,7 +286,7 @@ pub(crate) fn remove_rtcp(media: &mut Media) {
 }
 
 /// What `media`, a line of the far end, says of ICE. `muxed`: RTCP has the port of RTP.
-pub(crate) fn of(session: &SessionDescription, media: &Media, muxed: bool) -> FarIce {
+fn of(session: &SessionDescription, media: &Media, muxed: bool) -> FarIce {
     let one = |name| attributes_for(session, media, name).next();
     let (Some(ufrag), Some(password)) = (one("ice-ufrag"), one("ice-pwd")) else {
         return FarIce::None;

@@ -234,7 +234,7 @@ struct AccountArgs {
     ca_file: Option<PathBuf>,
     #[command(flatten)]
     encryption: encryption::EncryptionArgs,
-    /// Look for the way to the far end with ICE, for calls with audio only and without DTLS.
+    /// Look for the way to the far end with ICE, for the audio and the video.
     #[arg(long, value_enum, default_value_t)]
     ice: IceArg,
     /// STUN server to ask for this device's public address before a call, as `host` or
@@ -248,7 +248,7 @@ struct AccountArgs {
 #[derive(Args, Default)]
 #[command(group = ArgGroup::new("turn_server").args(["turn", "turn_tcp", "turn_tls"]).multiple(true))]
 struct TurnArgs {
-    /// TURN server that passes the audio on where nothing goes directly, over UDP, as `host` or
+    /// TURN server that passes media on where nothing goes directly, over UDP, as `host` or
     /// `host:port` (default port: 3478). Needs `--ice on` or `--ice relay`.
     #[arg(long, value_parser = stun_server, requires_all = ["turn_user", "turn_password"])]
     turn: Option<(String, u16)>,
@@ -474,7 +474,7 @@ enum IceArg {
     #[default]
     Off,
     On,
-    /// All audio through the TURN server, whose address is the only one that the far end is told.
+    /// All media through the TURN server, whose address is the only one that the far end is told.
     Relay,
 }
 

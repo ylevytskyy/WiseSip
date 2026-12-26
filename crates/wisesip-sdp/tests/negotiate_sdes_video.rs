@@ -47,6 +47,7 @@ fn video(crypto: Option<InlineKey>) -> LocalVideo {
     LocalVideo {
         port: 40002,
         crypto,
+        ice: None,
     }
 }
 

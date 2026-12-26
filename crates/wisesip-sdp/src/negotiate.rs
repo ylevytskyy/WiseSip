@@ -4,7 +4,7 @@ use crate::crypto::{
     AgreedKeys, KeyLines, LocalKey, accept_keys, answer_keys, asks_for_encryption, has_mux,
     offer_setup,
 };
-use crate::ice::{self, FarIce, IceDescription};
+use crate::ice::{self, IceDescription};
 use crate::session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, SessionDescription, address_type,
 };
@@ -64,10 +64,18 @@ pub struct LocalAudio {
     /// is plain RTP when the far end has no key for it. Keys are taken on either profile. DTLS is
     /// the same, with `UDP/TLS/RTP/SAVP` and a fingerprint.
     pub crypto: Option<LocalKey>,
-    /// Our side of ICE: offered, and taken when the far end has it. Not yet with DTLS or video:
-    /// a call that has one of them goes without. A server-reflexive candidate in it is where we
-    /// receive for a far end without ICE too, instead of `address` and `port`.
+    /// Our side of ICE for this stream: offered, and taken when the far end has it. A
+    /// server-reflexive candidate in it is where we receive for a far end without ICE too, instead
+    /// of `address` and `port`.
     pub ice: Option<IceDescription>,
+}
+
+impl LocalAudio {
+    /// Where a far end without ICE sends this stream.
+    pub(crate) fn receives_at(&self) -> SocketAddr {
+        let public = self.ice.as_ref().and_then(|ice| ice::named(ice, 1));
+        public.unwrap_or_else(|| SocketAddr::new(self.address, self.port))
+    }
 }
 
 /// The agreed stream, from our side.
@@ -112,10 +120,7 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
         .iter()
         .map(|f| (f.payload_type(), *f))
         .collect();
-    let dtls = local.crypto.as_ref().and_then(|c| c.dtls);
-    let ice = local.ice.as_ref();
-    let ice = ice.filter(|_| !dtls.is_some_and(|dtls| dtls.offered));
-    let ours = ours_at(local, ice);
+    let ours = local.receives_at();
     let mut line = audio_line(
         ours.port(),
         &formats,
@@ -128,7 +133,7 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
             .map(|c| KeyLines::offered(&c.key, c.dtls.as_ref()))
             .as_ref(),
     );
-    if let Some(ice) = ice {
+    if let Some(ice) = &local.ice {
         ice::add(&mut line, ice, true, true);
     }
     describe(local, ours.ip(), vec![line])
@@ -223,9 +228,7 @@ pub(crate) fn answer_audio_at(
     let remote = remote_of(offer, media)?;
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
-    let ours = local.ice.as_ref();
-    let ours = ours.filter(|_| !matches!(crypto, Some(AgreedKeys::Dtls(_))));
-    let named = ours_at(local, ours);
+    let named = local.receives_at();
 
     let mut answered: Vec<Media> = offer
         .media
@@ -255,21 +258,8 @@ pub(crate) fn answer_audio_at(
         })
         .collect();
     let line = &mut answered[index];
-    let ice = ours.and_then(|ours| {
-        let muxed = has_mux(media);
-        let theirs = ice::of(offer, media, muxed);
-        if let FarIce::Usable(theirs) = theirs {
-            ice::add(line, ours, muxed, false);
-            return Some(theirs);
-        }
-        if !has_mux(line) {
-            ice::add_rtcp(line, ours);
-        }
-        if let FarIce::Rewritten = theirs {
-            ice::add_mismatch(line);
-        }
-        None
-    });
+    let ours = local.ice.as_ref();
+    let ice = ours.and_then(|ours| ice::answer(offer, media, line, ours));
     let rtcp_mux = has_mux(line);
     Ok((
         describe(local, named.ip(), answered),
@@ -313,12 +303,7 @@ pub fn accept_answer(
     }
     let crypto = accept_keys(offered, answer, media).ok_or(NegotiateError::NoUsableKey)?;
     let rtcp_mux = has_mux(offered) && has_mux(media);
-    let ice = match ice::of(answer, media, rtcp_mux) {
-        FarIce::Usable(theirs) if offered.attributes.iter().any(|a| a.name == "ice-ufrag") => {
-            Some(theirs)
-        }
-        _ => None,
-    };
+    let ice = ice::accept(offered, answer, media, rtcp_mux);
     // Events count only on a payload type the offer listed as events.
     let event_payload_type = event_payload_type_of(media)
         .filter(|pt| event_payload_types(offered).any(|offered_pt| offered_pt == *pt));
@@ -467,12 +452,6 @@ pub(crate) fn audio_line(
         connection: None,
         attributes,
     }
-}
-
-/// Where we say that we receive: the public address among the candidates of `ice`, if there is one.
-fn ours_at(local: &LocalAudio, ice: Option<&IceDescription>) -> SocketAddr {
-    ice.and_then(|ice| ice::named(ice, 1))
-        .unwrap_or_else(|| SocketAddr::new(local.address, local.port))
 }
 
 /// The session of `local` with these lines, which receive at `address`.

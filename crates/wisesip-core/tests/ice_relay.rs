@@ -4,6 +4,7 @@
 mod scripted;
 
 use scripted::far::{Far, ice_in};
+use scripted::log::Log;
 use scripted::relay::{PASSWORD, Relay};
 use scripted::*;
 use std::{
@@ -13,51 +14,12 @@ use std::{
 };
 use tokio::{net::UdpSocket, sync::mpsc};
 use wisesip_core::{
-    AudioFeed, CallEnd, CallError, CallOptions, CallProgress, Client, Ice, IceServers, KeyExchange,
+    AudioFeed, CallEnd, CallError, CallOptions, CallProgress, Client, Ice, IceServers,
     ListenProgress, MediaEncryption, Phone, PhoneConfig, PhoneEvent, PhoneMedia, TlsError,
     TlsErrorKind, TlsProvider, TlsStream, Transport, TurnServer, VideoFeed,
 };
 use wisesip_ice::{Role, turn::method::*};
 use wisesip_sip::Method;
-
-/// The messages that this thread has logged.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<String>>);
-
-impl Log {
-    /// Until the guard goes.
-    fn start() -> (Log, tracing::subscriber::DefaultGuard) {
-        let log = Log::default();
-        let guard = tracing::subscriber::set_default(log.clone());
-        (log, guard)
-    }
-
-    fn text(&self) -> String {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl tracing::field::Visit for Log {
-    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        *self.0.lock().unwrap() += &format!("{value:?}\n");
-    }
-}
-
-impl tracing::Subscriber for Log {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut self.clone());
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
 
 const PLAIN: [&str; 2] = ["m=audio PORT RTP/AVP 0", "a=sendrecv"];
 
@@ -371,53 +333,6 @@ async fn relay_only_takes_no_call_without_a_relay() {
     let refused = std::iter::from_fn(|| steps.try_recv().ok())
         .any(|step| matches!(step, ListenProgress::Rejected { status: 480, .. }));
     assert!(refused);
-}
-
-/// Neither can use the relay yet, and must not go without it.
-#[tokio::test]
-async fn relay_only_has_no_video_and_no_dtls() {
-    let relay = Relay::new().await;
-    for dtls in [false, true] {
-        let server = server(Some(&PLAIN), None).await;
-        let client = match dtls {
-            true => {
-                let (required, dtls) = (MediaEncryption::Required, KeyExchange::Dtls);
-                server.dtls_client(required, dtls).await.0
-            }
-            false => server.client_with(MediaEncryption::Off).await.0,
-        };
-        let client = client
-            .with_ice(Ice::RelayOnly)
-            .with_turn_server(relay.access());
-        let video = if dtls { Default::default() } else { camera() };
-        let (progress, _steps) = mpsc::unbounded_channel();
-        let call = client.call_with_video(server.account(), call_options(), video, progress);
-        let error = to_its_end(call).await.unwrap_err();
-        assert!(matches!(error, CallError::Relay(_)), "{error:?}");
-        assert!(server.requests(Method::Invite).is_empty());
-    }
-
-    let video = [&PLAIN[..], &["m=video PORT RTP/AVP 96", H264[0], H264[1]]].concat();
-    let server = server(None, Some(&video)).await;
-    let client = client(&server, &relay, Ice::RelayOnly).await;
-    let (progress, _steps) = mpsc::unbounded_channel();
-    let ok = listen_with(&server, client, progress, server.final_response()).await;
-    assert_eq!(ok.status, 200);
-    assert_eq!(port_of(&text(&ok.body), "video"), 0);
-    relay.gives_back(2).await;
-
-    let mut lines = vec!["m=audio PORT UDP/TLS/RTP/SAVP 0".to_string()];
-    lines.extend(dtls_lines("actpass", THEIR_PRINT));
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let server = self::server(None, Some(&lines)).await;
-    let (required, dtls) = (MediaEncryption::Required, KeyExchange::Dtls);
-    let client = server.dtls_client(required, dtls).await.0;
-    let client = client
-        .with_ice(Ice::RelayOnly)
-        .with_turn_server(relay.access());
-    let (progress, _steps) = mpsc::unbounded_channel();
-    let refusal = listen_with(&server, client, progress, server.final_response()).await;
-    assert_eq!(refusal.status, 488);
 }
 
 /// A far end without ICE is not told of the relay, and what we got is given back at once.

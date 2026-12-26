@@ -2,7 +2,7 @@
 //! relay. One task asks for both and keeps them until the media starts, however long a phone rings.
 
 use crate::client::{Leaving, Transport};
-use crate::line::{self, Came, Line, WAITING};
+use crate::line::{self, Came, Line, Patience, WAITING};
 use crate::lookup::lookup;
 use crate::stun::random_transaction;
 use crate::tls::{TlsProvider, TlsStream};
@@ -289,7 +289,7 @@ impl Kept {
         relay.lines = reached.streams.map(|[rtp, rtcp]| {
             let line = |stream, component| {
                 let to = self.to_came.clone();
-                Some(Line::new(stream, (number, component), to))
+                Some(Line::new(stream, (number, component), to, reached.patience))
             };
             [line(rtp, 1), line(rtcp, 2)]
         });
@@ -495,17 +495,44 @@ impl Keeper {
 /// The search for what the servers give.
 pub(crate) type Gathering = Pin<Box<dyn Future<Output = Gathered> + Send>>;
 
+/// What the servers gave for each stream of a call that they were asked for.
+pub(crate) struct CallGathered {
+    pub(crate) audio: Option<Gathered>,
+    pub(crate) video: Option<Gathered>,
+}
+
+pub(crate) type CallGathering = Pin<Box<dyn Future<Output = CallGathered> + Send>>;
+
+/// Both at the same time: two streams take no longer than one. `None` when there is nothing to ask.
+pub(crate) fn together(
+    audio: Option<Gathering>,
+    video: Option<Gathering>,
+) -> Option<CallGathering> {
+    async fn one(gathering: Option<Gathering>) -> Option<Gathered> {
+        Some(gathering?.await)
+    }
+    (audio.is_some() || video.is_some()).then(|| {
+        Box::pin(async move {
+            let (audio, video) = tokio::join!(one(audio), one(video));
+            CallGathered { audio, video }
+        }) as CallGathering
+    })
+}
+
 /// Ask `servers` for the public addresses of `sockets` and for a relay. What one of the sockets does
 /// not get in time is left out for both: a far end could not be told of only one.
 pub(crate) fn gather(
     sockets: [Arc<UdpSocket>; 2],
     servers: IceServers,
     tls: Option<TurnTls>,
+    patience: Patience,
     leaving: Leaving,
 ) -> Gathering {
     let (stop, stopped) = oneshot::channel();
     let (ready, found) = oneshot::channel();
-    let task = tokio::spawn(keep(sockets, servers, tls, leaving, ready, stopped));
+    let task = tokio::spawn(keep(
+        sockets, servers, tls, patience, leaving, ready, stopped,
+    ));
     let keeper = Keeper {
         stop: Some(stop),
         task: Some(task),
@@ -601,9 +628,15 @@ async fn server_at(host: &str, port: u16, ipv4: bool) -> io::Result<SocketAddr> 
 struct Reached {
     server: SocketAddr,
     streams: Option<[Box<dyn TlsStream>; 2]>,
+    patience: Patience,
 }
 
-async fn reach(access: TurnServer, tls: Option<TurnTls>, ipv4: bool) -> io::Result<Reached> {
+async fn reach(
+    access: TurnServer,
+    tls: Option<TurnTls>,
+    ipv4: bool,
+    patience: Patience,
+) -> io::Result<Reached> {
     let provider = match (access.transport, &tls) {
         (Transport::Udp | Transport::Tcp, _) => None,
         (Transport::Tls, Some(TurnTls(provider))) => Some((&access.host[..], &**provider)),
@@ -613,12 +646,16 @@ async fn reach(access: TurnServer, tls: Option<TurnTls>, ipv4: bool) -> io::Resu
     let streams = match access.transport {
         Transport::Udp => None,
         Transport::Tcp | Transport::Tls => {
-            let connect = || line::connect(server, provider);
+            let connect = || line::connect(server, provider, patience);
             let (rtp, rtcp) = tokio::try_join!(connect(), connect())?;
             Some([rtp, rtcp])
         }
     };
-    Ok(Reached { server, streams })
+    Ok(Reached {
+        server,
+        streams,
+        patience,
+    })
 }
 
 /// The search for a relay: among the servers over UDP first.
@@ -626,6 +663,7 @@ struct Search {
     servers: Vec<TurnServer>,
     tls: Option<TurnTls>,
     ipv4: bool,
+    patience: Patience,
     reaching: JoinSet<(usize, io::Result<Reached>)>,
     /// The servers that may still give one, by their number.
     open: Vec<usize>,
@@ -635,11 +673,17 @@ struct Search {
 }
 
 impl Search {
-    fn new(servers: Vec<TurnServer>, tls: Option<TurnTls>, ipv4: bool) -> Search {
+    fn new(
+        servers: Vec<TurnServer>,
+        tls: Option<TurnTls>,
+        ipv4: bool,
+        patience: Patience,
+    ) -> Search {
         let mut search = Search {
             servers,
             tls,
             ipv4,
+            patience,
             reaching: JoinSet::new(),
             open: Vec::new(),
             connect_at: None,
@@ -656,7 +700,7 @@ impl Search {
     fn begin(&mut self, over_udp: bool) {
         for (number, access) in self.servers.iter().enumerate() {
             if (access.transport == Transport::Udp) == over_udp {
-                let reached = reach(access.clone(), self.tls.clone(), self.ipv4);
+                let reached = reach(access.clone(), self.tls.clone(), self.ipv4, self.patience);
                 self.reaching.spawn(async move { (number, reached.await) });
                 self.open.push(number);
             }
@@ -748,6 +792,7 @@ async fn keep(
     sockets: [Arc<UdpSocket>; 2],
     servers: IceServers,
     tls: Option<TurnTls>,
+    patience: Patience,
     leaving: Leaving,
     ready: oneshot::Sender<Found>,
     mut stopped: oneshot::Receiver<()>,
@@ -759,7 +804,7 @@ async fn keep(
         ..Kept::default()
     };
     let mut ready = Some(ready);
-    let mut search = Search::new(servers.turn, tls, ipv4);
+    let mut search = Search::new(servers.turn, tls, ipv4, patience);
     // Whether we still look for the STUN server, and why there is no public address.
     let mut find_stun = servers.stun.is_some();
     let mut questions: Option<Questions> = None;
@@ -895,7 +940,14 @@ mod tests {
         let calls = tokio::sync::watch::Sender::new(1);
         let sockets = [rtp.clone(), rtcp.clone()];
         let leaving = Leaving(calls);
-        let found = gather(sockets, IceServers::default(), None, leaving).await;
+        let found = gather(
+            sockets,
+            IceServers::default(),
+            None,
+            Patience::AUDIO,
+            leaving,
+        )
+        .await;
         assert!(found.public.is_none() && found.relayed.is_none());
         let to = rtcp.local_addr().unwrap();
         far.send_to(b"reports", to).await.unwrap();

@@ -4,7 +4,7 @@
 
 mod scripted;
 
-use scripted::far::{Far, Heard, ice_in, port};
+use scripted::far::{Far, Heard, ice_in};
 use scripted::*;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{net::UdpSocket, sync::mpsc};
@@ -281,30 +281,6 @@ async fn without_the_setting_there_is_no_ice() {
     has_none(&server.requests(Method::Invite)[0].body);
     assert!(first[0] >= 0x80, "{first:?}");
     assert_eq!(at_the_silent(&far.rtp), (0, 0));
-}
-
-/// Offer `lines` in the call that `ok` began, and give the answer.
-async fn offer_again(
-    server: &Server,
-    ok: &wisesip_sip::Response,
-    cseq: u32,
-    lines: &[String],
-) -> String {
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let offer =
-        description(port(&server.media), &lines).replace("o=- 5 5", &format!("o=- 5 {}", 5 + cseq));
-    let to = ok.headers.get("To").unwrap();
-    server
-        .send
-        .send(request(server.port, Method::Invite, cseq, to, &offer))
-        .unwrap();
-    let answer = server.final_response_to(cseq).await;
-    assert_eq!(answer.status, 200);
-    server
-        .send
-        .send(request(server.port, Method::Ack, cseq, to, ""))
-        .unwrap();
-    String::from_utf8(answer.body.to_vec()).unwrap()
 }
 
 #[tokio::test]

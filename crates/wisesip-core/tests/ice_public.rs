@@ -12,7 +12,7 @@ use std::{
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 use wisesip_core::{
     AudioFeed, Client, Ice, ListenOptions, MediaEncryption, Phone, PhoneConfig, PhoneMedia,
-    VideoFeed, VideoOptions,
+    Transport, TurnServer, VideoFeed, VideoOptions,
 };
 use wisesip_ice::{Builder, Class, Message, stun::attr};
 use wisesip_sip::{Method, SipMessage};
@@ -197,15 +197,11 @@ async fn a_stun_server_without_an_address_delays_nothing_for_longer() {
 }
 
 #[tokio::test]
-async fn without_ice_or_with_video_nobody_is_asked() {
-    for video in [false, true] {
+async fn without_ice_nobody_is_asked() {
+    for options in [VideoOptions::default(), camera()] {
         let (server, stun) = (server(Some(&PLAIN), None).await, Stun::new(true).await);
-        let client = client(&server, &stun).await;
+        let client = client(&server, &stun).await.with_ice(Ice::Off);
         let (progress, _kept) = mpsc::unbounded_channel();
-        let (client, options) = match video {
-            true => (client, camera()),
-            false => (client.with_ice(Ice::Off), VideoOptions::default()),
-        };
         let call = client.call_with_video(server.account(), call_options(), options, progress);
         to_its_end(call).await.unwrap();
         let offer = server.requests(Method::Invite).remove(0).body;
@@ -213,6 +209,89 @@ async fn without_ice_or_with_video_nobody_is_asked() {
         assert!(offer.contains("c=IN IP4 127.0.0.1") && !offer.contains("candidate"));
         assert_eq!(stun.count(Class::Request), 0);
     }
+}
+
+/// `description` from its line for the video on.
+fn of_video(description: &str) -> &str {
+    &description[description.find("m=video").expect("no video")..]
+}
+
+/// The line for the video in `description` names what the router shows of the video's own port.
+fn names_the_videos_public_address(description: &str, components: usize) {
+    let video = of_video(description);
+    assert_eq!(video.matches("typ srflx").count(), components, "{video}");
+    let hosts = hosts(video);
+    assert_eq!(hosts.len(), components);
+    assert_eq!(port_of(description, "video"), hosts[0] - 7);
+    assert_ne!(hosts[0], self::hosts(description)[0]);
+}
+
+#[tokio::test]
+async fn an_offer_with_video_names_a_public_address_for_each() {
+    let (server, stun) = (server(Some(&PLAIN), None).await, Stun::new(true).await);
+    let client = client(&server, &stun).await;
+    let (progress, _kept) = mpsc::unbounded_channel();
+    let call = client.call_with_video(server.account(), call_options(), camera(), progress);
+    to_its_end(call).await.unwrap();
+    let offer = server.requests(Method::Invite).remove(0).body;
+    let offer = String::from_utf8(offer.to_vec()).unwrap();
+    names_the_videos_public_address(&offer, 2);
+    let audio = &offer[..offer.find("m=video").unwrap()];
+    names_the_public_address(audio, 2);
+}
+
+/// The two streams ask at the same time, so that a call with video goes out as soon as one without.
+#[tokio::test]
+async fn a_silent_stun_server_delays_an_offer_with_video_no_longer() {
+    let (server, stun) = (server(Some(&PLAIN), None).await, Stun::new(false).await);
+    let client = client(&server, &stun).await;
+    let (progress, _kept) = mpsc::unbounded_channel();
+    let start = Instant::now();
+    let came = async {
+        while server.requests(Method::Invite).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        start.elapsed()
+    };
+    let call = client.call_with_video(server.account(), call_options(), camera(), progress);
+    let (report, came) = both(call, came).await;
+    report.unwrap();
+    assert!(stun.count(Class::Request) >= 4, "not all were asked for");
+    assert!(came < GATHERING + SLACK, "{came:?}");
+}
+
+/// `client` with a TURN server at `turn`, which answers nothing.
+fn with_silent_turn(client: Client, turn: &Stun) -> Client {
+    client.with_turn_server(TurnServer {
+        host: "127.0.0.1".into(),
+        port: turn.port,
+        transport: Transport::Udp,
+        username: "anna".into(),
+        password: "word".into(),
+    })
+}
+
+/// Nor do two silent servers.
+#[tokio::test]
+async fn silent_stun_and_turn_servers_delay_an_offer_with_video_no_longer() {
+    let (server, stun) = (server(Some(&PLAIN), None).await, Stun::new(false).await);
+    let turn = Stun::new(false).await;
+    let client = with_silent_turn(client(&server, &stun).await, &turn);
+    let (progress, _kept) = mpsc::unbounded_channel();
+    let start = Instant::now();
+    let came = async {
+        while server.requests(Method::Invite).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        start.elapsed()
+    };
+    let call = client.call_with_video(server.account(), call_options(), camera(), progress);
+    let (report, came) = both(call, came).await;
+    report.unwrap();
+    for asked in [&stun, &turn] {
+        assert!(asked.count(Class::Request) >= 4, "not all were asked for");
+    }
+    assert!(came < GATHERING + SLACK, "{came:?}");
 }
 
 const WITH_ICE: [&str; 6] = [
@@ -276,22 +355,68 @@ async fn a_restart_of_ice_is_answered_with_the_public_address() {
     assert!(!second.contains("candidate") && !second.contains("ice-"));
 }
 
-/// The answer to an offer of video, which we take, goes without ICE and without waiting.
-#[tokio::test]
-async fn an_answer_with_video_asks_nobody() {
+/// What the far end offers with ICE for both.
+fn with_video() -> Vec<&'static str> {
     let video = [
-        &WITH_ICE[..],
-        &["m=video PORT RTP/AVP 96", H264[0], H264[1]],
-    ]
-    .concat();
-    let (server, stun) = (server(None, Some(&video)).await, Stun::new(true).await);
+        "m=video PORT RTP/AVP 96",
+        H264[0],
+        H264[1],
+        "a=ice-ufrag:farcam",
+        "a=ice-pwd:the/far/ends/password+22",
+        "a=candidate:1 1 UDP 2000 127.0.0.1 PORT typ host",
+        "a=rtcp-mux",
+        "a=sendrecv",
+    ];
+    [&WITH_ICE[..], &video].concat()
+}
+
+#[tokio::test]
+async fn an_answer_with_video_names_a_public_address_for_each() {
+    let (server, stun) = (
+        server(None, Some(&with_video())).await,
+        Stun::new(true).await,
+    );
     let client = client(&server, &stun).await;
     let (progress, _kept) = mpsc::unbounded_channel();
     let ok = listen_with(&server, client, progress, server.final_response()).await;
     let answer = body(&ok);
-    assert_ne!(port_of(&answer, "video"), 0);
-    assert!(answer.contains("c=IN IP4 127.0.0.1") && !answer.contains("candidate"));
-    assert_eq!(stun.count(Class::Request), 0);
+    names_the_videos_public_address(&answer, 1);
+    names_the_public_address(&answer[..answer.find("m=video").unwrap()], 1);
+}
+
+/// ICE begins again for one of the two: that one is answered without, and the other goes on with it.
+#[tokio::test]
+async fn a_restart_of_ice_for_one_stream_leaves_the_other_its_own() {
+    for (again, whole) in [("farend", "video"), ("farcam", "audio")] {
+        let (server, stun) = (
+            server(None, Some(&with_video())).await,
+            Stun::new(true).await,
+        );
+        let client = client(&server, &stun).await;
+        let (progress, _kept) = mpsc::unbounded_channel();
+        let script = async {
+            let ok = server.final_response().await;
+            let to = ok.headers.get("To").unwrap();
+            let ack = request(server.port, Method::Ack, 1, to, "");
+            server.send.send(ack).unwrap();
+            let port = server.media.local_addr().unwrap().port();
+            let again = description(port, &with_video())
+                .replace("o=- 5 5", "o=- 5 6")
+                .replace(again, "another");
+            let again = request(server.port, Method::Invite, 2, to, &again);
+            server.send.send(again).unwrap();
+            (body(&ok), body(&server.final_response_to(2).await))
+        };
+        let (first, second) = listen_with(&server, client, progress, script).await;
+        for kind in ["audio", "video"] {
+            assert_eq!(port_of(&second, kind), port_of(&first, kind));
+            let part = match kind {
+                "video" => of_video(&second),
+                _ => &second[..second.find("m=video").unwrap()],
+            };
+            assert_eq!(part.contains("a=ice-ufrag"), kind == whole, "{second}");
+        }
+    }
 }
 
 /// When the client answered the INVITE with `status`, if it has.
@@ -344,6 +469,30 @@ async fn the_phone_rings_before_it_asks_and_answers_within_a_second() {
         assert_eq!((ok.status, hosts(&body(&ok)).len()), (200, 1));
     };
     listen_with(&server, client, progress, script).await;
+}
+
+#[tokio::test]
+async fn with_video_and_a_silent_turn_server_too_it_rings_and_answers_as_soon() {
+    let (server, stun) = (
+        server(None, Some(&with_video())).await,
+        Stun::new(false).await,
+    );
+    let turn = Stun::new(false).await;
+    let client = with_silent_turn(client(&server, &stun).await, &turn);
+    let (progress, _kept) = mpsc::unbounded_channel();
+    let script = async {
+        let rang = until_answered(&server, "1 INVITE", 180).await;
+        assert!(!answered(&server, "1 INVITE", 200), "it did not wait");
+        let asked = until_asked(&stun).await;
+        assert!(rang < asked + Duration::from_millis(200));
+        let ok = server.final_response().await;
+        assert!(asked.elapsed() < GATHERING + SLACK, "{:?}", asked.elapsed());
+        assert_eq!(hosts(of_video(&body(&ok))).len(), 1);
+    };
+    listen_with(&server, client, progress, script).await;
+    for asked in [&stun, &turn] {
+        assert!(asked.count(Class::Request) >= 2, "not all were asked for");
+    }
 }
 
 /// The listener goes on: what ends the call is answered at once, not when gathering ends.
@@ -440,15 +589,13 @@ async fn an_answer_given_meanwhile_waits_for_the_public_address() {
     }
 }
 
-/// With video the answer names our own address, so there is nothing to wait for.
+/// So does the answer with video, for both streams together.
 #[tokio::test]
-async fn an_answer_with_video_given_meanwhile_does_not_wait() {
-    let video = [
-        &WITH_ICE[..],
-        &["m=video PORT RTP/AVP 96", H264[0], H264[1]],
-    ]
-    .concat();
-    let (server, stun) = (server(None, Some(&video)).await, Stun::new(false).await);
+async fn an_answer_with_video_given_meanwhile_waits_no_longer() {
+    let (server, stun) = (
+        server(None, Some(&with_video())).await,
+        Stun::new(false).await,
+    );
     let client = client(&server, &stun).await;
     let (phone, mut events) = phone(&server, client);
     let call = until_event(&mut events, |event| match event {
@@ -458,10 +605,11 @@ async fn an_answer_with_video_given_meanwhile_does_not_wait() {
     .await;
     let asked = until_asked(&stun).await;
     phone.answer(call, true).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!answered(&server, "1 INVITE", 200), "it did not wait");
     let answer = body(&server.final_response().await);
-    assert!(asked.elapsed() < Duration::from_millis(700));
-    assert_ne!(port_of(&answer, "video"), 0);
-    assert!(answer.contains("c=IN IP4 127.0.0.1"), "{answer}");
+    assert!(asked.elapsed() < GATHERING + SLACK);
+    assert_eq!(hosts(of_video(&answer)).len(), 1, "{answer}");
 }
 
 #[tokio::test]

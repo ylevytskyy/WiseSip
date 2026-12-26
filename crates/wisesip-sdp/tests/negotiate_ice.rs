@@ -237,30 +237,155 @@ fn the_session_repeats_only_what_was_agreed() {
     assert!(!plain.contains("ice-") && !plain.contains("candidate") && !plain.contains("a=rtcp"));
 }
 
-/// Until video and DTLS go through ICE too, a call with one of them has none.
+fn camera(ip: Option<&str>, port: u16) -> LocalVideo {
+    LocalVideo {
+        port,
+        crypto: None,
+        ice: Some(IceDescription {
+            ufrag: format!("v{port}"),
+            ..ice(ip.unwrap_or("192.0.2.1"), port)
+        }),
+    }
+}
+
+/// One line of `session`, as the far end reads it.
+fn line(session: &SessionDescription, index: usize) -> String {
+    let whole = text(session);
+    let at: Vec<_> = whole.match_indices("m=").map(|(at, _)| at).collect();
+    let end = at.get(index + 1).copied().unwrap_or(whole.len());
+    whole[at[index]..end].to_string()
+}
+
 #[test]
-fn video_and_dtls_go_without_ice() {
-    let video = LocalVideo {
+fn audio_and_video_each_have_an_ice_of_their_own() {
+    let (caller, callee) = (local("192.0.2.1", 4000), local("192.0.2.2", 5000));
+    let (ours, theirs) = (camera(None, 6000), camera(Some("192.0.2.2"), 7000));
+    let offer = whole(&call_offer(&caller, &ours));
+    assert!(line(&offer, 0).contains("a=candidate:1 2 ") && line(&offer, 1).contains(" 6000 typ"));
+    let (answer, taken) = answer_call(&offer, &callee, Some(&theirs)).unwrap();
+    let agreed = accept_call_answer(&offer, &whole(&answer)).unwrap();
+    for (call, audio, video) in [(&taken, 4000, 6000), (&agreed, 5000, 7000)] {
+        let of = |ice: &Option<IceDescription>| {
+            let ice = ice.clone().expect("ICE");
+            (
+                ice.ufrag,
+                ice.candidates.len(),
+                ice.candidates[0].address.port(),
+            )
+        };
+        assert_eq!(of(&call.audio.ice).2, audio);
+        let video_of = call.video.as_ref().unwrap();
+        assert_eq!(of(&video_of.ice), (format!("v{video}"), 1, video));
+        assert!(video_of.rtcp_mux);
+    }
+    // What holds the session keeps both, each with one port for RTP and RTCP.
+    let settled = agreed_offer(&offer, &agreed);
+    for index in [0, 1] {
+        let line = line(&settled, index);
+        assert!(line.contains("a=ice-ufrag:") && line.contains("a=candidate:1 1 "));
+        assert!(!line.contains("a=candidate:1 2 ") && !line.contains("a=rtcp:"));
+    }
+}
+
+#[test]
+fn a_far_end_may_have_ice_for_one_stream_only() {
+    let (caller, callee) = (local("192.0.2.1", 4000), local("192.0.2.2", 5000));
+    let (ours, theirs) = (camera(None, 6000), camera(Some("192.0.2.2"), 7000));
+    let offer = whole(&call_offer(&caller, &ours));
+    let audio_only = LocalAudio {
+        ice: None,
+        ..callee.clone()
+    };
+    let video_only = LocalVideo {
+        ice: None,
+        ..theirs.clone()
+    };
+    for (callee, theirs, has) in [
+        (&callee, &video_only, [true, false]),
+        (&audio_only, &theirs, [false, true]),
+    ] {
+        let (answer, taken) = answer_call(&offer, callee, Some(theirs)).unwrap();
+        let agreed = accept_call_answer(&offer, &whole(&answer)).unwrap();
+        for call in [taken, agreed.clone()] {
+            let video = call.video.unwrap();
+            assert_eq!([call.audio.ice.is_some(), video.ice.is_some()], has);
+        }
+        let settled = agreed_offer(&offer, &agreed);
+        for index in [0, 1] {
+            assert_eq!(line(&answer, index).contains("a=ice-"), has[index]);
+            assert_eq!(line(&settled, index).contains("a=ice-"), has[index]);
+        }
+    }
+}
+
+#[test]
+fn a_video_line_that_was_rewritten_goes_without_ice_by_itself() {
+    let (caller, callee) = (local("192.0.2.1", 4000), local("192.0.2.2", 5000));
+    let (ours, theirs) = (camera(None, 6000), camera(Some("192.0.2.2"), 7000));
+    let offer = call_offer(&caller, &ours);
+    let rewritten = sent(&offer, "m=video 6000", "m=video 6500");
+    let (answer, agreed) = answer_call(&rewritten, &callee, Some(&theirs)).unwrap();
+    assert!(agreed.audio.ice.is_some() && agreed.video.unwrap().ice.is_none());
+    assert!(line(&answer, 1).contains("a=ice-mismatch") && !line(&answer, 0).contains("mismatch"));
+}
+
+/// The relay or the router may have another address for the video than for the audio.
+#[test]
+fn a_video_on_another_address_says_so_on_its_line() {
+    let (caller, callee) = (local("192.0.2.1", 4000), local("192.0.2.2", 5000));
+    let (ours, theirs) = (
+        camera(Some("192.0.2.9"), 6000),
+        camera(Some("192.0.2.8"), 7000),
+    );
+    let offer = whole(&call_offer(&caller, &ours));
+    assert!(text(&offer).contains("c=IN IP4 192.0.2.1\r\nt="));
+    assert!(line(&offer, 1).contains("c=IN IP4 192.0.2.9\r\n"));
+    assert!(!line(&offer, 0).contains("c="));
+    let (answer, taken) = answer_call(&offer, &callee, Some(&theirs)).unwrap();
+    assert_eq!(
+        taken.video.unwrap().remote,
+        "192.0.2.9:6000".parse().unwrap()
+    );
+    let agreed = accept_call_answer(&offer, &whole(&answer)).unwrap();
+    assert_eq!(
+        agreed.video.unwrap().remote,
+        "192.0.2.8:7000".parse().unwrap()
+    );
+    // On the audio's address nothing is said twice.
+    assert!(!line(&call_offer(&caller, &camera(None, 6000)), 1).contains("c="));
+}
+
+/// The far end may take the call without ICE: it needs the video's public address too.
+#[test]
+fn the_videos_public_address_is_the_one_named_first() {
+    let caller = behind_a_router("192.168.1.2", 4000, 61000, 61001);
+    let behind = behind_a_router("192.168.1.2", 6000, 62000, 62007);
+    let ours = LocalVideo {
         port: 6000,
         crypto: None,
+        ice: behind.ice,
     };
-    let (caller, callee) = (local("192.0.2.1", 4000), local("192.0.2.2", 5000));
-    let offer = call_offer(&caller, &video);
-    assert!(!has_ice(&offer));
-    let mut lines = whole(&audio_offer(&caller));
-    lines.media.push(offer.media[1].clone());
-    let (answer, agreed) = answer_call(&lines, &callee, Some(&video)).unwrap();
-    assert!(agreed.video.is_some() && agreed.audio.ice.is_none() && !has_ice(&answer));
-    // Audio only: the video is declined, and nothing stands in the way.
-    assert!(
-        answer_call(&lines, &callee, None)
-            .unwrap()
-            .1
-            .audio
-            .ice
-            .is_some()
-    );
+    let offer = call_offer(&caller, &ours);
+    assert!(line(&offer, 1).starts_with("m=video 62000 ") && !line(&offer, 1).contains("c="));
+    let plain = LocalAudio {
+        ice: None,
+        ..local("192.0.2.2", 5000)
+    };
+    let theirs = LocalVideo {
+        ice: None,
+        ..camera(None, 7000)
+    };
+    let (answer, _) = answer_call(&whole(&offer), &plain, Some(&theirs)).unwrap();
+    let agreed = accept_call_answer(&offer, &whole(&answer)).unwrap();
+    // The session that a hold repeats still says where the video's RTCP comes.
+    let settled = agreed_offer(&offer, &agreed);
+    assert!(line(&settled, 1).starts_with("m=video 62000 "));
+    assert!(line(&settled, 1).contains("a=rtcp:62007"));
+    assert!(!line(&settled, 1).contains("a=ice-") && !line(&settled, 1).contains("candidate"));
+}
 
+#[test]
+fn dtls_goes_through_ice() {
     let key = LocalKey {
         key: InlineKey {
             master_key: [1; 16],
@@ -278,13 +403,31 @@ fn video_and_dtls_go_without_ice() {
         crypto: Some(key.clone()),
         ..local
     };
-    let offer = audio_offer(&secured(caller.clone()));
-    assert!(!has_ice(&offer));
-    let mut lines = whole(&offer);
-    let ice_lines = audio_offer(&caller).media[0].attributes.clone();
-    lines.media[0].attributes.extend(ice_lines);
-    let (answer, agreed) = answer_audio(&lines, &secured(callee)).unwrap();
-    assert!(agreed.crypto.is_some() && agreed.ice.is_none() && !has_ice(&answer));
+    let secured_video = |video: LocalVideo| LocalVideo {
+        crypto: Some(key.key.clone()),
+        ..video
+    };
+    let caller = secured(local("192.0.2.1", 4000));
+    let callee = secured(local("192.0.2.2", 5000));
+    let (ours, theirs) = (camera(None, 6000), camera(Some("192.0.2.2"), 7000));
+    let offer = whole(&call_offer(&caller, &secured_video(ours)));
+    let (answer, taken) = answer_call(&offer, &callee, Some(&secured_video(theirs))).unwrap();
+    let agreed = accept_call_answer(&offer, &whole(&answer)).unwrap();
+    for call in [taken, agreed] {
+        let video = call.video.unwrap();
+        for (keys, ice, muxed) in [
+            (call.audio.crypto, call.audio.ice, call.audio.rtcp_mux),
+            (video.crypto, video.ice, video.rtcp_mux),
+        ] {
+            assert!(matches!(keys, Some(AgreedKeys::Dtls(_))) && muxed);
+            // RTCP has no port of its own with DTLS.
+            assert!(ice.unwrap().candidates.iter().all(|c| c.component == 1) || !muxed);
+        }
+    }
+    for index in [0, 1] {
+        assert_eq!(line(&offer, index).matches("a=rtcp-mux").count(), 1);
+        assert_eq!(line(&answer, index).matches("a=rtcp-mux").count(), 1);
+    }
 }
 
 #[test]
@@ -393,7 +536,7 @@ fn an_rtcp_mapping_on_another_address_is_named_whole() {
 fn an_offer_taken_without_its_ice_gets_the_public_address() {
     let offer = whole(&audio_offer(&local("192.0.2.1", 4000)));
     let callee = behind_a_router("192.168.7.7", 5000, 51000, 51001);
-    let (answer, agreed) = answer_audio(&without_ice(&offer), &callee).unwrap();
+    let (answer, agreed) = answer_audio(&without_ice(&offer, |_| false), &callee).unwrap();
     assert_eq!(agreed.ice, None);
     let on_wire = text(&answer);
     assert!(
@@ -401,4 +544,33 @@ fn an_offer_taken_without_its_ice_gets_the_public_address() {
         "{on_wire}"
     );
     assert!(!on_wire.contains("ice-mismatch"));
+}
+
+/// ICE that goes on for one line and begins again for the other. What was said for all lines at once
+/// goes with the one that keeps it.
+#[test]
+fn an_offer_may_be_taken_without_the_ice_of_one_line() {
+    let offer = call_offer(&local("192.0.2.1", 4000), &camera(None, 6000));
+    let offer = text(&offer);
+    let ufrag = offer
+        .lines()
+        .find(|l| l.starts_with("a=ice-ufrag"))
+        .unwrap();
+    let password = offer.lines().find(|l| l.starts_with("a=ice-pwd")).unwrap();
+    let for_all = offer
+        .replacen(&format!("{ufrag}\r\n"), "", 1)
+        .replacen(&format!("{password}\r\n"), "", 1)
+        .replacen("m=audio", &format!("{ufrag}\r\n{password}\r\nm=audio"), 1);
+    let for_all = parse(for_all.as_bytes()).unwrap();
+    let callee = local("192.0.2.2", 5000);
+    let theirs = camera(None, 7000);
+    for (kept, has) in [
+        (MediaKind::Audio, [true, false]),
+        (MediaKind::Video, [false, true]),
+    ] {
+        let taken = without_ice(&for_all, |line| line.kind == kept);
+        let (_, agreed) = answer_call(&taken, &callee, Some(&theirs)).unwrap();
+        let video = agreed.video.unwrap();
+        assert_eq!([agreed.audio.ice.is_some(), video.ice.is_some()], has);
+    }
 }

@@ -18,6 +18,11 @@
 #                      The connection is held up for 1 s in the middle, and 2 s later the sound is as late as before
 #     relay-tls        the same over TLS, held up for 2.5 s, and with `--ice relay` a call to an extension without ICE
 #     relay-tls-badcert  the same with a certificate that the client does not trust: the server is told and asked nothing
+#     nat-dtls-video   both clients behind a router: a video call through Asterisk with DTLS keys. Both ends hear the other and
+#                      decode at least 150 pictures; nothing is in the clear, and nothing leaves before ICE has a way
+#     nat-sdes-video   the same with the keys in the description
+#     relay-dtls-video  nat-dtls-video where the routers pass UDP to the TURN server only
+#     relay-tls-video  nat-dtls-video where the caller's router passes no UDP at all, through the TURN server over TLS
 #
 # Exit 0: all passed. 1: one failed. 2: a check could not run. Logs and captures: .logs/nat/<stage>/.
 # WISESIP_NAT_CLI: a Linux CLI to test instead of building one, as a path under the repository.
@@ -28,10 +33,10 @@ source scripts/lib/nat-rig.sh
 source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -440,6 +445,72 @@ stage_stream_plain() {
   relay_released "$before"
 }
 
+# video_client <container> <name> <hz> <listen|call> <argument>...: a client of the PBX with a camera and keys, over TLS.
+video_client() {
+  local where="$1" out="$LOG_DIR/$2.out" name="/work/$LOG_DIR/$2" hz="$3"
+  shift 3
+  docker exec -e "WISESIP_VIDEO_DUMP=$name.h264" "$NAT-$where" "$LINUX_BIN" "$@" --domain "$PBX_NAME" --port 5071 \
+    --transport tls --ca-file "/work/$TURN_TLS/ca.crt" --video-source camera --audio-source "tone:$hz" \
+    --audio-sink "file:$name.wav" --debug-plain-hashes "$name.hashes" >"$out" 2>&1
+}
+
+# video_side <name> <hz>: whether it heard the other and saw it.
+video_side() {
+  local decoded ok=0
+  heard "$LOG_DIR/$1.wav" "$2" "the $1" || ok=1
+  decoded="$(grep '^ENDED ' "$LOG_DIR/$1.out" | grep -oE ' video_frames_decoded=[0-9]+' | cut -d= -f2 || true)"
+  echo "  the $1 decoded ${decoded:-no} pictures"
+  (( ${decoded:-0} >= 150 && ok == 0 ))
+}
+
+stage_video() {  # <dtls|sdes> <direct|relayed|tls>
+  local before user=1261 ok=0 listening logs keys ours=("$ROUTER_OUT" "$ROUTER2_OUT")
+  local turn=(--turn "$SERVER_IP" --turn-user "$TURN_USER" --turn-password "$TURN_PASSWORD")
+  local ice=(--ice on --stun "$SERVER_IP") theirs=(--ice on --stun "$SERVER_IP")
+  [[ "$1" == dtls ]] || user=1263
+  keys=(--media-encryption required --key-exchange "$1")
+  [[ "${WISESIP_NAT_BREAK:-}" != plain ]] || keys=()
+  case "$2" in
+    relayed) ice+=("${turn[@]}"); theirs+=("${turn[@]}"); ours=("$SERVER_IP"); servers_only on ;;
+    tls) ice+=("${turn[@]}" --turn-tls "$TURN_NAME"); ours[0]="$SERVER_IP"; no_udp on ;;
+  esac
+  before="$(server_lines)"
+  record client capture2
+  record pbx capture3
+  record other capture4
+  video_client other listener 880 listen --auto-answer --max-calls 1 --user "$((user + 1))" --password "test$((user + 1))" \
+    "${theirs[@]}" ${keys[@]+"${keys[@]}"} & listening=$!
+  wait_for "$LOG_DIR/listener.out" LISTENING "the listener did not start"
+  video_client client caller 440 call "$((user + 1))" --user "$user" --password "test$user" "${ice[@]}" ${keys[@]+"${keys[@]}"} \
+    --duration 12 || true
+  grep -q '^ANSWERED' "$LOG_DIR/caller.out" || setup_error "the call was not answered: $(tail -n 1 "$LOG_DIR/caller.out")"
+  wait_for "$LOG_DIR/listener.out" "^ENDED" "the listener did not end"
+  wait "$listening" || true
+  recorded capture2
+  recorded capture3
+  recorded capture4
+  case "$2" in
+    relayed) servers_only off ;;
+    tls) without_udp; no_udp off ;;
+  esac
+  video_side caller 880 || ok=1
+  video_side listener 440 || ok=1
+  (( ok == 0 )) || fail "no sound or no pictures in at least one direction"
+  logs=("$LOG_DIR"/{caller,listener}.hashes --video "$LOG_DIR"/{caller,listener}.h264)
+  echo "  at Asterisk, both ends of the call:"
+  router_check encrypted "$LOG_DIR/capture3.pcap" "$1" direct "$(IFS=,; echo "${ours[*]}")" 4 "${logs[@]}"
+  if [[ "$2" == tls ]]; then
+    echo "  at the caller, whose streams are all in its connections to the TURN server:"
+    router_check encrypted "$LOG_DIR/capture2.pcap" "$1" relayed "$CLIENT_IP" 0 "${logs[@]}"
+  else
+    echo "  at the caller:"
+    router_check encrypted "$LOG_DIR/capture2.pcap" "$1" "$2" "$CLIENT_IP" 2 "${logs[@]}"
+  fi
+  echo "  at the listener:"
+  router_check encrypted "$LOG_DIR/capture4.pcap" "$1" "${2/tls/direct}" "$OTHER_IP" 2 "${logs[@]}"
+  [[ "$2" == direct ]] || relay_released "$before"
+}
+
 stage_stream_badcert() {
   local before met said ticks=0 log="$LOG_DIR/coturn.log"
   before="$(server_lines)"
@@ -525,6 +596,15 @@ for STAGE in "$@"; do
     relay-tcp|relay-tls)
       rig routers
       stage_stream "${STAGE#relay-}"
+      echo "PASS $STAGE" ;;
+    nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video)
+      rig routers
+      case "$STAGE" in
+        nat-sdes-video) stage_video sdes direct ;;
+        nat-dtls-video) stage_video dtls direct ;;
+        relay-dtls-video) stage_video dtls relayed ;;
+        relay-tls-video) stage_video dtls tls ;;
+      esac
       echo "PASS $STAGE" ;;
     relay-tls-badcert)
       rig routers

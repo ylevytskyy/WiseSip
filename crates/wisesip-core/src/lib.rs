@@ -20,6 +20,7 @@ pub mod live;
 mod lookup;
 pub mod media;
 pub mod pager;
+mod path;
 pub mod peer;
 pub mod phone;
 pub mod safety;
