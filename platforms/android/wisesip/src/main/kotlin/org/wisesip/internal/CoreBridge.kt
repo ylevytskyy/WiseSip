@@ -407,6 +407,7 @@ internal class NativeCoreBridge private constructor(
             answered: Boolean, end: Int, sipStatus: Int, remote: String, reason: String, report: String,
             sipCallId: String, messageId: Long, from: String, displayName: String?, contentType: String,
             body: ByteArray?, date: String?, messageStatus: Int, messageReason: String, safetyNumber: String?,
+            iceStream: Int,
         ) {
             val registration = registrationOf(regState, regStatus, regExpires, regReason)
             when (kind) {

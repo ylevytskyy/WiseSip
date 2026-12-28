@@ -3,7 +3,7 @@
 Back to the [README](../README.md).
 
 A phone behind a router has a private address, which the other side cannot send media to. WiseSip is getting its own STUN, TURN and
-ICE for this. **The work is under way:** what there is today is in the Core and the `wisesip` CLI only. It takes calls through
+ICE for this. **The work is under way:** what there is today is in the Core, the `wisesip` CLI and the C interface; the SDKs have no setting for it yet. It takes calls through
 a router that keeps one public port for a phone's socket; it has been tested with Linux routers only. Where nothing goes directly,
 such as behind a router that gives a phone another public port for every destination, or in a network that blocks UDP, a call can go
 through a TURN server.
@@ -13,7 +13,8 @@ through a TURN server.
 | STUN | `wisesip stun` asks a server for the public address. With `--stun <server>` a call offers that address |
 | ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default: audio and video, with SDES or DTLS keys or without, with the phone's own addresses, IPv4 and IPv6, and the public one |
 | TURN (a relay) | `--turn <server>` for the same calls, over UDP; `--turn-tcp` and `--turn-tls` for networks that block UDP. `--ice relay` sends all media that way |
-| C ABI and the SDKs | No setting yet: their calls go without ICE |
+| C interface | `ice` and `ice_servers` of `WsPhoneConfig`: [below](#from-c) |
+| Swift, Kotlin, Expo, .NET and Python | No setting yet: their calls go without ICE |
 
 Without these, a call from behind a router needs a server that sends media back to where it came from, as Asterisk does with
 `rtp_symmetric=yes`. Use SDES keys there, not DTLS: see [Encrypted media](srtp.md#limits). With ICE both work.
@@ -95,7 +96,8 @@ What to know:
 - **Each address makes the offer longer,** by about 170 bytes for each of audio and video. Over UDP a call with a login can need more
   than the 1,470 bytes or so that fit in one packet. It goes in fragments then, and some networks drop those, so that the call is never
   answered: take SIP over TCP or TLS there.
-- **`wisesip` over UDP** takes an IPv6 socket when it has no way to an IPv4 address of the server.
+- **`wisesip` over UDP** takes an IPv6 socket when it has no way to an IPv4 address of the server. A phone of the C interface always has an
+  IPv4 socket for SIP over UDP: in a network that has IPv6 only it needs TCP or TLS.
 - **In Asterisk,** `rtp_ipv6=yes` on the endpoint makes it offer both.
 
 ## When the way is lost
@@ -109,7 +111,8 @@ Each side asks the other every 4 to 6 s whether it still wants the media, on hol
   far end is still heard but wants or gets nothing from us. The limit of 30 s is the one of `--media-timeout`; with `0` the call stays up. A video whose way alone is lost does not end the call.
 - **The phone does not start ICE again itself yet,** so one that moves to another network still loses the call.
 
-An app gets these as `IceInterrupted`, `IceRestored` and `IceFailed` in the call's progress, with the stream.
+An app gets these, with the stream, as `IceInterrupted`, `IceRestored` and `IceFailed` in the call's progress and among the events of
+the Core's phone, and [in C](#from-c) as changes of the call.
 
 ## A call through a relay
 
@@ -129,7 +132,7 @@ wisesip call 1003 --ice on --stun stun.example.com --turn turn.example.com --tur
 - **No relay in time, or a wrong password:** after a second at most the call goes on without one, and a warning in the Core's log says why.
   The CLI does not show that log.
 - **Another password while the phone runs:** in the Core, `Client::set_ice_servers` and `PhoneHandle::set_ice_servers` replace the servers
-  for the calls that come after.
+  for the calls that come after; in C it is `ws_phone_set_ice_servers`.
 
 ### Where UDP is blocked
 
@@ -168,6 +171,38 @@ and its reports then name no address of the phone to the far end.
   to the SIP server.
 - **There is no call without a relay,** for the video as well if there is one. A call that goes out fails (`FAILED relay: …` in the
   CLI); one that comes in gets `480 Temporarily Unavailable`.
+
+## From C
+
+```c
+WsIceServer stun = {.struct_size = sizeof stun, .kind = WS_ICE_SERVER_STUN, .host = "stun.example.com"};
+WsIceServer turn = {.struct_size = sizeof turn, .kind = WS_ICE_SERVER_TURN_UDP, .host = "turn.example.com",
+                    .username = "anna", .password = password};
+const WsIceServer *servers[] = {&stun, &turn};
+config.ice = WS_ICE_ON; /* or WS_ICE_RELAY_ONLY; 0 is off */
+config.ice_servers = servers;
+config.ice_server_count = 2;
+```
+
+These are the last fields of `WsPhoneConfig`, so a program that was compiled with an older `wisesip.h` has phones without ICE, as before.
+[`scripts/lib/relay-call.c`](../scripts/lib/relay-call.c) is a whole program.
+
+- **The servers:** one for STUN at most, and any number for TURN: `WS_ICE_SERVER_TURN_UDP`, `WS_ICE_SERVER_TURN_TCP` and
+  `WS_ICE_SERVER_TURN_TLS`. Name a TURN server once for each way that it can be reached. A port of 0 is the usual one. The certificate
+  for TLS is verified as that of the SIP server is, with `ca_file` too.
+- **What cannot be is refused** by `ws_phone_start`: with `WS_ERR_UNSUPPORTED` an unknown setting or kind, a second STUN server, or TLS in a
+  library that was built without it; with `WS_ERR_INVALID_ARGUMENT` a host that is neither an address nor a name, or a TURN server
+  without a user name or password. A wrong password is seen only when a call begins, and no event tells it: the call has no relay
+  then, and with `WS_ICE_RELAY_ONLY` it ends with `WS_END_MEDIA`. The C interface has no way to show the Core's log.
+- **An older library** does not know these fields: it calls without ICE, even when the program asks for `WS_ICE_RELAY_ONLY`. It does not
+  export `ws_phone_set_ice_servers` either, so a program that may meet one looks for that function first.
+- **`ws_phone_set_ice_servers`** replaces the whole list on a running phone, for the calls that begin after it, so a TURN password that
+  expires can be renewed. A call that is up keeps its relay. It may be called in a callback. A phone that started with a `ca_file` that cannot
+  be read or holds no certificate, and needed none then, never uses a server over TLS that comes later.
+- **The call tells what becomes of its way,** as above, in events of the kind `WS_EVENT_CALL`: `change` is `WS_CHANGE_ICE_INTERRUPTED`,
+  `WS_CHANGE_ICE_RESTORED` or `WS_CHANGE_ICE_FAILED`, and `ice_stream` is `WS_STREAM_AUDIO` or `WS_STREAM_VIDEO`. The state of the call stays
+  the same. No event tells which pair of addresses the call has.
+- **No password** of a server is in an event, in a reason or in the Core's log.
 
 ## Try it
 
@@ -214,6 +249,7 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 | `nat-incoming` | The same after 60 s of ringing, with routers that forget a silent flow after 30 s. A STUN server that never answers delays neither the ringing nor a CANCEL, and an offer or answer by about a second |
 | `relay-udp` | The routers pass UDP to the servers only: the audio of the two clients goes through coturn, and the relays are given back |
 | `relay-only` | With `--ice relay` and open routers: no address of the clients in the descriptions and reports, no audio past the relay, and sound with an extension without ICE |
+| `relay-abi` | `relay-only` with the C program instead of the CLI: its first call has a wrong password for coturn and finds no relay, the next one has the right password, given while the phone runs, and sound both ways. Then a call is told that its way is lost and that it is back, one that begins meanwhile that none was found, and one whose way stays lost ends by itself |
 | `relay-long` | `relay-udp` for 11 minutes, longer than a relay lasts by itself |
 | `relay-tcp` | The router passes no UDP: a call to Asterisk has sound both ways through coturn over TCP, and is in time again 2 s after its connection stalled for a second |
 | `relay-tls` | The same over TLS with a stall of 2.5 s, and with `--ice relay` sound with an extension without ICE |

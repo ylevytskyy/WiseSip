@@ -442,6 +442,10 @@ fn a_start_or_a_dial_with_a_bad_argument_is_refused_and_leaves_its_output_empty(
         e2e_state_len: 0,
         media_encryption: 0,
         key_exchange: 0,
+        ice: 0,
+        ice_reserved: 0,
+        ice_servers: std::ptr::null(),
+        ice_server_count: 0,
     };
     let good_callbacks = WsCallbacks {
         struct_size: size_of::<WsCallbacks>() as u32,

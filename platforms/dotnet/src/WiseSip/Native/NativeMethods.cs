@@ -67,6 +67,9 @@ namespace WiseSip.Native
         internal static partial int ws_phone_set_inputs(PhoneHandle phone, int audio, int video);
 
         [LibraryImport(Library)]
+        internal static partial int ws_phone_set_ice_servers(PhoneHandle phone, WsIceServer** servers, nuint count);
+
+        [LibraryImport(Library)]
         internal static partial int ws_phone_push_audio(PhoneHandle phone, short* samples, nuint frames, uint sample_rate, uint channels);
 
         [LibraryImport(Library)]

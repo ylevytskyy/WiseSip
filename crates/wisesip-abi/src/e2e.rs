@@ -191,6 +191,8 @@ pub(crate) fn deliver(
         message_reserved: 0,
         message_reason: pointer(&reason),
         safety_number: pointer(&safety_number),
+        ice_stream: 0,
+        ice_reserved: 0,
     });
 }
 

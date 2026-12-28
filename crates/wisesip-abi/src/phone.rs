@@ -2,15 +2,15 @@
 //!
 //! Each phone has a tokio runtime of its own, on which the Core runs, and one thread that
 //! delivers its events. Nothing is deferred while the phone is still connecting: a dial is
-//! refused as not registered and a command on a call as no such call. Only the switches and the
-//! inputs are kept, and applied once the phone is up.
+//! refused as not registered and a command on a call as no such call. Only the switches, the
+//! inputs and a new list of ICE servers are kept, and applied once the phone is up.
 
 use crate::{
     bridge::{self, Hub, Membership},
     callback,
     e2e::{Delivery, E2eShared, SaveRequest},
     encryption::Encryption,
-    event, in_callback,
+    event, ice, in_callback,
     media::{self, Capture, Gate, OnVideo},
     types::*,
 };
@@ -31,9 +31,9 @@ use tokio::{
 use wisesip_core::TlsTransport;
 use wisesip_core::{
     Account, AudioFeed, AudioInput, CallId, Client, CommandError, DEFAULT_ANSWER_TIMEOUT,
-    DEFAULT_MEDIA_TIMEOUT, Driver, MediaType, Phone, PhoneConfig, PhoneEvent, PhoneHandle,
-    PhoneMedia, PhoneState, SecureEvent, SecurePhone, SessionTimerConfig, TcpTransport, Transport,
-    UdpTransport, VideoFeed, VideoInput,
+    DEFAULT_MEDIA_TIMEOUT, Driver, Ice, IceServers, MediaType, Phone, PhoneConfig, PhoneEvent,
+    PhoneHandle, PhoneMedia, PhoneState, SecureEvent, SecurePhone, SessionTimerConfig,
+    TcpTransport, Transport, UdpTransport, VideoFeed, VideoInput,
 };
 use wisesip_core::{E2E_MESSAGE_TYPES, E2eEngine, E2eEvent};
 #[cfg(feature = "tls")]
@@ -76,6 +76,8 @@ struct Inner {
     link: Link,
     /// What the next call sends; given to the Core's phone when it is up.
     inputs: (AudioInput, VideoInput),
+    /// The ICE servers that were set while the phone was still connecting.
+    servers: Option<IceServers>,
     /// `ws_phone_stop` was called while the phone was still connecting.
     stop_requested: bool,
 }
@@ -162,7 +164,7 @@ unsafe fn phone<'a>(phone: *mut WsPhone) -> Option<&'a WsPhone> {
 }
 
 /// The text a C string holds: `None` for NULL and for what is not UTF-8.
-unsafe fn text(pointer: *const c_char) -> Option<String> {
+pub(crate) unsafe fn text(pointer: *const c_char) -> Option<String> {
     if pointer.is_null() {
         return None;
     }
@@ -174,7 +176,7 @@ unsafe fn text(pointer: *const c_char) -> Option<String> {
 
 /// The field of type `T` at `offset` of the struct `base` points to, when the caller's struct
 /// (`size` bytes, from its `struct_size`) reaches it.
-unsafe fn read_within<T: Copy>(base: *const u8, size: u32, offset: usize) -> Option<T> {
+pub(crate) unsafe fn read_within<T: Copy>(base: *const u8, size: u32, offset: usize) -> Option<T> {
     (size as usize >= offset + size_of::<T>())
         .then(|| unsafe { base.add(offset).cast::<T>().read_unaligned() })
 }
@@ -222,6 +224,17 @@ fn port_or_default(port: u16, transport: Transport) -> u16 {
     }
 }
 
+/// What verifies servers: by the OS roots, and by the CA in the PEM file `ca_file` if there is one.
+#[cfg(feature = "tls")]
+pub(crate) fn tls_provider(
+    ca_file: Option<&str>,
+) -> Result<RustlsProvider, wisesip_core::TlsError> {
+    match ca_file {
+        Some(path) => RustlsProvider::with_ca_file(std::path::Path::new(path)),
+        None => RustlsProvider::system(),
+    }
+}
+
 /// A client on the account's transport: a fresh UDP socket, or a TCP connection to the server
 /// (the outbound proxy when the account has one, else the registrar), with TLS on it for
 /// `Transport::Tls`, where `ca_file` is the PEM file of a CA trusted besides the OS roots.
@@ -237,10 +250,7 @@ async fn connect(account: &Account, ca_file: Option<&str>) -> std::io::Result<Cl
         }
         #[cfg(feature = "tls")]
         Transport::Tls => {
-            let provider = match ca_file {
-                Some(path) => RustlsProvider::with_ca_file(std::path::Path::new(path))?,
-                None => RustlsProvider::system()?,
-            };
+            let provider = tls_provider(ca_file)?;
             let (host, port) = account.server();
             Driver::start_tls(TlsTransport::connect_host(&host, port, &provider).await?)
         }
@@ -354,6 +364,7 @@ async fn run(
     config: PhoneConfig,
     ca_file: Option<String>,
     encryption: Encryption,
+    (ice, servers): (Ice, IceServers),
     media: PhoneMedia,
     bridge: Option<Membership>,
     inner: Arc<Mutex<Inner>>,
@@ -367,7 +378,10 @@ async fn run(
         // A connection that takes its time is not waited for by a stop, nor for ever.
         Ok(()) => tokio::select! {
             connected = tokio::time::timeout(CONNECT_WAIT, connect(&config.account, ca_file.as_deref())) => match connected {
-                Ok(Ok(client)) => encryption.apply(client).map_err(Some),
+                Ok(Ok(client)) => encryption
+                    .apply(client)
+                    .and_then(|client| ice::apply(client, ice, servers, ca_file.as_deref()))
+                    .map_err(Some),
                 Ok(Err(e)) => Err(unreachable(&e)),
                 Err(_) => Err(unreachable(&"the connection timed out")),
             },
@@ -429,6 +443,10 @@ async fn run(
     {
         let mut inner = locked(&inner);
         handle.set_inputs(inner.inputs.0, inner.inputs.1);
+        if let Some(servers) = inner.servers.take() {
+            // It is refused only by a phone that has stopped.
+            let _ = handle.set_ice_servers(servers);
+        }
         if inner.stop_requested {
             handle.stop();
         }
@@ -651,6 +669,18 @@ unsafe fn build(
         setting(offset_of!(WsPhoneConfig, media_encryption)),
         setting(offset_of!(WsPhoneConfig, key_exchange)),
     )?;
+    let ice = ice::setting(setting(offset_of!(WsPhoneConfig, ice)))?;
+    let servers = unsafe {
+        read_within(config, config_size, offset_of!(WsPhoneConfig, ice_servers)).zip(read_within(
+            config,
+            config_size,
+            offset_of!(WsPhoneConfig, ice_server_count),
+        ))
+    };
+    let servers = match servers {
+        Some((list, count)) => unsafe { ice::servers(list, count) }?,
+        None => IceServers::default(),
+    };
     // Read only when the caller's struct reaches them: a NULL key is no E2E. The key and the
     // state are copied here.
     let e2e_key = unsafe {
@@ -768,6 +798,7 @@ unsafe fn build(
     let inner = Arc::new(Mutex::new(Inner {
         link: Link::Starting,
         inputs: (AudioInput::Feed, VideoInput::Feed),
+        servers: None,
         stop_requested: false,
     }));
     let (events_tx, events_rx) = std_mpsc::channel();
@@ -794,6 +825,7 @@ unsafe fn build(
         config,
         ca_file,
         encryption,
+        (ice, servers),
         media,
         membership.clone(),
         inner.clone(),
@@ -929,6 +961,30 @@ pub unsafe extern "C" fn ws_phone_set_camera_enabled(
     // The feed alone knows it: a push asks the feed.
     phone.video.set_enabled(enabled);
     WS_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ws_phone_set_ice_servers(
+    phone_ptr: *mut WsPhone,
+    servers: *const *const WsIceServer,
+    count: usize,
+) -> WsStatus {
+    let Some(phone) = (unsafe { phone(phone_ptr) }) else {
+        return WS_ERR_INVALID_ARGUMENT;
+    };
+    let servers = match unsafe { ice::servers(servers, count) } {
+        Ok(servers) => servers,
+        Err(status) => return status,
+    };
+    let mut inner = locked(&phone.inner);
+    match &inner.link {
+        Link::Starting => {
+            inner.servers = Some(servers);
+            WS_OK
+        }
+        Link::Running(handle) => answer(handle.set_ice_servers(servers)),
+        Link::Gone => WS_ERR_STOPPED,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1141,6 +1197,10 @@ mod tests {
             e2e_state_len: 0,
             media_encryption: 0,
             key_exchange: 0,
+            ice: 0,
+            ice_reserved: 0,
+            ice_servers: std::ptr::null(),
+            ice_server_count: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,

@@ -173,6 +173,10 @@ impl Side {
             e2e_state_len: state.map_or(0, <[u8]>::len),
             media_encryption: 0,
             key_exchange: 0,
+            ice: 0,
+            ice_reserved: 0,
+            ice_servers: std::ptr::null(),
+            ice_server_count: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,

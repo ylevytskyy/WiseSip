@@ -350,6 +350,9 @@ fn call_of(event: &PhoneEvent) -> Option<CallId> {
         | PhoneEvent::RemoteHold { call }
         | PhoneEvent::RemoteResume { call }
         | PhoneEvent::HoldFailed { call, .. }
+        | PhoneEvent::IceInterrupted { call, .. }
+        | PhoneEvent::IceFailed { call, .. }
+        | PhoneEvent::IceRestored { call, .. }
         | PhoneEvent::Ended { call, .. } => Some(*call),
         PhoneEvent::Registered { .. }
         | PhoneEvent::RegistrationFailed { .. }

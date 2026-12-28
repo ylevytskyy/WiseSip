@@ -60,6 +60,7 @@ class NativeTest {
             answered: Boolean, end: Int, sipStatus: Int, remote: String, reason: String, report: String,
             sipCallId: String, messageId: Long, from: String, displayName: String?, contentType: String,
             body: ByteArray?, date: String?, messageStatus: Int, messageReason: String, safetyNumber: String?,
+            iceStream: Int,
         ) {
             seen += Seen(kind, regState, messageId, from, contentType, body, messageStatus, regReason)
         }
@@ -132,11 +133,13 @@ class NativeTest {
                 answered: Boolean, end: Int, sipStatus: Int, remote: String, reason: String, report: String,
                 sipCallId: String, messageId: Long, from: String, displayName: String?, contentType: String,
                 body: ByteArray?, date: String?, messageStatus: Int, messageReason: String, safetyNumber: String?,
+                iceStream: Int,
             ) {
                 super.onEvent(
                     kind, change, regState, regStatus, regExpires, regReason, callId, direction, state, video,
                     held, remoteHeld, answered, end, sipStatus, remote, reason, report, sipCallId,
                     messageId, from, displayName, contentType, body, date, messageStatus, messageReason, safetyNumber,
+                    iceStream,
                 )
                 calls.incrementAndGet()
                 throw IllegalStateException("the listener refuses event $kind")

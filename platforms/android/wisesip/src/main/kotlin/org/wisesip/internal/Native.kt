@@ -47,7 +47,12 @@ internal object Native {
         val none = ByteBuffer.allocateDirect(1)
         return mapOf(
             "abiVersion" to { abiVersion() },
-            "phoneStart" to { phoneStart("", "", "", -1, 0, 0, null, 0, 0L, null, null, null, null, 0, 0, Nobody) },
+            "phoneStart" to {
+                phoneStart(
+                    "", "", "", -1, 0, 0, null, 0, 0L, null, null, null, null, 0, 0,
+                    0, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray(), Nobody,
+                )
+            },
             "phoneStop" to { phoneStop(0L) },
             "bridgeStart" to { bridgeStart(-1, 0, Nobody) },
             "bridgeStop" to { bridgeStop(0L) },
@@ -72,6 +77,7 @@ internal object Native {
             "setMuted" to { setMuted(0L, false) },
             "setCameraEnabled" to { setCameraEnabled(0L, false) },
             "setInputs" to { setInputs(0L, 0, 0) },
+            "setIceServers" to { setIceServers(0L, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray()) },
             "stats" to { stats(0L, 0L) },
             "pushAudio" to { pushAudio(0L, ShortArray(0), -1, 0, 0) },
             "pushVideo" to { pushVideo(0L, 0, -1, 0, 0, none, 0, null, 0, null, 0) },
@@ -92,6 +98,7 @@ internal object Native {
             answered: Boolean, end: Int, sipStatus: Int, remote: String, reason: String, report: String,
             sipCallId: String, messageId: Long, from: String, displayName: String?, contentType: String,
             body: ByteArray?, date: String?, messageStatus: Int, messageReason: String, safetyNumber: String?,
+            iceStream: Int,
         ) = Unit
 
         override fun onAudio(callId: Long, samples: ShortArray, sampleRate: Int) = Unit
@@ -111,6 +118,11 @@ internal object Native {
      * with `WS_ERR_INVALID_ARGUMENT`, as is a state the Core cannot open with the key.
      * [mediaEncryption]: 0 off, 1 optional, 2 required; [keyExchange]: 0 SDES, 1 DTLS. Any other value is refused with
      * `WS_ERR_UNSUPPORTED`; encryption without TLS fails the registration.
+     * [ice]: 0 off, 1 on, 2 by a relay only; any other value is refused with `WS_ERR_UNSUPPORTED`. The servers for it
+     * are arrays of one length, one element of each for a server: its kind (1 STUN, 2 TURN over UDP, 3 over TCP, 4 over
+     * TLS), host, port (0 for the usual one), and the user name and password of a TURN server ("" for STUN). A server
+     * that cannot be, or arrays of different lengths, are refused with `WS_ERR_INVALID_ARGUMENT`; an unknown kind, and
+     * a second STUN server, with `WS_ERR_UNSUPPORTED`.
      */
     @Suppress("LongParameterList")
     external fun phoneStart(
@@ -129,8 +141,39 @@ internal object Native {
         e2eState: ByteArray?,
         mediaEncryption: Int,
         keyExchange: Int,
+        ice: Int,
+        iceKinds: IntArray,
+        iceHosts: Array<String>,
+        icePorts: IntArray,
+        iceUsers: Array<String>,
+        icePasswords: Array<String>,
         listener: NativeListener,
     ): Long
+
+    /** A phone without ICE. */
+    @Suppress("LongParameterList")
+    fun phoneStart(
+        user: String,
+        password: String,
+        domain: String,
+        port: Int,
+        transport: Int,
+        playbackRate: Int,
+        outboundProxy: String?,
+        toneHz: Int,
+        bridge: Long,
+        messageTypes: String?,
+        caFile: String?,
+        e2eKey: ByteArray?,
+        e2eState: ByteArray?,
+        mediaEncryption: Int,
+        keyExchange: Int,
+        listener: NativeListener,
+    ): Long = phoneStart(
+        user, password, domain, port, transport, playbackRate, outboundProxy, toneHz, bridge, messageTypes, caFile,
+        e2eKey, e2eState, mediaEncryption, keyExchange,
+        0, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray(), listener,
+    )
 
     /** A phone without media encryption. */
     @Suppress("LongParameterList")
@@ -245,6 +288,20 @@ internal object Native {
     external fun setMuted(phone: Long, muted: Boolean): Int
     external fun setCameraEnabled(phone: Long, enabled: Boolean): Int
     external fun setInputs(phone: Long, audio: Int, video: Int): Int
+
+    /**
+     * Another list of servers for ICE, as in [phoneStart], in place of the phone's: for the calls that begin after it.
+     * A list that is refused changes nothing.
+     */
+    @Suppress("LongParameterList")
+    external fun setIceServers(
+        phone: Long,
+        kinds: IntArray,
+        hosts: Array<String>,
+        ports: IntArray,
+        users: Array<String>,
+        passwords: Array<String>,
+    ): Int
 
     /** The `WsStats` fields in header order after `struct_size`; null when the Core refuses. */
     external fun stats(phone: Long, call: Long): LongArray?

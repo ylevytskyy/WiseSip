@@ -237,6 +237,10 @@ impl Side {
             e2e_state_len: state.map_or(0, <[u8]>::len),
             media_encryption: 0,
             key_exchange: 0,
+            ice: 0,
+            ice_reserved: 0,
+            ice_servers: std::ptr::null(),
+            ice_server_count: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,
@@ -691,7 +695,8 @@ fn a_caller_of_an_older_header_has_no_e2e_and_a_prefix_of_the_event_it_knows() {
             offset_of!(WsEvent, message_id),
             offset_of!(WsEvent, message_reason),
             offset_of!(WsEvent, safety_number),
-            size_of::<WsEvent>(),
+            // Where the event of that header ended.
+            offset_of!(WsEvent, ice_stream),
             offset_of!(WsPhoneConfig, message_types),
             offset_of!(WsPhoneConfig, e2e_key),
             offset_of!(WsPhoneConfig, e2e_state),

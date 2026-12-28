@@ -39,6 +39,22 @@ def invite(request, sdp):
     return "\r\n".join(head).encode() + b"\r\n\r\n" + sdp
 
 
+def forward(conn, port):
+    server = socket.create_connection(("127.0.0.1", port))
+
+    def back():
+        try:
+            while data := server.recv(4096):
+                conn.sendall(data)
+        except OSError:
+            pass  # The phone has gone.
+
+    threading.Thread(target=back, daemon=True).start()
+    while data := conn.recv(4096):
+        server.sendall(data)
+    server.close()
+
+
 def serve(raw):
     try:
         conn = ctx.wrap_socket(raw, server_side=True)
@@ -47,6 +63,9 @@ def serve(raw):
         return
     pending = b""
     try:
+        if os.path.exists("forward"):
+            with open("forward") as port:
+                return forward(conn, int(port.read()))
         while True:
             data = conn.recv(4096)
             if not data:

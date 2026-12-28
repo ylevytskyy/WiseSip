@@ -35,4 +35,6 @@ dtls = ["srtp", "dep:wisesip-dtls"]
 
 [dev-dependencies]
 getrandom = "0.4"
+tokio = { version = "1", features = ["io-util"] }
+wisesip-ice = { path = "../wisesip-ice" }
 wisesip-testproxy = { path = "../wisesip-testproxy" }

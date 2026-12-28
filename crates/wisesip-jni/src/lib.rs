@@ -11,7 +11,10 @@ use jni::{
     Env, EnvUnowned, JValue, JavaVM,
     errors::{Error, Result, ThrowRuntimeExAndDefault},
     jni_mangle, jni_sig, jni_str,
-    objects::{JByteArray, JByteBuffer, JLongArray, JObject, JShortArray, JString, JThrowable},
+    objects::{
+        JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JShortArray,
+        JString, JThrowable,
+    },
     refs::Global,
 };
 use std::{
@@ -24,7 +27,7 @@ use std::{
 use wisesip::types::{
     WS_ERR_INVALID_ARGUMENT, WS_ERR_STOPPED, WS_OK, WS_PIXEL_BGRA, WS_PIXEL_I420, WS_PIXEL_NV12,
     WS_PIXEL_NV21, WS_PIXEL_RGBA, WsBridge, WsBridgeCallbacks, WsBridgeConfig, WsCallId,
-    WsCallbacks, WsEvent, WsFrame, WsPhone, WsPhoneConfig, WsPicture, WsStats,
+    WsCallbacks, WsEvent, WsFrame, WsIceServer, WsPhone, WsPhoneConfig, WsPicture, WsStats,
 };
 use wisesip::{
     ws_abi_version, ws_bridge_focus_call, ws_bridge_hold_call, ws_bridge_merge_calls,
@@ -33,8 +36,8 @@ use wisesip::{
     ws_call_stats, ws_e2e_accept_identity, ws_e2e_export, ws_e2e_reject_identity,
     ws_e2e_safety_number, ws_e2e_send_text, ws_frame_copy, ws_frame_height, ws_frame_release,
     ws_frame_retain, ws_frame_width, ws_phone_dial, ws_phone_push_audio, ws_phone_push_video,
-    ws_phone_send_message, ws_phone_set_camera_enabled, ws_phone_set_inputs, ws_phone_set_muted,
-    ws_phone_start, ws_phone_stop, ws_status_text,
+    ws_phone_send_message, ws_phone_set_camera_enabled, ws_phone_set_ice_servers,
+    ws_phone_set_inputs, ws_phone_set_muted, ws_phone_start, ws_phone_stop, ws_status_text,
 };
 
 /// What a phone's callbacks need: the Kotlin listener. Its address is the callbacks' context, so
@@ -217,7 +220,7 @@ unsafe extern "C" fn on_event(context: *mut c_void, event: *const WsEvent) {
                  remote: JString, reason: JString, report: JString, sip_call_id: JString,
                  message_id: jlong, from: JString, display_name: JString, content_type: JString,
                  body: jbyte[], date: JString, message_status: jint, message_reason: JString,
-                 safety_number: JString) -> void
+                 safety_number: JString, ice_stream: jint) -> void
             ),
             &[
                 JValue::Int(event.kind),
@@ -248,6 +251,7 @@ unsafe extern "C" fn on_event(context: *mut c_void, event: *const WsEvent) {
                 JValue::Int(event.message_status),
                 JValue::Object(&message_reason),
                 JValue::Object(&safety_number),
+                JValue::Int(event.ice_stream),
             ],
         )?;
         Ok(())
@@ -328,6 +332,12 @@ pub fn phone_start<'l>(
     e2e_state: JByteArray<'l>,
     media_encryption: i32,
     key_exchange: i32,
+    ice: i32,
+    ice_kinds: JIntArray<'l>,
+    ice_hosts: JObjectArray<'l, JString<'l>>,
+    ice_ports: JIntArray<'l>,
+    ice_users: JObjectArray<'l, JString<'l>>,
+    ice_passwords: JObjectArray<'l, JString<'l>>,
     listener: JObject<'l>,
 ) -> i64 {
     unowned
@@ -398,6 +408,17 @@ pub fn phone_start<'l>(
             } else {
                 live_bridge(bridge).map_err(|_| throw_native(env, WS_ERR_INVALID_ARGUMENT))?
             };
+            let servers = IceServers::read(
+                env,
+                &ice_kinds,
+                &ice_hosts,
+                &ice_ports,
+                &ice_users,
+                &ice_passwords,
+            )?
+            .map_err(|status| throw_native(env, status))?;
+            let structs = servers.structs();
+            let ice_servers: Vec<*const WsIceServer> = structs.iter().map(ptr::from_ref).collect();
             let object = env.new_global_ref(&listener)?;
             let listener = Box::new(Listener { object });
             let config = WsPhoneConfig {
@@ -419,6 +440,10 @@ pub fn phone_start<'l>(
                 e2e_state_len: e2e_state.as_ref().map_or(0, Vec::len),
                 media_encryption,
                 key_exchange,
+                ice,
+                ice_reserved: 0,
+                ice_servers: ice_servers.as_ptr(),
+                ice_server_count: ice_servers.len(),
             };
             let callbacks = WsCallbacks {
                 struct_size: size_of::<WsCallbacks>() as u32,
@@ -430,8 +455,8 @@ pub fn phone_start<'l>(
             };
             let mut phone: *mut WsPhone = ptr::null_mut();
             // SAFETY: the config and callbacks are filled as the header says (the Core copies the
-            // key and the state before it returns); the listener the callbacks point to is kept in
-            // PHONES until ws_phone_stop has returned.
+            // key, the state and the ICE servers before it returns); the listener the callbacks
+            // point to is kept in PHONES until ws_phone_stop has returned.
             let status = unsafe { ws_phone_start(&config, &callbacks, &mut phone) };
             if status != WS_OK {
                 return Err(throw_native(env, status));
@@ -759,6 +784,110 @@ pub fn send_message<'l>(
             } else {
                 Err(throw_native(env, status))
             }
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// The servers for ICE as Kotlin gives them: arrays with one element of each for a server.
+struct IceServers {
+    kinds: Vec<i32>,
+    hosts: Vec<CString>,
+    ports: Vec<u16>,
+    users: Vec<CString>,
+    passwords: Vec<CString>,
+}
+
+impl IceServers {
+    /// Refuses with `WS_ERR_INVALID_ARGUMENT` what no `WsIceServer` can hold: arrays that are not
+    /// there or of different lengths, a port outside 0 to 65535, a string with a NUL.
+    fn read(
+        env: &mut Env,
+        kinds: &JIntArray,
+        hosts: &JObjectArray<JString>,
+        ports: &JIntArray,
+        users: &JObjectArray<JString>,
+        passwords: &JObjectArray<JString>,
+    ) -> Result<std::result::Result<IceServers, i32>> {
+        if kinds.is_null() || ports.is_null() {
+            return Ok(Err(WS_ERR_INVALID_ARGUMENT));
+        }
+        let count = kinds.len(env)?;
+        if ports.len(env)? != count {
+            return Ok(Err(WS_ERR_INVALID_ARGUMENT));
+        }
+        let (mut kind, mut port) = (vec![0; count], vec![0; count]);
+        kinds.get_region(env, 0, &mut kind)?;
+        ports.get_region(env, 0, &mut port)?;
+        let Ok(ports) = port.into_iter().map(u16::try_from).collect() else {
+            return Ok(Err(WS_ERR_INVALID_ARGUMENT));
+        };
+        let mut texts = [hosts, users, passwords].map(|array| (array, Vec::new()));
+        for (array, read) in &mut texts {
+            if array.is_null() || array.len(env)? != count {
+                return Ok(Err(WS_ERR_INVALID_ARGUMENT));
+            }
+            for index in 0..count {
+                let text = array.get_element(env, index)?;
+                if text.is_null() {
+                    return Ok(Err(WS_ERR_INVALID_ARGUMENT));
+                }
+                let text = text.try_to_string(env)?;
+                let Ok(text) = CString::new(text) else {
+                    return Ok(Err(WS_ERR_INVALID_ARGUMENT));
+                };
+                read.push(text);
+            }
+        }
+        let [hosts, users, passwords] = texts.map(|(_, read)| read);
+        Ok(Ok(IceServers {
+            kinds: kind,
+            hosts,
+            ports,
+            users,
+            passwords,
+        }))
+    }
+
+    /// The servers of the C ABI, whose strings are those of `self`.
+    fn structs(&self) -> Vec<WsIceServer> {
+        (0..self.kinds.len())
+            .map(|at| WsIceServer {
+                struct_size: size_of::<WsIceServer>() as u32,
+                kind: self.kinds[at],
+                host: self.hosts[at].as_ptr(),
+                port: self.ports[at],
+                reserved: 0,
+                username: self.users[at].as_ptr(),
+                password: self.passwords[at].as_ptr(),
+            })
+            .collect()
+    }
+}
+
+/// Another list of servers for ICE, for the calls that begin after it.
+#[jni_mangle("org.wisesip.internal.Native")]
+pub fn set_ice_servers<'l>(
+    mut unowned: EnvUnowned<'l>,
+    _this: JObject<'l>,
+    phone: i64,
+    kinds: JIntArray<'l>,
+    hosts: JObjectArray<'l, JString<'l>>,
+    ports: JIntArray<'l>,
+    users: JObjectArray<'l, JString<'l>>,
+    passwords: JObjectArray<'l, JString<'l>>,
+) -> i32 {
+    unowned
+        .with_env::<_, _, Error>(|env| {
+            let servers = match IceServers::read(env, &kinds, &hosts, &ports, &users, &passwords)? {
+                Ok(servers) => servers,
+                Err(status) => return Ok(status),
+            };
+            let structs = servers.structs();
+            let list: Vec<*const WsIceServer> = structs.iter().map(ptr::from_ref).collect();
+            Ok(command(phone, |p| {
+                // SAFETY: a live phone; the list, its structs and their strings outlive the call.
+                unsafe { ws_phone_set_ice_servers(p, list.as_ptr(), list.len()) }
+            }))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

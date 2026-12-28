@@ -80,6 +80,9 @@ namespace WiseSip.Native
         public byte* message_reason;
         // appended for end-to-end text (WS_EVENT_E2E_*); NULL for every other kind
         public byte* safety_number;
+        // appended for ICE; the stream of a WS_CHANGE_ICE_*, 0 for every other event
+        public int ice_stream;
+        public int ice_reserved;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -116,6 +119,23 @@ namespace WiseSip.Native
         // appended for encrypted media; 0: off, SDES
         public int media_encryption;
         public int key_exchange;
+        // appended for ICE; 0 and no server: off
+        public int ice;
+        public int ice_reserved;
+        public WsIceServer** ice_servers;
+        public nuint ice_server_count;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct WsIceServer
+    {
+        public uint struct_size;
+        public int kind;
+        public byte* host;
+        public ushort port;
+        public ushort reserved;
+        public byte* username;
+        public byte* password;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -201,6 +221,15 @@ namespace WiseSip.Native
         public const int WS_MEDIA_ENCRYPTION_REQUIRED = 2;
         public const int WS_KEY_EXCHANGE_SDES = 0;
         public const int WS_KEY_EXCHANGE_DTLS = 1;
+        public const int WS_ICE_OFF = 0;
+        public const int WS_ICE_ON = 1;
+        public const int WS_ICE_RELAY_ONLY = 2;
+
+        // WsIceServer.kind
+        public const int WS_ICE_SERVER_STUN = 1;
+        public const int WS_ICE_SERVER_TURN_UDP = 2;
+        public const int WS_ICE_SERVER_TURN_TCP = 3;
+        public const int WS_ICE_SERVER_TURN_TLS = 4;
 
         // WsRegistration.state
         public const int WS_REG_REGISTERING = 1;
@@ -266,6 +295,13 @@ namespace WiseSip.Native
         public const int WS_CHANGE_REMOTE_RESUMED = 7;
         public const int WS_CHANGE_HOLD_FAILED = 8;
         public const int WS_CHANGE_ENDED = 9;
+        public const int WS_CHANGE_ICE_INTERRUPTED = 10;
+        public const int WS_CHANGE_ICE_FAILED = 11;
+        public const int WS_CHANGE_ICE_RESTORED = 12;
+
+        // WsEvent.ice_stream
+        public const int WS_STREAM_AUDIO = 1;
+        public const int WS_STREAM_VIDEO = 2;
 
         // WsPicture.format
         public const int WS_PIXEL_I420 = 1;

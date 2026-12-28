@@ -7,6 +7,7 @@ mod e2e;
 mod encryption;
 mod event;
 mod frame;
+mod ice;
 mod media;
 mod phone;
 pub mod types;
@@ -31,7 +32,8 @@ pub use media::{ws_call_stats, ws_phone_push_audio, ws_phone_push_video};
 pub use phone::{
     ws_call_answer, ws_call_decline, ws_call_hang_up, ws_call_hold, ws_call_resume,
     ws_call_send_dtmf, ws_phone_dial, ws_phone_send_message, ws_phone_set_camera_enabled,
-    ws_phone_set_inputs, ws_phone_set_muted, ws_phone_start, ws_phone_stop,
+    ws_phone_set_ice_servers, ws_phone_set_inputs, ws_phone_set_muted, ws_phone_start,
+    ws_phone_stop,
 };
 
 use callbacks::GATE;

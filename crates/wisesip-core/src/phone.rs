@@ -1225,12 +1225,18 @@ impl Reporter {
                     status: (status != NO_STATUS).then_some(status),
                 })
             }
+            CallProgress::IceInterrupted(stream) => {
+                self.about_current(|call| PhoneEvent::IceInterrupted { call, stream });
+            }
+            CallProgress::IceFailed(stream) => {
+                self.about_current(|call| PhoneEvent::IceFailed { call, stream });
+            }
+            CallProgress::IceRestored(stream) => {
+                self.about_current(|call| PhoneEvent::IceRestored { call, stream });
+            }
             // The result of the call says the rest.
             CallProgress::Registered { .. }
             | CallProgress::IceConnected(_)
-            | CallProgress::IceInterrupted(_)
-            | CallProgress::IceFailed(_)
-            | CallProgress::IceRestored(_)
             | CallProgress::RefreshFailed { .. } => {}
         }
     }
@@ -1319,13 +1325,19 @@ impl Reporter {
                         None,
                     );
                 }
+                ListenProgress::IceInterrupted(stream) => {
+                    self.about_current(|call| PhoneEvent::IceInterrupted { call, stream });
+                }
+                ListenProgress::IceFailed(stream) => {
+                    self.about_current(|call| PhoneEvent::IceFailed { call, stream });
+                }
+                ListenProgress::IceRestored(stream) => {
+                    self.about_current(|call| PhoneEvent::IceRestored { call, stream });
+                }
                 // `Listening` comes each time the loop is entered.
                 ListenProgress::Registered { .. }
                 | ListenProgress::Listening
                 | ListenProgress::IceConnected(_)
-                | ListenProgress::IceInterrupted(_)
-                | ListenProgress::IceFailed(_)
-                | ListenProgress::IceRestored(_)
                 | ListenProgress::Incoming { .. }
                 | ListenProgress::RefreshFailed { .. } => {}
             },

@@ -38,6 +38,13 @@ pub const WS_MEDIA_ENCRYPTION_OPTIONAL: i32 = 1;
 pub const WS_MEDIA_ENCRYPTION_REQUIRED: i32 = 2;
 pub const WS_KEY_EXCHANGE_SDES: i32 = 0;
 pub const WS_KEY_EXCHANGE_DTLS: i32 = 1;
+pub const WS_ICE_OFF: i32 = 0;
+pub const WS_ICE_ON: i32 = 1;
+pub const WS_ICE_RELAY_ONLY: i32 = 2;
+pub const WS_ICE_SERVER_STUN: i32 = 1;
+pub const WS_ICE_SERVER_TURN_UDP: i32 = 2;
+pub const WS_ICE_SERVER_TURN_TCP: i32 = 3;
+pub const WS_ICE_SERVER_TURN_TLS: i32 = 4;
 pub const WS_REG_REGISTERING: i32 = 1;
 pub const WS_REG_REGISTERED: i32 = 2;
 pub const WS_REG_FAILED: i32 = 3;
@@ -91,6 +98,11 @@ pub const WS_CHANGE_REMOTE_HELD: i32 = 6;
 pub const WS_CHANGE_REMOTE_RESUMED: i32 = 7;
 pub const WS_CHANGE_HOLD_FAILED: i32 = 8;
 pub const WS_CHANGE_ENDED: i32 = 9;
+pub const WS_CHANGE_ICE_INTERRUPTED: i32 = 10;
+pub const WS_CHANGE_ICE_FAILED: i32 = 11;
+pub const WS_CHANGE_ICE_RESTORED: i32 = 12;
+pub const WS_STREAM_AUDIO: i32 = 1;
+pub const WS_STREAM_VIDEO: i32 = 2;
 pub const WS_PIXEL_I420: i32 = 1;
 pub const WS_PIXEL_NV12: i32 = 2;
 pub const WS_PIXEL_NV21: i32 = 3;
@@ -147,6 +159,9 @@ pub struct WsEvent {
     pub message_reason: *const c_char,
     // Appended for end-to-end text: the safety number of E2E_TRUSTED and E2E_KEY_CHANGED.
     pub safety_number: *const c_char,
+    // Appended for ICE: the stream of the WS_CHANGE_ICE_* changes; 0 for the others.
+    pub ice_stream: i32,
+    pub ice_reserved: i32,
 }
 
 #[repr(C)]
@@ -166,6 +181,17 @@ pub struct WsCallbacks {
     >,
     pub on_video:
         Option<unsafe extern "C" fn(context: *mut c_void, call: WsCallId, frame: *const WsFrame)>,
+}
+
+#[repr(C)]
+pub struct WsIceServer {
+    pub struct_size: u32,
+    pub kind: i32,
+    pub host: *const c_char,
+    pub port: u16,
+    pub reserved: u16,
+    pub username: *const c_char,
+    pub password: *const c_char,
 }
 
 #[repr(C)]
@@ -189,6 +215,11 @@ pub struct WsPhoneConfig {
     pub e2e_state_len: usize,
     pub media_encryption: i32,
     pub key_exchange: i32,
+    // Appended for ICE: off, with no servers.
+    pub ice: i32,
+    pub ice_reserved: i32,
+    pub ice_servers: *const *const WsIceServer,
+    pub ice_server_count: usize,
 }
 
 #[repr(C)]

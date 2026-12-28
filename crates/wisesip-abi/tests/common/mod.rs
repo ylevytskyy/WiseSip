@@ -120,7 +120,7 @@ pub unsafe extern "C" fn on_event(context: *mut c_void, event: *const WsEvent) {
     }
 }
 
-unsafe extern "C" fn count_audio(
+pub unsafe extern "C" fn count_audio(
     context: *mut c_void,
     _call: WsCallId,
     samples: *const i16,
@@ -219,6 +219,10 @@ impl Side {
             e2e_state_len: 0,
             media_encryption: config.media_encryption,
             key_exchange: config.key_exchange,
+            ice: 0,
+            ice_reserved: 0,
+            ice_servers: std::ptr::null(),
+            ice_server_count: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,

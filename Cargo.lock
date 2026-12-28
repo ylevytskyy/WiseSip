@@ -2045,6 +2045,7 @@ dependencies = [
  "wisesip-dtls",
  "wisesip-e2e-vodozemac",
  "wisesip-h264",
+ "wisesip-ice",
  "wisesip-srtp-rustcrypto",
  "wisesip-testproxy",
  "wisesip-tls-rustls",

@@ -49,6 +49,10 @@ fn start(
         e2e_state_len: 0,
         media_encryption,
         key_exchange,
+        ice: 0,
+        ice_reserved: 0,
+        ice_servers: ptr::null(),
+        ice_server_count: 0,
     };
     let seen: Arc<Seen> = Arc::default();
     let callbacks = WsCallbacks {

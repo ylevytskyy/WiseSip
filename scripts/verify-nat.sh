@@ -13,6 +13,9 @@
 #     relay-udp        the same call where the routers pass UDP to the servers only: the audio goes through the TURN server
 #     relay-only       with open routers and `--ice relay`: no address of the clients in the SDP and no media past the relay,
 #                      between the two and with an extension without ICE
+#     relay-abi        relay-only made by a program in C, on the C interface alone, which gets the right password for the TURN
+#                      server only while its phone runs. Then it is told that the path is lost, that it is back, and that none is
+#                      found, and a call whose path stays lost ends by itself
 #     relay-long       relay-udp for 11 minutes, longer than an allocation, a permission and a channel last by themselves
 #     relay-tcp        behind a router that passes no UDP at all: a call to Asterisk through the TURN server, reached over TCP.
 #                      The connection is held up for 1 s in the middle, and 2 s later the sound is as late as before
@@ -49,10 +52,10 @@ source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
 source scripts/lib/families-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -75,6 +78,9 @@ if [[ -n "${WISESIP_NAT_CLI:-}" ]]; then
   LINUX_BIN="/work/$WISESIP_NAT_CLI"
 else
   build_linux_cli >"$LOGS/build.log" 2>&1 || setup_error "the Linux build failed: $(tail -n 1 "$LOGS/build.log")"
+fi
+if [[ " $* " == *" relay-abi "* ]]; then
+  build_linux_c >"$LOGS/build-c.log" 2>&1 || setup_error "the build for C failed: $(tail -n 1 "$LOGS/build-c.log")"
 fi
 
 rig() {  # nat|ice|routers|dual|six|four: have that one up, and no other
@@ -219,9 +225,9 @@ router_check() {  # <arguments of nat-capture-check.py>
   echo "  $said"
 }
 
-heard() {  # <wav> <hz> <who>
+heard() {  # <wav> <hz> <who> [<last> <least>], these as of tone-share.py
   local share
-  share="$(python3 -I scripts/lib/tone-share.py "$1" "$2" 2>&1)" || share=0
+  share="$(python3 -I scripts/lib/tone-share.py "$1" "$2" "${@:4}" 2>&1)" || share=0
   echo "  $3: $share % of the sound is the tone of $2 Hz"
   (( share >= 90 ))
 }
@@ -321,7 +327,10 @@ relayed_call() {
   docker exec "$NAT-client" "$LINUX_BIN" call 1003 --user 1001 --password none --domain "$PROXY_IP" --port 5060 \
     "${ICE_OPTIONS[@]}" --duration "$1" --audio-source tone:440 --audio-sink "file:/work/$LOG_DIR/1003.wav" \
     >"$LOG_DIR/1003.out" 2>&1 || true
-  grep -q '^ANSWERED' "$LOG_DIR/1003.out" || setup_error "the call was not answered: $(tail -n 1 "$LOG_DIR/1003.out")"
+  if ! grep -q '^ANSWERED' "$LOG_DIR/1003.out"; then
+    [[ " ${ICE_OPTIONS[*]} " != *" --ice relay "* ]] || fail "no call by a relay alone: $(tail -n 1 "$LOG_DIR/1003.out")"
+    setup_error "the call was not answered: $(tail -n 1 "$LOG_DIR/1003.out")"
+  fi
   wait_for "$LOG_DIR/listener.out" "^ENDED" "the listener did not end"
 }
 
@@ -357,7 +366,7 @@ stage_relay() {  # <any|only> <seconds>
   local before ice=on ours theirs turn=(--turn "$SERVER_IP" --turn-user "$TURN_USER" --turn-password "$TURN_PASSWORD")
   before="$(server_lines)"
   [[ "$1" == any || "${WISESIP_NAT_BREAK:-}" == not-only ]] || ice=relay
-  ICE_OPTIONS=(--ice "$ice")
+  ICE_OPTIONS=(--ice "$ice" ${PASSWORD_LATER:+--password-later})
   [[ "${WISESIP_NAT_BREAK:-}" == no-turn ]] || ICE_OPTIONS+=("${turn[@]}")
   [[ "$1" == only ]] || ICE_OPTIONS+=(--stun "$SERVER_IP")
   if (( $2 > 60 )); then
@@ -374,9 +383,11 @@ stage_relay() {  # <any|only> <seconds>
   both_heard
   router_check relayed "$LOG_DIR/capture2.pcap" "$CLIENT_IP" "$ROUTER_OUT" "$SERVER_IP" "$1" "$PROXY_IP:5060"
   router_check relayed "$LOG_DIR/capture3.pcap" "$OTHER_IP" "$ROUTER2_OUT" "$SERVER_IP" "$1" "$PROXY_IP:5060"
-  ours="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\1 \2/p' "$LOG_DIR/1003.out" | tail -n 1)"
-  theirs="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\2 \1/p' "$LOG_DIR/listener.out" | tail -n 1)"
-  [[ -n "$ours" && "$ours" == "$theirs" ]] || fail "the pairs differ: $ours and $theirs"
+  if [[ -z "${PASSWORD_LATER:-}" ]]; then  # the C interface does not tell the pair
+    ours="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\1 \2/p' "$LOG_DIR/1003.out" | tail -n 1)"
+    theirs="$(sed -n 's/^ICE local=\(.*\) remote=\(.*\)$/\2 \1/p' "$LOG_DIR/listener.out" | tail -n 1)"
+    [[ -n "$ours" && "$ours" == "$theirs" ]] || fail "the pairs differ: $ours and $theirs"
+  fi
   relay_released "$before"
 }
 
@@ -392,6 +403,59 @@ stage_relay_plain() {
   heard "$LOG_DIR/9001.wav" 440 "the echo without ICE" || fail "the caller does not hear the echo"
   router_check relayed "$LOG_DIR/capture4.pcap" "$CLIENT_IP" "$ROUTER_OUT" "$SERVER_IP" only "$PBX_IP:5070"
   relay_released "$before"
+}
+
+# The program in C instead of the CLI.
+stage_relay_abi() {
+  local LINUX_BIN=/work/target/release/relay-call PASSWORD_LATER=1 side
+  [[ "${WISESIP_NAT_BREAK:-}" != not-only ]] || PASSWORD_LATER=""  # that call needs no relay
+  stage_relay only 8
+  for side in 1003 listener; do
+    grep -qx 'NEW SERVERS ok' "$LOG_DIR/$side.out" || fail "the servers of $side were not replaced: $(cat "$LOG_DIR/$side.out")"
+  done
+  sed -n '1,/^NEW SERVERS/s/^/  with a wrong password: /p' "$LOG_DIR/1003.out" | sed '$d'
+  sed '/^NEW SERVERS/q' "$LOG_DIR/1003.out" | grep -q '^ENDED end=12 reason=relay only: ' || fail "with a wrong password the call did not end for want of a relay"
+  stage_relay_plain
+  stage_abi_path
+}
+
+# What the program is told of a call whose path is gone for 20 s, and of one that begins then.
+stage_abi_path() {
+  local options=(call 9001 --user 1251 --password test1251 --domain "$PBX_IP" --port 5070 --ice on --stun "$SERVER_IP") cut back gone lost=0 calls=()
+  stamped client cut "${options[@]}" --duration 38 --audio-source tone:440 --audio-sink "file:/work/$LOG_DIR/cut.wav" & calls+=($!)
+  wait_for "$LOG_DIR/cut.out" ' ANSWERED' "the call was not answered"
+  sleep 4
+  cut="$(path_cut router on)"
+  stamped client none "${options[@]}" --duration 17 & calls+=($!)
+  sleep 20
+  back="$(path_cut router off)"
+  wait "${calls[@]}" || true
+  stamped client gone "${options[@]}" --duration 90 & calls=($!)
+  wait_for "$LOG_DIR/gone.out" ' ANSWERED' "the third call was not answered"
+  sleep 4
+  gone="$(path_cut router on)"
+  wait "${calls[@]}" || true
+  path_cut router off >/dev/null
+  [[ "$(cat "$LOG_DIR"/{cut,none,gone}.out | grep -c ' ENDED ')" == 3 ]] || setup_error "a call did not end"
+  python3 -I - "$cut" "$back" "$gone" "$LOG_DIR"/{cut,none,gone}.out <<'PY' || lost=1
+import sys
+cut, back, gone = map(float, sys.argv[1:4])
+def told(path):
+    lines = [line.rstrip("\n").partition(" ") for line in open(path)]
+    return [(float(time), text) for time, _, text in lines if text.startswith("ICE ") or text.startswith("ENDED ")]
+lost, none, ended = map(told, sys.argv[4:7])
+def what(events): return [text.partition(" end=")[0] for _, text in events]
+for name, events, since in (("the call whose path is gone for 20 s", lost, cut), ("the call begun then", none, cut), ("the call whose path stays gone", ended, gone)):
+    print(f"  {name}: " + ", ".join(f"{text} {time - since:.1f} s after the cut" for time, text in events))
+ok = what(lost) == ["ICE interrupted stream=audio", "ICE restored stream=audio", "ENDED"]
+ok = ok and cut + 8 < lost[0][0] < cut + 16 and back < lost[1][0] < back + 7 and "end=1 " in lost[2][1]
+ok = ok and what(none) == ["ICE failed stream=audio", "ENDED"] and cut + 14.5 < none[0][0] < cut + 18
+ok = ok and what(ended) == ["ICE interrupted stream=audio", "ENDED"] and gone + 8 < ended[0][0] < gone + 16
+ok = ok and "end=14 " in ended[1][1] and gone + 28 < ended[1][0] < gone + 33
+sys.exit(not ok)
+PY
+  (( lost == 0 )) || fail "the program was not told of the path as it should"
+  heard "$LOG_DIR/cut.wav" 440 "the echo after the path is back" 6 30 || fail "the sound is not back"
 }
 
 # How the client reaches the TURN server in a network without UDP: over UDP, which gets nowhere, and over TCP or TLS.
@@ -854,6 +918,10 @@ for STAGE in "$@"; do
       rig routers
       stage_relay only 8
       stage_relay_plain
+      echo "PASS $STAGE" ;;
+    relay-abi)
+      rig routers
+      stage_relay_abi
       echo "PASS $STAGE" ;;
     relay-long)
       rig routers

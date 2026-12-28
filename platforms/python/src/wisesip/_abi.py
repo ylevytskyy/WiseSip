@@ -51,6 +51,15 @@ WS_MEDIA_ENCRYPTION_OPTIONAL = 1
 WS_MEDIA_ENCRYPTION_REQUIRED = 2
 WS_KEY_EXCHANGE_SDES = 0
 WS_KEY_EXCHANGE_DTLS = 1
+WS_ICE_OFF = 0
+WS_ICE_ON = 1
+WS_ICE_RELAY_ONLY = 2
+
+# WsIceServer.kind
+WS_ICE_SERVER_STUN = 1
+WS_ICE_SERVER_TURN_UDP = 2
+WS_ICE_SERVER_TURN_TCP = 3
+WS_ICE_SERVER_TURN_TLS = 4
 
 # WsBridgeCallbacks.on_mode
 WS_LEG_IDLE = 0
@@ -122,6 +131,13 @@ WS_CHANGE_REMOTE_HELD = 6
 WS_CHANGE_REMOTE_RESUMED = 7
 WS_CHANGE_HOLD_FAILED = 8
 WS_CHANGE_ENDED = 9
+WS_CHANGE_ICE_INTERRUPTED = 10
+WS_CHANGE_ICE_FAILED = 11
+WS_CHANGE_ICE_RESTORED = 12
+
+# WsEvent.ice_stream
+WS_STREAM_AUDIO = 1
+WS_STREAM_VIDEO = 2
 
 # WsPicture.format
 WS_PIXEL_I420 = 1
@@ -189,6 +205,9 @@ class WsEvent(Structure):
         ("message_reason", c_char_p),
         # appended for end-to-end text
         ("safety_number", c_char_p),
+        # appended for ICE; the stream of a WS_CHANGE_ICE_*, 0 for every other event
+        ("ice_stream", c_int32),
+        ("ice_reserved", c_int32),
     ]
 
 
@@ -206,6 +225,18 @@ class WsCallbacks(Structure):
         ("on_event", ON_EVENT),
         ("on_audio", ON_AUDIO),
         ("on_video", ON_VIDEO),
+    ]
+
+
+class WsIceServer(Structure):
+    _fields_ = [
+        ("struct_size", c_uint32),
+        ("kind", c_int32),
+        ("host", c_char_p),
+        ("port", c_uint16),
+        ("reserved", c_uint16),
+        ("username", c_char_p),
+        ("password", c_char_p),
     ]
 
 
@@ -231,6 +262,11 @@ class WsPhoneConfig(Structure):
         # appended for encrypted media; 0 is off, SDES
         ("media_encryption", c_int32),
         ("key_exchange", c_int32),
+        # appended for ICE; 0 and no server is off
+        ("ice", c_int32),
+        ("ice_reserved", c_int32),
+        ("ice_servers", POINTER(POINTER(WsIceServer))),
+        ("ice_server_count", c_size_t),
     ]
 
 
@@ -321,6 +357,10 @@ def _declare(lib: ctypes.CDLL) -> None:
         "ws_phone_set_muted": (WsStatus, [WsPhonePtr, c_bool]),
         "ws_phone_set_camera_enabled": (WsStatus, [WsPhonePtr, c_bool]),
         "ws_phone_set_inputs": (WsStatus, [WsPhonePtr, c_int32, c_int32]),
+        "ws_phone_set_ice_servers": (
+            WsStatus,
+            [WsPhonePtr, POINTER(POINTER(WsIceServer)), c_size_t],
+        ),
         "ws_phone_push_audio": (
             WsStatus,
             [WsPhonePtr, c_void_p, c_size_t, c_uint32, c_uint32],
