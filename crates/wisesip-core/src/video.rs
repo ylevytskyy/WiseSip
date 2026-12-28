@@ -193,6 +193,10 @@ impl VideoSession {
         })
     }
 
+    pub(crate) fn of(media: MediaSession) -> VideoSession {
+        VideoSession { media }
+    }
+
     /// Encrypt the stream with `provider` when keys are agreed for it.
     pub fn with_srtp(self, provider: Arc<dyn SrtpProvider>) -> VideoSession {
         VideoSession {

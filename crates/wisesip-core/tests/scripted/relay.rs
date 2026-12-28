@@ -7,7 +7,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -28,9 +28,16 @@ pub const PASSWORD: &str = "secret-word";
 const REALM: &str = "example.org";
 
 struct Allocation {
-    socket: Arc<UdpSocket>,
+    /// Of IPv4, and perhaps one of IPv6.
+    sockets: Vec<Arc<UdpSocket>>,
     peers: Arc<Mutex<Peers>>,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(JoinHandle::abort);
+    }
 }
 
 #[derive(Default)]
@@ -84,9 +91,16 @@ struct Server {
     lifetime: Arc<AtomicU32>,
     delay: Arc<AtomicU32>,
     most: Arc<AtomicU32>,
+    of_ipv6: Arc<AtomicU32>,
+    ipv6_for: Arc<AtomicU32>,
+    of_nowhere: Arc<AtomicBool>,
+    refuses_both: Arc<AtomicU32>,
+    out_of_ipv4: Arc<AtomicBool>,
 }
 
 pub struct Relay {
+    /// Where the client asks it. What it relays from is `127.0.0.1`, and `::1` for [`Relay::of_ipv6`].
+    pub at: IpAddr,
     pub port: u16,
     pub transport: Transport,
     state: Arc<Mutex<State>>,
@@ -96,6 +110,18 @@ pub struct Relay {
     pub delay: Arc<AtomicU32>,
     /// How many allocations it gives before it is full.
     pub most: Arc<AtomicU32>,
+    /// How many addresses of IPv6 it has to give. Without any it is a server that does not know the
+    /// question.
+    pub of_ipv6: Arc<AtomicU32>,
+    /// Whose sockets get them: 0 is anyone's, 1 those of RTP alone, which have even ports, 2 those of
+    /// RTCP alone.
+    pub ipv6_for: Arc<AtomicU32>,
+    /// The address of IPv6 that it names is a link-local one of its own.
+    pub of_nowhere: Arc<AtomicBool>,
+    /// The code by which it refuses to give both, if that is not 0.
+    pub refuses_both: Arc<AtomicU32>,
+    /// It has no address of IPv4 left, and says so to whoever asks for both.
+    pub out_of_ipv4: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -112,37 +138,55 @@ impl Relay {
     }
 
     pub async fn over(transport: Transport) -> Relay {
+        Relay::at(([127, 0, 0, 1], 0).into(), transport).await
+    }
+
+    pub async fn at(address: SocketAddr, transport: Transport) -> Relay {
         let server = Server {
             state: Arc::default(),
             lifetime: Arc::new(AtomicU32::new(600)),
             delay: Arc::default(),
             most: Arc::new(AtomicU32::new(u32::MAX)),
+            of_ipv6: Arc::default(),
+            ipv6_for: Arc::default(),
+            of_nowhere: Arc::default(),
+            refuses_both: Arc::default(),
+            out_of_ipv4: Arc::default(),
         };
         let (state, lifetime) = (server.state.clone(), server.lifetime.clone());
         let (delay, most) = (server.delay.clone(), server.most.clone());
+        let (of_ipv6, refuses_both) = (server.of_ipv6.clone(), server.refuses_both.clone());
+        let out_of_ipv4 = server.out_of_ipv4.clone();
+        let (ipv6_for, of_nowhere) = (server.ipv6_for.clone(), server.of_nowhere.clone());
         let (port, task) = if transport == Transport::Udp {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = UdpSocket::bind(address).await.unwrap();
             let port = socket.local_addr().unwrap().port();
             (port, tokio::spawn(serve(Arc::new(socket), server)))
         } else {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind(address).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             (port, tokio::spawn(accept(listener, server)))
         };
         Relay {
+            at: address.ip(),
             port,
             transport,
             state,
             lifetime,
             delay,
             most,
+            of_ipv6,
+            ipv6_for,
+            of_nowhere,
+            refuses_both,
+            out_of_ipv4,
             task,
         }
     }
 
     pub fn access(&self) -> TurnServer {
         TurnServer {
-            host: "127.0.0.1".into(),
+            host: self.at.to_string(),
             port: self.port,
             transport: self.transport,
             username: "anna".into(),
@@ -168,9 +212,7 @@ impl Relay {
         for connection in &state.connections {
             connection.abort();
         }
-        for (_, allocation) in state.open.drain() {
-            allocation.task.abort();
-        }
+        state.open.clear();
     }
 
     pub fn count(&self, method: u16) -> usize {
@@ -343,31 +385,63 @@ impl Server {
             door.send(&no, from).await;
             return;
         }
+        let both = method == ALLOCATE
+            && message.attribute(attr::ADDITIONAL_ADDRESS_FAMILY) == Some(&[2, 0, 0, 0]);
+        let refused = self.refuses_both.load(Ordering::Relaxed);
+        if both && refused != 0 {
+            let code = [0, 0, (refused / 100) as u8, (refused % 100) as u8];
+            let no = answer(Class::Error)
+                .attribute(attr::ERROR_CODE, &code)
+                .finish(Some(&key), false)
+                .unwrap();
+            door.send(&no, from).await;
+            return;
+        }
         let mut yes = answer(Class::Success);
         let lasts = lifetime.load(Ordering::Relaxed).to_be_bytes();
         match method {
             ALLOCATE => {
-                let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let left = self.of_ipv6.load(Ordering::Relaxed);
+                let mut at = vec!["127.0.0.1:0"];
+                if both && self.out_of_ipv4.load(Ordering::Relaxed) {
+                    at.clear();
+                    yes = yes.attribute(0x8001, &[1, 0, 5, 8]);
+                }
+                let whose = self.ipv6_for.load(Ordering::Relaxed);
+                let is_theirs = whose == 0 || whose == 1 + u32::from(from.port() % 2);
+                if both && left > 0 && is_theirs {
+                    self.of_ipv6.store(left - 1, Ordering::Relaxed);
+                    at.push("[::1]:0");
+                }
                 let peers = Arc::<Mutex<Peers>>::default();
-                let task = tokio::spawn(hear(relay.clone(), peers.clone(), door.clone(), from));
+                let (mut sockets, mut tasks) = (Vec::new(), Vec::new());
+                for at in at {
+                    let relay = Arc::new(UdpSocket::bind(at).await.unwrap());
+                    let hears = hear(relay.clone(), peers.clone(), door.clone(), from);
+                    tasks.push(tokio::spawn(hears));
+                    let mut named = relay.local_addr().unwrap();
+                    if named.is_ipv6() && self.of_nowhere.load(Ordering::Relaxed) {
+                        named.set_ip("fe80::1".parse().unwrap());
+                    }
+                    yes = yes.xor_address(attr::XOR_RELAYED_ADDRESS, named);
+                    sockets.push(relay);
+                }
                 yes = yes
-                    .xor_address(attr::XOR_RELAYED_ADDRESS, relay.local_addr().unwrap())
                     .xor_address(attr::XOR_MAPPED_ADDRESS, from)
                     .attribute(attr::LIFETIME, &lasts);
                 let mut state = state.lock().unwrap();
                 state.allocated += 1;
                 let allocation = Allocation {
-                    socket: relay,
+                    sockets,
                     peers,
-                    task,
+                    tasks,
                 };
                 state.open.insert(from, allocation);
             }
             REFRESH => {
                 let ends = message.attribute(attr::LIFETIME) == Some(&[0; 4][..]);
                 let mut state = state.lock().unwrap();
-                if ends && let Some(allocation) = state.open.remove(&from) {
-                    allocation.task.abort();
+                if ends && state.open.remove(&from).is_some() {
                     state.released += 1;
                 }
                 let lasts = if ends { [0; 4] } else { lasts };
@@ -402,8 +476,11 @@ fn pass(
         return;
     };
     let to = to(&allocation.peers.lock().unwrap());
-    if let Some(to) = to {
-        let _ = allocation.socket.try_send_to(data, to);
+    let Some(to) = to else { return };
+    let mut sockets = allocation.sockets.iter();
+    let of_family = |s: &&Arc<UdpSocket>| s.local_addr().unwrap().is_ipv4() == to.is_ipv4();
+    if let Some(socket) = sockets.find(of_family) {
+        let _ = socket.try_send_to(data, to);
         state.passed += 1;
     }
 }

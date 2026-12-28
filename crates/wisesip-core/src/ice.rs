@@ -1,14 +1,15 @@
 //! ICE for a stream of a call (RFC 8445): our candidates and password, and the way to the far end.
 
-use crate::gather::{Gathered, Way};
+use crate::gather::{Gathered, Relayed, Way};
+use crate::network::NO_ADDRESS;
 use std::{
     fmt, io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Instant,
 };
 use wisesip_ice::{
-    Agent, AgentStep, Allocation, Candidate, Config, Credentials, Kind, Message, Remote, Role,
-    State, stun::attr,
+    Agent, AgentStep, Candidate, Config, Credentials, Kind, Message, Remote, Role, State,
+    stun::attr,
 };
 use wisesip_sdp::{IceCandidate, IceChosen, IceDescription, IceKind, LocalAudio, LocalVideo};
 
@@ -49,21 +50,67 @@ impl fmt::Display for IceStream {
     }
 }
 
-/// Our side for sockets on ports `rtp` and `rtcp` of `address`, with a new password.
-pub(crate) fn describe(address: IpAddr, rtp: u16, rtcp: u16) -> io::Result<IceDescription> {
-    let candidate = |component, port| IceCandidate {
-        foundation: "1".to_string(),
+/// The number of a candidate's kind, for its foundation. Those of IPv6 come after those of IPv4.
+const HOST: u8 = 1;
+const PUBLIC: u8 = 2;
+const RELAYED: u8 = 3;
+/// Where the far end sees us, though no server has.
+const SEEN: u8 = 4;
+
+/// Candidates of one kind and from sockets of one family have one (RFC 8445 section 5.1.1.3).
+fn foundation(number: u8, base: SocketAddr) -> String {
+    match base {
+        SocketAddr::V4(_) => number.to_string(),
+        SocketAddr::V6(_) => (number + SEEN).to_string(),
+    }
+}
+
+/// How we like the address of `base` among those of its kind: IPv6 first, when `ours` has both
+/// (RFC 8421).
+fn preference(ours: &[IceCandidate], base: SocketAddr) -> u16 {
+    let mut hosts = ours.iter().filter(|c| c.kind == IceKind::Host);
+    let has_better = base.is_ipv4() && hosts.any(|c| c.address.is_ipv6());
+    u16::MAX - u16::from(has_better)
+}
+
+/// Our side for sockets at `hosts`, RTP then RTCP in each family, with a new password.
+pub(crate) fn describe(hosts: &[[SocketAddr; 2]]) -> io::Result<IceDescription> {
+    let each = hosts.iter().flat_map(|both| (1..).zip(*both));
+    let candidate = |(component, address)| IceCandidate {
+        foundation: foundation(HOST, address),
         component,
-        priority: Kind::Host.priority(u16::MAX, component),
-        address: SocketAddr::new(address, port),
+        priority: 0,
+        address,
         kind: IceKind::Host,
         related: None,
     };
+    let mut candidates: Vec<_> = each.map(candidate).collect();
+    let all = candidates.clone();
+    for one in &mut candidates {
+        one.priority = Kind::Host.priority(preference(&all, one.address), one.component);
+    }
     Ok(IceDescription {
         ufrag: random_text(8)?,
         password: random_text(24)?,
-        candidates: vec![candidate(1, rtp), candidate(2, rtcp)],
+        candidates,
         lite: false,
+    })
+}
+
+/// What stands for our IPv4 addresses when only a NAT64 leads to that family: nobody can send there,
+/// so it is no candidate in a description, but the pairs with addresses of IPv4 need one of ours. As
+/// the base of our public address a description has it (`raddr`), which is for people who look for a
+/// fault.
+fn translated(ours: &[IceCandidate]) -> impl Iterator<Item = IceCandidate> {
+    let hosts = ours.iter().filter(|c| c.kind == IceKind::Host);
+    hosts.map(|host| {
+        let address = SocketAddr::new(NO_ADDRESS.into(), host.address.port());
+        IceCandidate {
+            foundation: foundation(HOST, address),
+            priority: Kind::Host.priority(preference(ours, address), host.component),
+            address,
+            ..host.clone()
+        }
     })
 }
 
@@ -91,13 +138,21 @@ pub(crate) fn renewed(ours: &IceDescription) -> io::Result<IceDescription> {
     })
 }
 
-/// Name in `ours` the `public` addresses of its sockets too. Without a NAT they are the same.
-pub(crate) fn add_public(ours: &mut IceDescription, public: [SocketAddr; 2]) {
-    let found = ours.candidates.iter().zip(public);
+/// Name in `ours` the `public` addresses of its sockets of one family too. Without a NAT they are the
+/// same.
+fn add_public(ours: &mut IceDescription, public: [SocketAddr; 2]) {
+    let of_family = |c: &IceCandidate| c.address.is_ipv4() == public[0].is_ipv4();
+    let hosts = ours.candidates.iter().filter(|c| c.kind == IceKind::Host);
+    let mut hosts: Vec<_> = hosts.filter(|c| of_family(c)).cloned().collect();
+    if hosts.is_empty() {
+        hosts = translated(&ours.candidates).filter(of_family).collect();
+    }
+    let found = hosts.iter().zip(public);
     let found: Vec<_> = found
         .map(|(host, address)| IceCandidate {
-            foundation: "2".to_string(),
-            priority: Kind::ServerReflexive.priority(u16::MAX, host.component),
+            foundation: foundation(PUBLIC, host.address),
+            priority: Kind::ServerReflexive
+                .priority(preference(&ours.candidates, address), host.component),
             address,
             kind: IceKind::ServerReflexive,
             related: Some(host.address),
@@ -109,23 +164,28 @@ pub(crate) fn add_public(ours: &mut IceDescription, public: [SocketAddr; 2]) {
     }
 }
 
-/// Name in `ours` the relay's addresses for its sockets. `hidden`: without our own beside them.
-fn add_relayed(ours: &mut IceDescription, relayed: [Allocation; 2], hidden: bool) {
-    let found = (1..).zip(relayed).map(|(component, found)| {
-        let nowhere = match found.relayed {
-            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9)),
-            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9)),
-        };
-        IceCandidate {
-            foundation: "3".to_string(),
-            component,
-            priority: Kind::Relayed.priority(u16::MAX, component),
-            address: found.relayed,
-            kind: IceKind::Relayed,
-            related: Some(if hidden { nowhere } else { found.mapped }),
-        }
-    });
-    ours.candidates.extend(found);
+/// Name in `ours` the relay's addresses for its sockets, those of IPv4 first and with less priority.
+/// `hidden`: without our own beside them.
+fn add_relayed(ours: &mut IceDescription, relayed: &Relayed, hidden: bool) {
+    let better = (0..relayed.addresses.len() as u16).rev();
+    for (better, addresses) in better.zip(&relayed.addresses) {
+        let found = (1..).zip(addresses.iter().zip(relayed.mapped));
+        let found = found.map(|(component, (address, mapped))| {
+            let nowhere = match address {
+                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9)),
+                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9)),
+            };
+            IceCandidate {
+                foundation: foundation(RELAYED, *address),
+                component,
+                priority: Kind::Relayed.priority(u16::MAX - better, component),
+                address: *address,
+                kind: IceKind::Relayed,
+                related: Some(if hidden { nowhere } else { mapped }),
+            }
+        });
+        ours.candidates.extend(found);
+    }
 }
 
 /// Name in `local` what the servers gave for the audio. Whether it can be told to the far end: with
@@ -147,12 +207,13 @@ pub(crate) fn name_video(local: &mut LocalVideo, found: &Gathered, ice: Ice) -> 
 fn add(ours: &mut Option<IceDescription>, found: &Gathered, ice: Ice) -> Option<SocketAddr> {
     let hidden = ice == Ice::RelayOnly;
     let ours = ours.as_mut()?;
-    if let Some(public) = found.public.filter(|_| !hidden) {
-        add_public(ours, public);
+    for public in found.public.iter().filter(|_| !hidden) {
+        add_public(ours, *public);
     }
-    let relayed = found.relayed?;
+    let relayed = found.relayed.as_ref()?;
     add_relayed(ours, relayed, hidden);
-    hidden.then_some(relayed[0].relayed)
+    let [first, _] = relayed.addresses.first()?;
+    hidden.then_some(*first)
 }
 
 /// `length` characters of six random bits each, from the operating system.
@@ -169,13 +230,17 @@ pub(crate) fn is_stun(datagram: &[u8]) -> bool {
     matches!(datagram, [0..=3, _, _, _, 0x21, 0x12, 0xA4, 0x42, ..]) && datagram.len() >= 20
 }
 
+/// An address of ours that ICE sends from and receives at: a socket's, or the relay's for it.
+struct Base {
+    component: u8,
+    relayed: bool,
+    address: SocketAddr,
+}
+
 /// The way to the far end of one stream, while ICE looks for it and once it is found.
 pub(crate) struct Route {
     agent: Agent,
-    /// Our sockets, RTP then RTCP, as the candidates name them.
-    ours: [Option<SocketAddr>; 2],
-    /// The relay's addresses for them.
-    relayed: [Option<SocketAddr>; 2],
+    bases: Vec<Base>,
     /// Our candidates, as our description names them.
     named: Vec<IceCandidate>,
     /// Where the far end may be, by component.
@@ -184,44 +249,50 @@ pub(crate) struct Route {
 }
 
 impl Route {
+    /// `nat64`: our sockets, which are of IPv6 only, get to IPv4 by one.
     pub(crate) fn new(
         ours: &IceDescription,
         role: Role,
         far: &IceDescription,
+        nat64: bool,
     ) -> io::Result<Route> {
         // The far end's candidates say whether RTCP has a port of its own.
-        let of = |component, kind| {
-            let has =
-                |side: &IceDescription| side.candidates.iter().any(|c| c.component == component);
-            let ours = ours.candidates.iter();
-            let mut ours = ours.filter(|c| c.component == component && c.kind == kind);
-            ours.next().filter(|_| has(far)).map(|c| c.address)
-        };
-        let sockets = [of(1, IceKind::Host), of(2, IceKind::Host)];
-        let relayed = [of(1, IceKind::Relayed), of(2, IceKind::Relayed)];
+        let has = |component| far.candidates.iter().any(|c| c.component == component);
+        let translated = translated(&ours.candidates).filter(|_| nat64);
+        let sources: Vec<_> = ours
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.kind, IceKind::Host | IceKind::Relayed))
+            .cloned()
+            .chain(translated)
+            .filter(|c| has(c.component))
+            .collect();
+        let bases = sources.iter().map(|c| Base {
+            component: c.component,
+            relayed: c.kind == IceKind::Relayed,
+            address: c.address,
+        });
+        let bases = bases.collect();
         let mut tie_breaker = [0; 8];
         getrandom::fill(&mut tie_breaker).map_err(io::Error::other)?;
         let config = Config {
             role,
             credentials: credentials(ours),
             tie_breaker: u64::from_ne_bytes(tie_breaker),
-            candidates: candidates(ours)
-                .filter(|c| [sockets, relayed].concat().contains(&Some(c.address)))
-                .collect(),
+            candidates: candidates(&sources).collect(),
             transactions: Box::new(crate::stun::random_transaction),
         };
         let addresses = far.candidates.iter().map(|c| (c.component, c.address));
         let addresses = addresses.collect();
         let far = Remote {
             credentials: credentials(far),
-            candidates: candidates(far).collect(),
+            candidates: candidates(&far.candidates).collect(),
             lite: far.lite,
         };
         let began = Instant::now();
         Ok(Route {
             agent: Agent::new(config, far, began),
-            ours: sockets,
-            relayed,
+            bases,
             named: ours.candidates.clone(),
             far: addresses,
             began,
@@ -236,9 +307,13 @@ impl Route {
         from: SocketAddr,
         datagram: &[u8],
     ) {
-        let bases = if relayed { &self.relayed } else { &self.ours };
-        if let Some(Some(base)) = bases.get(usize::from(component) - 1) {
-            self.agent.receive(*base, from, datagram, Instant::now());
+        let base = self.bases.iter().find(|base| {
+            (base.component, base.relayed) == (component, relayed)
+                && base.address.is_ipv4() == from.is_ipv4()
+        });
+        if let Some(base) = base {
+            let now = Instant::now();
+            self.agent.receive(base.address, from, datagram, now);
         }
     }
 
@@ -246,13 +321,16 @@ impl Route {
     pub(crate) fn next(&mut self) -> Option<(u8, Way, Vec<u8>)> {
         match self.agent.poll(Instant::now()) {
             AgentStep::Send { from, to, datagram } => {
-                let relayed = self.relayed.contains(&Some(from));
-                let second = [self.ours[1], self.relayed[1]].contains(&Some(from));
-                let component = if second { 2 } else { 1 };
-                Some((component, Way { to, relayed }, datagram))
+                let base = self.base(from)?;
+                let relayed = base.relayed;
+                Some((base.component, Way { to, relayed }, datagram))
             }
             AgentStep::Wait(_) => None,
         }
+    }
+
+    fn base(&self, address: SocketAddr) -> Option<&Base> {
+        self.bases.iter().find(|base| base.address == address)
     }
 
     /// Whether `datagram`, which is STUN, can be for this start of ICE and not for another: a check
@@ -271,13 +349,13 @@ impl Route {
         let pair = self.agent.selected(component).filter(|_| consented)?;
         Some(Way {
             to: pair.remote,
-            relayed: self.relayed.contains(&Some(pair.base)),
+            relayed: self.base(pair.base).is_some_and(|base| base.relayed),
         })
     }
 
     /// Whether RTCP may have a port of its own.
     pub(crate) fn has_rtcp(&self) -> bool {
-        self.ours[1].is_some() || self.relayed[1].is_some()
+        self.bases.iter().any(|base| base.component == 2)
     }
 
     /// Where the far end may be, by component.
@@ -324,7 +402,7 @@ impl Route {
             // Where the far end sees us, though no server has: as if one had. Asterisk knows no other
             // name for it.
             let seen = || IceCandidate {
-                foundation: "4".to_string(),
+                foundation: foundation(SEEN, pair.base),
                 component: *component,
                 priority: Kind::PeerReflexive.priority(u16::MAX, *component),
                 address: pair.local,
@@ -366,8 +444,8 @@ fn credentials(side: &IceDescription) -> Credentials {
     }
 }
 
-fn candidates(side: &IceDescription) -> impl Iterator<Item = Candidate> {
-    side.candidates.iter().map(|c| Candidate {
+fn candidates(named: &[IceCandidate]) -> impl Iterator<Item = Candidate> {
+    named.iter().map(|c| Candidate {
         foundation: c.foundation.clone(),
         component: c.component,
         priority: c.priority,
@@ -385,13 +463,45 @@ fn candidates(side: &IceDescription) -> impl Iterator<Item = Candidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
+    use wisesip_ice::{Builder, Class, Message, stun};
 
     #[test]
     fn every_call_has_a_password_of_its_own() {
-        let new = || describe("192.0.2.1".parse().unwrap(), 4000, 4001).unwrap();
+        let at = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        let new = || describe(&[[at(4000), at(4001)]]).unwrap();
         let (one, other) = (new(), new());
         assert_eq!((one.ufrag.len(), one.password.len()), (8, 24));
         assert!(one.ufrag != other.ufrag && one.password != other.password);
+    }
+
+    /// A far end that never asks by itself opens no other pair when an answer is lost here.
+    #[test]
+    fn an_answer_counts_for_the_socket_of_its_family() {
+        let at = |ip: IpAddr, port: u16| [0, 1].map(|more| SocketAddr::new(ip, port + more));
+        let (v4, v6) = (Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into());
+        for hosts in [[v4, v6], [v6, v4]] {
+            let ours = describe(&hosts.map(|ip| at(ip, 4000))).unwrap();
+            let mut far = describe(&[at(v4, 5000), at(v6, 5000)]).unwrap();
+            far.candidates.retain(|c| c.component == 1);
+            far.lite = true;
+            let mut route = Route::new(&ours, Role::Controlling, &far, false).unwrap();
+            let until = Instant::now() + std::time::Duration::from_secs(5);
+            while route.to(1).is_none() && Instant::now() < until {
+                let Some((_, way, check)) = route.next() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let id = Message::parse(&check).unwrap().transaction();
+                let seen = SocketAddr::new(way.to.ip(), 4000);
+                let answer = Builder::new(Class::Success, 1, id)
+                    .xor_address(stun::attr::XOR_MAPPED_ADDRESS, seen);
+                let answer = answer.finish(Some(far.password.as_bytes()), true);
+                route.receive(1, false, way.to, &answer.unwrap());
+            }
+            let chosen = route.to(1).expect("no pair").to;
+            assert_eq!(chosen, at(v6, 5000)[0]);
+        }
     }
 
     #[test]

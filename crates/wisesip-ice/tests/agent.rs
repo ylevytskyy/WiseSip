@@ -784,6 +784,28 @@ fn consent_ends_30_seconds_after_the_last_answer_and_does_not_come_back() {
     assert_eq!(agent.answered(1), Some(last));
 }
 
+/// Nothing has looked at the agent since then: a busy phone reads the answer before its own timer.
+/// The check asks for consent only, or repeats the choice too.
+#[test]
+fn an_answer_that_is_read_after_the_30_seconds_renews_nothing() {
+    let there = addr("10.0.0.2:5000");
+    for (early, repeats) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (agents, now) = agreed(&one_each(USUAL), &mut Net::new());
+        let [mut agent, _] = agents;
+        let end = agent.answered(1).unwrap() + Duration::from_secs(30);
+        if repeats {
+            agent.affirm();
+        }
+        let (_, id) = next_check(&mut agent, now);
+        let read = end - Duration::from_millis(early);
+        let right = answer(id, Class::Success, "bb");
+        agent.receive(agent.bases()[0], there, &right, read);
+        assert_eq!(agent.has_consent(1), early == 1, "{repeats}");
+        agent.poll(end);
+        assert_eq!(agent.has_consent(1), early == 1, "{repeats}");
+    }
+}
+
 /// The answer of the side called `name` to our check `id`.
 fn answer(id: TransactionId, class: Class, name: &str) -> Vec<u8> {
     signed(

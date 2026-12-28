@@ -6,7 +6,9 @@
 # media gets through there: a call has sound only over the second candidate, the PBX's address on the other network.
 PBX_IMAGE="${WISESIP_PBX_IMAGE:-wisesip-asterisk:latest}"
 
-pbx_create() {  # <network> [<ca.crt, server.crt and server.key for SIP over TLS>]: the PBX, not started yet
+# pbx_create <network> [<ca.crt, server.crt and server.key for SIP over TLS>] [both]: the PBX, not started yet. With `both` it
+# takes SIP over IPv6 too, and 1253 and 1281 to 1290 have media of both families.
+pbx_create() {
   local name conf
   conf="$(mktemp -d)"
   cp docker/asterisk/config/pjsip.conf "$conf/"
@@ -20,6 +22,12 @@ pbx_create() {  # <network> [<ca.crt, server.crt and server.key for SIP over TLS
     secure_endpoint "$(( 1270 + name ))" none >>"$conf/pjsip.conf"
     secure_endpoint "$(( 1280 + name ))" dtls >>"$conf/pjsip.conf"
   done
+  if [[ "${3:-}" == both ]]; then
+    ice_endpoint 1253 yes | awk '{ print } /^type=endpoint$/ { print "rtp_ipv6=yes" }' >>"$conf/pjsip.conf"
+    awk '{ print } /^\[128[0-9]*\]$/ { ours = 1 } ours && /^type=endpoint$/ { print "rtp_ipv6=yes" } /^$/ { ours = 0 }' \
+      "$conf/pjsip.conf" >"$conf/six" && mv "$conf/six" "$conf/pjsip.conf"
+    printf '\n[transport-udp6]\ntype=transport\nprotocol=udp\nbind=[::]:5070\n' >>"$conf/pjsip.conf"
+  fi
   if [[ -n "${2:-}" ]]; then
     mkdir "$conf/tls"
     cp "$2/ca.crt" "$conf/tls/ca.pem"

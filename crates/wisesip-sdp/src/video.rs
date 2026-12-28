@@ -11,7 +11,7 @@ use crate::negotiate::{
 };
 use crate::session::{Attribute, Connection, Direction, Media, MediaKind, SessionDescription};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 const CLOCK_RATE: u32 = 90_000;
 
@@ -33,10 +33,10 @@ pub struct LocalVideo {
 }
 
 impl LocalVideo {
-    /// Where a far end without ICE sends this stream.
-    fn receives_at(&self, audio: &LocalAudio) -> SocketAddr {
-        let public = self.ice.as_ref().and_then(|ice| ice::named(ice, 1));
-        public.unwrap_or_else(|| SocketAddr::new(audio.address, self.port))
+    /// Where a far end without ICE, `at` this address if that is known, sends this stream.
+    fn receives_at(&self, audio: &LocalAudio, at: Option<IpAddr>) -> SocketAddr {
+        let named = self.ice.as_ref().and_then(|ice| ice::named(ice, 1, at));
+        named.unwrap_or_else(|| SocketAddr::new(audio.address, self.port))
     }
 }
 
@@ -48,7 +48,7 @@ pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription 
     }
     let mut offer = audio_offer(local);
     let dtls = local.crypto.as_ref().and_then(|c| c.dtls.as_ref());
-    let ours = video.receives_at(local);
+    let ours = video.receives_at(local, None);
     let mut line = video_line(
         ours,
         &offer,
@@ -62,7 +62,7 @@ pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription 
             .as_ref(),
     );
     if let Some(ice) = &video.ice {
-        ice::add(&mut line, ice, true, true);
+        ice::offer(&mut line, ice);
     }
     offer.media.push(line);
     offer
@@ -200,7 +200,7 @@ fn answer_at(
     };
     let direction = answer_direction(offer.direction(media), local_direction);
     let mut line = video_line(
-        local_video.receives_at(local),
+        local_video.receives_at(local, Some(remote.ip())),
         &answer,
         payload_type,
         direction,

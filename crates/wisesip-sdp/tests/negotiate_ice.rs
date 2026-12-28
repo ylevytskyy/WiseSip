@@ -9,9 +9,11 @@ fn ice(ip: &str, port: u16) -> IceDescription {
         foundation: "1".into(),
         component,
         priority: 2_130_706_432 - u32::from(component),
-        address: format!("{ip}:{}", port + u16::from(component) - 1)
-            .parse()
-            .unwrap(),
+        address: (
+            ip.parse::<std::net::IpAddr>().unwrap(),
+            port + u16::from(component) - 1,
+        )
+            .into(),
         kind: IceKind::Host,
         related: None,
     };
@@ -517,6 +519,109 @@ fn a_far_end_without_ice_is_told_where_the_public_rtcp_is() {
             "{again}"
         );
         assert!(!again.contains("candidate") && !again.contains("ice-"));
+    }
+}
+
+/// `kinds` and addresses for RTP, `h`osts first, and one port on for RTCP.
+fn with_addresses(all: &[(IceKind, &str)]) -> LocalAudio {
+    let first: std::net::SocketAddr = all[0].1.parse().unwrap();
+    let mut local = local("192.0.2.1", 4000);
+    (local.address, local.port) = (first.ip(), first.port());
+    let candidates = all.iter().zip(1u32..).flat_map(|((kind, address), n)| {
+        let address: std::net::SocketAddr = address.parse().unwrap();
+        [1u8, 2].map(|component| IceCandidate {
+            foundation: n.to_string(),
+            component,
+            priority: 1000 - 10 * n - u32::from(component),
+            address: (address.ip(), address.port() + u16::from(component) - 1).into(),
+            kind: *kind,
+            related: (*kind != IceKind::Host).then_some(first),
+        })
+    });
+    local.ice.as_mut().unwrap().candidates = candidates.collect();
+    local
+}
+
+/// The address and port of the audio, and where RTCP is said to be.
+fn named(session: &SessionDescription) -> (String, String) {
+    let text = text(session);
+    let of = |start: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(start));
+        line.unwrap_or_default().to_string()
+    };
+    let port = of("m=audio ");
+    let port = port.split(' ').next().unwrap();
+    let address = of("c=IN ").split_once(' ').unwrap().1.to_string();
+    (format!("{address} {port}"), of("a=rtcp:"))
+}
+
+const HOST_4: (IceKind, &str) = (IceKind::Host, "192.168.1.2:4000");
+const HOST_6: (IceKind, &str) = (IceKind::Host, "[2001:db8::2]:6000");
+const PUBLIC_4: (IceKind, &str) = (IceKind::ServerReflexive, "203.0.113.5:61000");
+const PUBLIC_6: (IceKind, &str) = (IceKind::ServerReflexive, "[2001:db8::5]:62000");
+const RELAYED: (IceKind, &str) = (IceKind::Relayed, "198.51.100.9:50000");
+const RELAYED_6: (IceKind, &str) = (IceKind::Relayed, "[2001:db8::9]:51000");
+
+/// Our first address is that of SIP. An answer goes by where the far end is.
+#[test]
+fn the_address_named_is_one_that_the_far_end_can_use() {
+    let (host_4, host_6) = ("192.168.1.2 4000", "2001:db8::2 6000");
+    let (public_4, public_6) = ("203.0.113.5 61000", "2001:db8::5 62000");
+    let (relayed, relayed_6) = ("198.51.100.9 50000", "2001:db8::9 51000");
+    for (ours, offered, to_ipv4, to_ipv6) in [
+        (&[HOST_4, HOST_6][..], host_4, host_4, host_6),
+        (&[HOST_6, HOST_4], host_6, host_4, host_6),
+        (&[HOST_4, HOST_6, PUBLIC_4], public_4, public_4, host_6),
+        // Any address of the family is better than a public one of the other.
+        (&[HOST_4, HOST_6, PUBLIC_6], host_4, host_4, public_6),
+        (&[HOST_4, HOST_6, RELAYED], host_4, host_4, host_6),
+        // Without IPv4 of our own it is the relay's, or what a server saw behind the NAT64.
+        (&[HOST_6, RELAYED], relayed, relayed, host_6),
+        (&[HOST_6, PUBLIC_4, RELAYED], relayed, relayed, host_6),
+        (&[HOST_6, PUBLIC_4], public_4, public_4, host_6),
+        (&[HOST_6, PUBLIC_6], public_6, public_6, public_6),
+        (&[HOST_6], host_6, host_6, host_6),
+        // The relay's of IPv6 is for those whose own is not.
+        (&[HOST_4, RELAYED, RELAYED_6], host_4, host_4, relayed_6),
+        (
+            &[HOST_4, PUBLIC_4, RELAYED, RELAYED_6],
+            public_4,
+            public_4,
+            relayed_6,
+        ),
+        (&[HOST_6, RELAYED, RELAYED_6], relayed, relayed, host_6),
+        (
+            &[HOST_4, HOST_6, RELAYED, RELAYED_6],
+            host_4,
+            host_4,
+            host_6,
+        ),
+        // Nothing may be known but the relay.
+        (&[RELAYED], relayed, relayed, relayed),
+        (&[RELAYED, RELAYED_6], relayed, relayed, relayed_6),
+    ] {
+        let ours = with_addresses(ours);
+        assert_eq!(named(&audio_offer(&ours)).0, offered, "{ours:?}");
+        for (at, expected) in [("192.0.2.7", to_ipv4), ("2001:db8::7", to_ipv6)] {
+            for has_ice in [true, false] {
+                let mut far = local(at, 7000);
+                far.ice = far.ice.filter(|_| has_ice);
+                let mux = if has_ice { "a=rtcp-mux\r\n" } else { "" };
+                let offer = sent(&audio_offer(&far), mux, "");
+                let (answer, agreed) = answer_audio(&offer, &ours).unwrap();
+                assert_eq!(agreed.ice.is_some(), has_ice);
+                let (audio, rtcp) = named(&answer);
+                assert_eq!(audio, expected, "{at} {ours:?}");
+                // Where nothing is said it is on the next port.
+                let next = expected.split(' ').nth(1).unwrap().parse::<u16>().unwrap() + 1;
+                let next = if has_ice {
+                    next.to_string()
+                } else {
+                    String::new()
+                };
+                assert_eq!(rtcp, next, "{at} {ours:?}");
+            }
+        }
     }
 }
 

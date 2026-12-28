@@ -6,6 +6,7 @@ use crate::gather::{Gathering, IceServers, TurnServer, TurnTls, gather};
 use crate::ice::Ice;
 use crate::line::Patience;
 use crate::media::MediaSession;
+use crate::network::{Family, Network};
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
 use crate::tls::TlsProvider;
 use crate::video::{VideoOptions, VideoSession};
@@ -116,6 +117,21 @@ impl std::fmt::Debug for Account {
     }
 }
 
+/// What an offer says of where the far end is.
+#[derive(Clone, Copy)]
+pub(crate) struct FarPlace<'a> {
+    pub(crate) remote: SocketAddr,
+    pub(crate) ice: Option<&'a IceDescription>,
+}
+
+impl FarPlace<'_> {
+    fn has_ipv6_only(&self) -> bool {
+        let candidates = self.ice.map_or(&[][..], |ice| &ice.candidates);
+        let mut all = candidates.iter().map(|c| c.address).chain([self.remote]);
+        all.all(|at| at.is_ipv6())
+    }
+}
+
 /// A successful registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Registered {
@@ -177,6 +193,7 @@ pub struct Client {
     /// Who is asked for the public address of a call's audio, and for a relay.
     servers: Mutex<IceServers>,
     turn_tls: Option<TurnTls>,
+    network: Network,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -243,6 +260,7 @@ impl Client {
             ice: Ice::Off,
             servers: Mutex::default(),
             turn_tls: None,
+            network: Network::default(),
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -293,6 +311,13 @@ impl Client {
         self
     }
 
+    /// Go by `network`, and not only by what the system says.
+    #[doc(hidden)]
+    pub fn with_network(mut self, network: Network) -> Client {
+        self.network = network;
+        self
+    }
+
     /// Use `servers`, and no other, for the calls that begin from now on: the password of a TURN
     /// server may end while the client lives. A call that rings or runs keeps what it has.
     pub fn set_ice_servers(&self, servers: IceServers) {
@@ -316,9 +341,8 @@ impl Client {
         media: &MediaSession,
         address: std::net::IpAddr,
     ) -> io::Result<Option<IceDescription>> {
-        let (rtp, rtcp) = media.local_ports();
         let mut ours = (self.ice != Ice::Off)
-            .then(|| crate::ice::describe(address, rtp, rtcp))
+            .then(|| crate::ice::describe(&media.hosts(address)))
             .transpose()?;
         if let Some(ours) = ours.as_mut().filter(|_| self.ice == Ice::RelayOnly) {
             ours.candidates.clear();
@@ -326,29 +350,42 @@ impl Client {
         Ok(ours)
     }
 
-    /// Asks the servers for what `media`'s sockets need, for a stream of this `patience`. `None` when nobody is to be asked. A far
-    /// end that has no ICE (`theirs`) is not told of a relay, unless there is nothing else: then a
-    /// TURN server is only asked for the public address, which it does not see over a connection.
+    /// Asks the servers for what `media`'s sockets need, for a stream of this `patience`, and the
+    /// network for a way to IPv4 if they have none. `None` when nobody is to be asked. `far` is known
+    /// when we answer. Without ICE it is not told of a relay, unless we have no address of its
+    /// family, or there is nothing else: then a TURN server is only asked for the public address,
+    /// which it does not see over a connection.
     pub(crate) fn gather(
         &self,
         media: &MediaSession,
         patience: Patience,
-        theirs: bool,
+        far: Option<FarPlace>,
     ) -> Option<Gathering> {
+        let plain = far.filter(|far| far.ice.is_none());
         let mut servers = self.locked_servers().clone();
         match self.ice {
             Ice::Off => return None,
-            Ice::On if !theirs => servers
+            Ice::On if plain.is_some_and(|far| media.has(Family::of(far.remote.ip()))) => servers
                 .turn
                 .retain(|turn| servers.stun.is_none() && turn.transport == Transport::Udp),
             Ice::On => {}
             Ice::RelayOnly => servers.stun = None,
         }
-        let nobody = servers == IceServers::default();
+        let nobody = servers == IceServers::default() && !media.lacks_ipv4();
+        // An address of IPv6 of the relay is for a far end that has nothing else. A call that we make
+        // may go to one. But over UDP some networks lose what does not fit in one packet, so there we
+        // do without it beside addresses of our own, unless we answer and none of those is of IPv6.
+        let short = self.driver.transport() == Transport::Udp && self.ice != Ice::RelayOnly;
+        let both = match far {
+            Some(far) => far.has_ipv6_only() && !(short && media.has(Family::V6)),
+            None => !short,
+        };
         (!nobody || self.ice == Ice::RelayOnly).then(|| {
             gather(
                 media.sockets(),
+                self.network.clone(),
                 servers,
+                both,
                 self.turn_tls.clone(),
                 patience,
                 self.leaving(),
@@ -382,9 +419,20 @@ impl Client {
         Ok(self)
     }
 
-    /// The sockets of a call's audio, and our key for it when calls are encrypted.
-    pub(crate) async fn bind_audio(&self) -> io::Result<(MediaSession, Option<LocalKey>)> {
+    /// The sockets of a stream of a call in which `ours` is our address. ICE has use for one of the
+    /// other family too.
+    async fn bind_media(&self, ours: std::net::IpAddr) -> io::Result<MediaSession> {
         let media = MediaSession::bind(self.media_bind_address()).await?;
+        let beside = (self.ice != Ice::Off).then(|| self.network.beside(ours));
+        Ok(media.beside(beside.flatten()))
+    }
+
+    /// The sockets of a call's audio, and our key for it when calls are encrypted.
+    pub(crate) async fn bind_audio(
+        &self,
+        ours: std::net::IpAddr,
+    ) -> io::Result<(MediaSession, Option<LocalKey>)> {
+        let media = self.bind_media(ours).await?;
         Ok(match &self.srtp {
             Some(srtp) => {
                 let key = LocalKey {
@@ -409,11 +457,12 @@ impl Client {
     pub(crate) async fn bind_video(
         &self,
         video: &VideoOptions,
+        ours: std::net::IpAddr,
     ) -> io::Result<Option<(VideoSession, LocalVideo)>> {
         if !video.enabled() {
             return Ok(None);
         }
-        let session = VideoSession::bind(self.media_bind_address()).await?;
+        let session = VideoSession::of(self.bind_media(ours).await?);
         let (session, crypto) = match &self.srtp {
             Some(srtp) => (session.with_plugins(srtp.clone()), Some(srtp.inline_key()?)),
             None => (session, None),
@@ -943,6 +992,20 @@ mod tests {
         let doing = late.clone();
         registration.when_lost(move || doing.store(true, Ordering::SeqCst));
         assert!(late.load(Ordering::SeqCst), "it is lost already");
+    }
+
+    /// Without ICE nothing has a use for a socket of the other family.
+    #[tokio::test]
+    async fn only_ice_binds_sockets_of_both_families() {
+        let v4 = std::net::IpAddr::from([127, 0, 0, 1]);
+        for (ice, families) in [(Ice::Off, 1), (Ice::On, 2), (Ice::RelayOnly, 2)] {
+            let sip = crate::UdpTransport::bind((v4, 0).into()).await.unwrap();
+            let client = Client::new(Driver::start(sip)).with_ice(ice);
+            // Both the audio's and the video's come from here.
+            let hosts = client.bind_media(v4).await.unwrap().hosts(v4);
+            assert_eq!(hosts.len(), families, "{ice:?}: {hosts:?}");
+            assert!(hosts[0].iter().all(|host| host.ip() == v4));
+        }
     }
 
     /// A wire that grants the registration for an hour and has nothing else to say.

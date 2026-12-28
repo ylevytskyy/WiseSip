@@ -11,7 +11,7 @@ through a TURN server.
 | | Today |
 | --- | --- |
 | STUN | `wisesip stun` asks a server for the public address. With `--stun <server>` a call offers that address |
-| ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default: audio and video, with SDES or DTLS keys or without, with the phone's own address and the public one |
+| ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default: audio and video, with SDES or DTLS keys or without, with the phone's own addresses, IPv4 and IPv6, and the public one |
 | TURN (a relay) | `--turn <server>` for the same calls, over UDP; `--turn-tcp` and `--turn-tls` for networks that block UDP. `--ice relay` sends all media that way |
 | C ABI and the SDKs | No setting yet: their calls go without ICE |
 
@@ -32,7 +32,7 @@ prints `public address <ip>:<port>`, as the server sees it. The server is `host`
 
 ## A call with ICE
 
-With `--ice on` each side lists its address in the call's description, both check which pair of addresses works, and the audio takes the
+With `--ice on` each side lists its addresses in the call's description, both check which pair of addresses works, and the audio takes the
 pair that they agree on. The CLI then prints `ICE local=<address> remote=<address>`. The video has addresses and a pair of its own,
 which only the Core's log names.
 
@@ -59,6 +59,44 @@ which only the Core's log names.
   itself, and finishes it on the same pair. If the far end starts ICE again on purpose, the phone answers with new credentials, and the
   media stays on the old pair until there is a new one. A video that the far end takes out of the call gets nothing more, and ICE starts
   anew for it when it comes back.
+
+## IPv4 and IPv6
+
+A phone that has both offers an address of each, whichever SIP goes over, and the call takes the one that works. When both do,
+it is IPv6, unless the far end likes its own IPv4 address better. Without `--ice on` a call has media in the family of SIP only, as before.
+
+A phone in a network that has IPv6 only, as some mobile networks are, gets to a server that has IPv4 only in one of two ways:
+
+- **Through the network's NAT64,** which makes IPv4 packets of IPv6 ones. The phone asks the DNS for the prefix (RFC 7050) before each call
+  that it makes or answers, for a second at most, and the pairs with IPv4 addresses are then checked as well.
+- **Through a TURN server** that it reaches over IPv6, or through the NAT64. The relay's address is the address in the description then,
+  since a server with IPv4 only could do nothing with the phone's own.
+
+What to know:
+
+- **Give the SIP server by name.** For a name the network's DNS has an IPv6 address that leads there; for an IPv4 address like
+  `--domain 192.0.2.5` there may be no way. For the STUN and TURN servers either will do where the network has a NAT64.
+- **A far end without ICE** gets an address of IPv4 from such a phone only with `--stun` or `--turn`, and that of IPv6 otherwise. Asterisk
+  without IPv6 takes that too if it has `rtp_symmetric=yes`, and sends its media to where the phone's comes from.
+- **A STUN server that has both** is asked over IPv4 first, because a PBX may know nothing else, and over IPv6 0.2 s later if it has
+  not answered. A server that is silent over IPv4 holds a call up for the whole second. When SIP goes over IPv6 and the phone has IPv4
+  too, it is the other way around: the server is asked over both at once, and the answer over IPv4 is waited for no longer than 0.2 s.
+- **A TURN server that has both** is asked over IPv4 first too, and over IPv6 0.2 s later. When SIP goes over IPv6, IPv6 comes first.
+- **The relay can have an address of IPv6 too,** beside the one of IPv4 (RFC 8656), so that a phone with IPv4 only gets to a far end with
+  IPv6 only. The phone asks for both when it calls, and when it answers a far end that has IPv6 only.
+- **With SIP over UDP the relay's IPv6 address is left out,** because of the length (see below), when the phone calls, and when it
+  answers with an IPv6 address of its own. So a phone with IPv4 only cannot call a far end with IPv6 only then, and a phone whose
+  own IPv6 does not lead to that far end has no other way to it. With `--ice relay`, or with SIP over TCP or TLS, nothing is left out.
+- **A TURN server that has no IPv6 address to give,** or does not know the question, gives its IPv4 address. An address
+  that only the server's own host or link can reach is left out (coturn on a host without IPv6 gives `::1`). coturn with
+  `--external-ip=<address>` refuses the question; the phone then asks again for the one address, which takes one more round trip,
+  and the offer waits that much longer if it has to. By default coturn relays to no private IPv6 address (`fd…`).
+- **A far end of IPv6 without ICE** that calls a phone with IPv4 only is told the relay's IPv6 address, if there is one.
+- **Each address makes the offer longer,** by about 170 bytes for each of audio and video. Over UDP a call with a login can need more
+  than the 1,470 bytes or so that fit in one packet. It goes in fragments then, and some networks drop those, so that the call is never
+  answered: take SIP over TCP or TLS there.
+- **`wisesip` over UDP** takes an IPv6 socket when it has no way to an IPv4 address of the server.
+- **In Asterisk,** `rtp_ipv6=yes` on the endpoint makes it offer both.
 
 ## When the way is lost
 
@@ -186,8 +224,14 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 | `relay-tls-video` | `nat-dtls-video` where the caller's router passes no UDP: its audio and video go through coturn over TLS |
 | `ice-hold` | 20 calls with Asterisk from behind a router, half of them made by Asterisk, are held and resumed: the sound is back within 2 s, each new description names the pair alone with the first credentials, and Asterisk finishes ICE each time that it starts it again. One more is on hold for 90 s, goes on after it and is checked in the same way |
 | `ice-dtls-hold` | The same with DTLS keys; the call on hold for 90 s has video too, which goes on as well and is checked for its own ICE |
+| `dual-cut-v4` | The client and Asterisk have both families, and media over IPv4 is cut while SIP goes over it: the call has sound both ways over IPv6 |
+| `dual-cut-v6` | The other way around |
+| `v6only-relay` | A client without any IPv4 address calls an Asterisk without any of IPv6: the sound goes through coturn, which has both, for an extension without ICE too |
+| `relay-v6` | A client with IPv4 only calls an Asterisk whose media works over IPv6 only: the sound goes through coturn, from its IPv6 address (SIP over TCP). Then a call with `--ice relay` through a coturn that refuses to give an address of each family |
+| `v6only-nat64` | Like `v6only-relay` without a TURN server, in a network with a NAT64. A video call with DTLS keys goes on there after 35 s on hold |
 | `path-cut` | Calls that nobody holds, that we hold and that the far end holds go on after a break of 2 s. When the way is gone for good, each end is told once, sends no media after 30 s and ends its call by itself. A call begun then is told that ICE found no way |
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
 `crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs`,
-`crates/wisesip-core/src/path.rs` and `crates/wisesip-core/src/line.rs`.
+`crates/wisesip-core/src/path.rs`, `crates/wisesip-core/src/line.rs`, `crates/wisesip-core/src/network.rs` and
+`crates/wisesip-core/src/socket.rs`.

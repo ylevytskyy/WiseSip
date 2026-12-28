@@ -510,9 +510,10 @@ impl Client {
         let proxy = proxy.map_err(CallError::Transport)?;
         let contact = self.driver.contact_addr(proxy);
         let relay_only = self.ice == Ice::RelayOnly;
-        let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
+        let bound = self.bind_audio(contact.ip()).await;
+        let (media, crypto) = bound.map_err(CallError::Transport)?;
         let (mut video_session, mut local_video) = self
-            .bind_video(&video)
+            .bind_video(&video, contact.ip())
             .await
             .map_err(CallError::Transport)?
             .unzip();
@@ -527,8 +528,8 @@ impl Client {
         }
         let of_video = video_session.as_ref().map(VideoSession::sockets);
         let gathering = together(
-            self.gather(&media, Patience::AUDIO, true),
-            of_video.and_then(|sockets| self.gather(sockets, Patience::VIDEO, true)),
+            self.gather(&media, Patience::AUDIO, None),
+            of_video.and_then(|sockets| self.gather(sockets, Patience::VIDEO, None)),
         );
         let mut local = LocalAudio {
             address: contact.ip(),

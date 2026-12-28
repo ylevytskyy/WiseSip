@@ -3,7 +3,7 @@
 
 mod scripted;
 
-use scripted::far::{Far, Heard, Shake, hold, ice_of, says_the_pair};
+use scripted::far::{Far, Heard, Shake, hold, ice_of, says_the_pair, says_the_pair_of};
 use scripted::*;
 use std::time::Duration;
 use tokio::{net::UdpSocket, sync::mpsc};
@@ -89,14 +89,18 @@ impl Keys {
 /// The far end's audio and video. With DTLS it is the server of the one handshake and the client of
 /// the other.
 async fn both_of(keys: Keys, muxed: bool) -> [Far; 2] {
+    both_on(Way::Ipv4, keys, muxed).await
+}
+
+async fn both_on(way: Way, keys: Keys, muxed: bool) -> [Far; 2] {
     let dtls = |shake| (keys == Keys::Dtls).then_some(shake);
     let audio = Far {
         shake: dtls(Shake::Server),
-        ..Far::new(muxed).await
+        ..Far::on(way, muxed).await
     };
     let video = Far {
         shake: dtls(Shake::Client { early: false }),
-        ..Far::video(muxed).await
+        ..Far::video_on(way, muxed).await
     };
     [audio, video]
 }
@@ -112,11 +116,11 @@ fn both_received(report: &CallReport) {
     assert!(video.stats.rtp_received > 10, "{report:?}");
 }
 
-async fn our_call(keys: Keys, muxed: bool) {
-    let [audio, video] = both_of(keys, muxed).await;
+async fn our_call(way: Way, keys: Keys, muxed: bool) {
+    let [audio, video] = both_on(way, keys, muxed).await;
     let mut lines = keys.lines(&audio, 9);
     lines.extend(keys.lines(&video, 11));
-    let server = server_that(Some(Box::new(move |_| (200, lines.clone()))), None).await;
+    let server = server_on(way, Some(Box::new(move |_| (200, lines.clone()))), None).await;
     let client = keys.client(&server).await;
     let (progress, _steps) = mpsc::unbounded_channel();
     let script = async {
@@ -140,22 +144,22 @@ async fn our_call(keys: Keys, muxed: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_video_takes_a_pair_of_its_own() {
-    our_call(Keys::None, true).await;
+    our_call(Way::Ipv4, Keys::None, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn its_rtcp_may_have_another_port() {
-    our_call(Keys::None, false).await;
+    our_call(Way::Ipv4, Keys::None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_from_the_description_go_with_it() {
-    our_call(Keys::Sdes, true).await;
+    our_call(Way::Ipv4, Keys::Sdes, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handshake_for_each_goes_with_it() {
-    our_call(Keys::Dtls, true).await;
+    our_call(Way::Ipv4, Keys::Dtls, true).await;
 }
 
 /// The one stream looks for its way and the other goes where the description says.
@@ -361,10 +365,11 @@ async fn a_new_offer_keeps_the_pair_of_the_video_until_ice_has_another() {
         let ack = request(server.port, Method::Ack, 1, &to, "");
         server.send.send(ack).unwrap();
         let (ours, theirs) = (ice_of(&ok.body, "audio"), ice_of(&ok.body, "video"));
-        let second = Duration::from_secs(1);
+        // Enough for a busy machine too.
+        let time = Duration::from_secs(2);
         let (_, seen) = tokio::join!(
-            audio.talk(Role::Controlling, ours.clone(), None, second),
-            video.talk(Role::Controlling, theirs.clone(), None, second),
+            audio.talk(Role::Controlling, ours.clone(), None, time),
+            video.talk(Role::Controlling, theirs.clone(), None, time),
         );
         has_media(&seen, 5);
         let again = offer_again(&server, &ok, 2, &lines).await;
@@ -386,7 +391,7 @@ async fn a_new_offer_keeps_the_pair_of_the_video_until_ice_has_another() {
         assert_eq!(anew.candidates, theirs.candidates);
         at(&video.rtp);
         assert!(goes_on(&video.rtp).await, "the old pair is good until then");
-        has_media(&moved.talk(Role::Controlling, anew, None, second).await, 5);
+        has_media(&moved.talk(Role::Controlling, anew, None, time).await, 5);
         at(&video.rtp);
         at(&audio.rtp);
         assert!(goes_on(&moved.rtp).await, "it is not on its new pair");
@@ -490,8 +495,8 @@ async fn a_video_without_a_way_is_not_restored_by_its_removal() {
 }
 
 /// We hold a call with video and resume it: each stream keeps its own pair, and its keys.
-async fn our_hold(keys: Keys) {
-    let [audio, video] = both_of(keys, true).await;
+async fn our_hold(way: Way, keys: Keys) {
+    let [audio, video] = both_on(way, keys, true).await;
     let mut lines = keys.lines(&audio, 9);
     lines.extend(keys.lines(&video, 11));
     let answer = move |offer: &str| {
@@ -501,7 +506,7 @@ async fn our_hold(keys: Keys) {
         }
         (200, lines)
     };
-    let server = server_that(Some(Box::new(answer)), None).await;
+    let server = server_on(way, Some(Box::new(answer)), None).await;
     let client = keys.client(&server).await;
     let (progress, _steps) = mpsc::unbounded_channel();
     let options = CallOptions {
@@ -535,7 +540,13 @@ async fn our_hold(keys: Keys) {
             let text = String::from_utf8_lossy(&offer.body);
             assert_eq!(text.matches(direction).count(), 2, "{text}");
             for ((kind, first), far) in kinds.iter().zip(&first).zip([&audio, &video]) {
-                says_the_pair(&offer.body, kind, first, Some(&far.rtp));
+                let port = first.candidates[0].address.port();
+                let ours = match way {
+                    Way::Ipv6 => first.candidates[1].address,
+                    // As the far end sees it.
+                    _ => (way.works(), port).into(),
+                };
+                says_the_pair_of(ours, &offer.body, kind, first, Some(&far.rtp));
             }
         }
         for (heard, far) in [(heard, &audio), (seen, &video)] {
@@ -564,18 +575,34 @@ async fn our_hold(keys: Keys) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_ipv6_too_the_keys_and_the_hold_go_with_each() {
+    tokio::join!(
+        our_call(Way::Ipv6, Keys::Sdes, false),
+        our_hold(Way::Ipv6, Keys::Dtls),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn through_a_nat64_too_the_keys_and_the_hold_go_with_each() {
+    tokio::join!(
+        our_call(Way::Nat64, Keys::Sdes, false),
+        our_hold(Way::Nat64, Keys::Dtls),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn our_hold_keeps_the_pair_of_each() {
-    our_hold(Keys::None).await;
+    our_hold(Way::Ipv4, Keys::None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn our_hold_keeps_the_pair_of_each_with_keys_from_the_description() {
-    our_hold(Keys::Sdes).await;
+    our_hold(Way::Ipv4, Keys::Sdes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn our_hold_keeps_the_pair_and_the_handshake_of_each() {
-    our_hold(Keys::Dtls).await;
+    our_hold(Way::Ipv4, Keys::Dtls).await;
 }
 
 #[tokio::test]

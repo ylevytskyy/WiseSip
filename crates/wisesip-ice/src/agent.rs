@@ -468,15 +468,8 @@ impl Agent {
                 });
                 self.consents.len() - 1
             });
-            if self.consents[at].ended {
-                continue;
-            }
-            if self
-                .answered(component)
-                .is_none_or(|answered| now >= answered + CONSENT)
-            {
-                self.consents[at].ended = true;
-            } else if now >= self.consents[at].next {
+            self.expire(now);
+            if !self.consents[at].ended && now >= self.consents[at].next {
                 let check = self.chosen(component)?;
                 let nominates = self.role == Role::Controlling;
                 let (id, request) = self.request_for(check, nominates);
@@ -495,6 +488,14 @@ impl Agent {
             }
         }
         None
+    }
+
+    /// End the consent that the far end has not renewed for 30 s. No later answer brings it back.
+    fn expire(&mut self, now: Instant) {
+        for i in 0..self.consents.len() {
+            let answered = self.answered(self.consents[i].component);
+            self.consents[i].ended |= answered.is_none_or(|at| now >= at + CONSENT);
+        }
     }
 
     /// Whether this check tells the far end again what we chose.
@@ -736,6 +737,8 @@ impl Agent {
         if message.method() != BINDING || !message.has_fingerprint() {
             return;
         }
+        // Before the message counts: it may be the answer that came too late.
+        self.expire(now);
         match message.class() {
             Class::Request => {
                 if let Some(answer) = self.request(base, from, &message, now)

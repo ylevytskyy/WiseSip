@@ -1,7 +1,7 @@
 //! The client of a relay (TURN, RFC 8656), over UDP or a stream.
 //!
-//! One client asks for one relayed address, for one socket of ours. It keeps the address until it is
-//! released, and it wraps and unwraps what goes to a peer through it.
+//! One client asks for one allocation, for one socket of ours: a relayed address of IPv4, and one of
+//! IPv6 where the server has any. It keeps them until they are released, and it wraps and unwraps what goes to a peer through it.
 
 use crate::framing::CHANNEL_HEADER;
 use crate::stun::attr;
@@ -41,6 +41,7 @@ const MAX_CHANNELS: usize = 16;
 const MAX_HELD: usize = 64;
 const FIRST_CHANNEL: u16 = 0x4000;
 const UDP: u8 = 17;
+const IPV6: u8 = 2;
 
 pub struct TurnConfig {
     /// ASCII, or text that has been through SASLprep already; so is the password.
@@ -49,13 +50,17 @@ pub struct TurnConfig {
     /// Makes a random transaction id for each request.
     pub transactions: Box<dyn FnMut() -> TransactionId + Send>,
     pub timing: Timing,
+    /// Ask for an address of IPv6 beside the one of IPv4.
+    pub both: bool,
 }
 
 /// The addresses of an allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Allocation {
-    /// Where the relay receives for us.
+    /// Where the relay receives for us: of IPv4, if it gives one.
     pub relayed: SocketAddr,
+    /// Where it does too, of IPv6 then.
+    pub other: Option<SocketAddr>,
     /// Our address as the server sees it: the public one behind a NAT.
     pub mapped: SocketAddr,
 }
@@ -130,7 +135,10 @@ struct Auth {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ask {
-    Allocate,
+    /// With `both` for an address of each family, and else for whichever the server gives unasked.
+    Allocate {
+        both: bool,
+    },
     Refresh,
     Release,
     Permit(IpAddr),
@@ -139,6 +147,7 @@ enum Ask {
 
 struct Pending {
     ask: Ask,
+    since: Instant,
     id: TransactionId,
     request: Vec<u8>,
     signed: bool,
@@ -173,6 +182,12 @@ pub struct Turn {
     channels: Vec<Channel>,
     held: VecDeque<(SocketAddr, Vec<u8>)>,
     outgoing: VecDeque<Vec<u8>>,
+    lost: Duration,
+}
+
+/// What a server may say for a family that it has no address of.
+fn is_nowhere(address: &SocketAddr) -> bool {
+    address.ip().is_unspecified() || address.port() == 0
 }
 
 fn plain(address: SocketAddr) -> SocketAddr {
@@ -180,8 +195,9 @@ fn plain(address: SocketAddr) -> SocketAddr {
 }
 
 impl Turn {
-    /// Begins to ask for a relayed address.
+    /// Begins to ask for the relayed addresses.
     pub fn new(config: TurnConfig, now: Instant) -> Turn {
+        let both = config.both;
         let mut turn = Turn {
             config,
             auth: None,
@@ -192,13 +208,19 @@ impl Turn {
             channels: Vec::new(),
             held: VecDeque::new(),
             outgoing: VecDeque::new(),
+            lost: Duration::ZERO,
         };
-        turn.ask(Ask::Allocate, false, now);
+        turn.ask(Ask::Allocate { both }, false, now);
         turn
     }
 
     pub fn state(&self) -> &TurnState {
         &self.state
+    }
+
+    /// How long the server took to say that it does not give both addresses.
+    pub fn lost(&self) -> Duration {
+        self.lost
     }
 
     pub fn allocation(&self) -> Option<Allocation> {
@@ -229,7 +251,8 @@ impl Turn {
     /// Let `ip` send to us through the relay. Without this, or something sent to it, the server
     /// drops what comes from there.
     pub fn permit(&mut self, ip: IpAddr, now: Instant) {
-        let usable = |a: Allocation| a.relayed.is_ipv4() == ip.is_ipv4();
+        let is_like = |ours: SocketAddr| ours.is_ipv4() == ip.is_ipv4();
+        let usable = |a: Allocation| is_like(a.relayed) || a.other.is_some_and(is_like);
         if !self.allocation().is_some_and(usable)
             || self.permission(ip).is_some()
             || self.permissions.len() >= MAX_PERMISSIONS
@@ -297,7 +320,7 @@ impl Turn {
         self.ask(Ask::Bind(number), false, now);
     }
 
-    /// Give the relayed address back.
+    /// Give the relayed addresses back: a request that names no family is for both (RFC 8656 section 8.1).
     pub fn release(&mut self, now: Instant) {
         if matches!(self.state, TurnState::Releasing | TurnState::Released) {
             return;
@@ -307,7 +330,7 @@ impl Turn {
             || self
                 .pending
                 .iter()
-                .any(|pending| pending.ask == Ask::Allocate && pending.signed);
+                .any(|pending| matches!(pending.ask, Ask::Allocate { .. }) && pending.signed);
         self.pending.clear();
         self.permissions.clear();
         self.channels.clear();
@@ -348,8 +371,13 @@ impl Turn {
         let id = (self.config.transactions)();
         let new = |method| Builder::new(Class::Request, method, id);
         let request = match ask {
-            Ask::Allocate => {
-                new(method::ALLOCATE).attribute(attr::REQUESTED_TRANSPORT, &[UDP, 0, 0, 0])
+            Ask::Allocate { both } => {
+                let new = new(method::ALLOCATE);
+                let new = new.attribute(attr::REQUESTED_TRANSPORT, &[UDP, 0, 0, 0]);
+                match both {
+                    true => new.attribute(attr::ADDITIONAL_ADDRESS_FAMILY, &[IPV6, 0, 0, 0]),
+                    false => new,
+                }
             }
             Ask::Refresh => new(method::REFRESH),
             Ask::Release => new(method::REFRESH).attribute(attr::LIFETIME, &[0; 4]),
@@ -381,6 +409,7 @@ impl Turn {
         };
         self.pending.push(Pending {
             ask,
+            since: now,
             id,
             request,
             signed: self.auth.is_some(),
@@ -448,7 +477,7 @@ impl Turn {
     /// `ask` came to nothing.
     fn refused(&mut self, ask: Ask, why: TurnError, now: Instant) {
         match ask {
-            Ask::Allocate | Ask::Refresh => self.fail(why),
+            Ask::Allocate { .. } | Ask::Refresh => self.fail(why),
             Ask::Release => self.state = TurnState::Released,
             // Another peer may still be allowed. One that was allowed may only have met a bad moment
             // of the server's; any other, or one it forbids now, is not asked for again.
@@ -557,6 +586,12 @@ impl Turn {
         if again && self.learn(message) {
             return self.ask(pending.ask, code == 438, now);
         }
+        // It cannot give both, or does not know the question: coturn says 508 when it has an
+        // `external-ip`.
+        if pending.ask == (Ask::Allocate { both: true }) && matches!(code, 400 | 420 | 440 | 508) {
+            self.lost = now.saturating_duration_since(pending.since);
+            return self.ask(Ask::Allocate { both: false }, false, now);
+        }
         self.refused(pending.ask, TurnError::Refused { code, reason }, now);
     }
 
@@ -579,12 +614,22 @@ impl Turn {
 
     fn granted(&mut self, ask: Ask, message: &Message, now: Instant) {
         match ask {
-            Ask::Allocate => {
-                let relayed = message.xor_address(attr::XOR_RELAYED_ADDRESS);
-                let (Some(relayed), Some(mapped)) = (relayed, message.xor_mapped_address()) else {
+            Ask::Allocate { .. } => {
+                let given: Vec<_> = message.xor_addresses(attr::XOR_RELAYED_ADDRESS).collect();
+                let of = |ipv4| {
+                    let is_it = |at: &&SocketAddr| at.is_ipv4() == ipv4 && !is_nowhere(at);
+                    given.iter().find(is_it).copied()
+                };
+                let (ipv4, ipv6) = (of(true), of(false));
+                let (Some(relayed), Some(mapped)) = (ipv4.or(ipv6), message.xor_mapped_address())
+                else {
                     return self.fail(TurnError::Unusable);
                 };
-                self.state = TurnState::Allocated(Allocation { relayed, mapped });
+                self.state = TurnState::Allocated(Allocation {
+                    relayed,
+                    other: ipv6.filter(|_| ipv4.is_some()),
+                    mapped,
+                });
                 self.refresh = Some(now + refresh_after(message));
             }
             Ask::Refresh => self.refresh = Some(now + refresh_after(message)),
@@ -614,7 +659,7 @@ impl Turn {
 impl Pending {
     fn method(&self) -> u16 {
         match self.ask {
-            Ask::Allocate => method::ALLOCATE,
+            Ask::Allocate { .. } => method::ALLOCATE,
             Ask::Refresh | Ask::Release => method::REFRESH,
             Ask::Permit(_) => method::CREATE_PERMISSION,
             Ask::Bind(_) => method::CHANNEL_BIND,

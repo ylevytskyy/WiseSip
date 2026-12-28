@@ -4,18 +4,19 @@
 use crate::client::{Leaving, Transport};
 use crate::line::{self, Came, Line, Patience, WAITING};
 use crate::lookup::lookup;
+use crate::network::{Family, Network};
+use crate::socket::MediaSocket;
 use crate::stun::random_transaction;
 use crate::tls::{TlsProvider, TlsStream};
 use std::{
     collections::VecDeque,
     fmt, io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::{Pin, pin},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    net::UdpSocket,
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
     time::sleep_until,
@@ -27,7 +28,8 @@ use wisesip_ice::{
 
 /// How long the servers may hold up an offer or an answer, their names included.
 const GATHERING: Duration = Duration::from_secs(1);
-/// How long only servers over UDP are asked. Audio does better there, and most networks let it out.
+/// How long servers are asked over UDP only, and over IPv4 only by a phone that has both families.
+/// Audio does better over UDP, and most networks let it out; and an address of IPv4 is what we need.
 const HEAD_START: Duration = Duration::from_millis(200);
 /// A router forgets a flow that nothing goes through; no usual one does so sooner than 30 s.
 const KEPT_ALIVE_EVERY: Duration = Duration::from_secs(15);
@@ -90,9 +92,9 @@ pub(crate) struct Way {
     pub(crate) relayed: bool,
 }
 
-/// A relayed address for each of the sockets of a call's audio: component 1 is RTP, 2 is RTCP.
+/// The relayed addresses for each of the sockets of a stream: component 1 is RTP, 2 is RTCP.
 struct Relay {
-    /// Which of the client's TURN servers it is.
+    /// The search's number for it.
     number: usize,
     server: SocketAddr,
     turns: [Turn; 2],
@@ -107,7 +109,8 @@ struct Relay {
 }
 
 impl Relay {
-    fn new(number: usize, server: SocketAddr, access: &TurnServer, now: Instant) -> Relay {
+    fn new(number: usize, server: SocketAddr, access: &TurnServer, both: bool) -> Relay {
+        let now = Instant::now();
         let timing = match access.transport {
             Transport::Udp => Timing::default(),
             Transport::Tcp | Transport::Tls => Timing::reliable(),
@@ -118,6 +121,7 @@ impl Relay {
                 password: access.password.clone(),
                 transactions: Box::new(random_transaction),
                 timing,
+                both,
             };
             Turn::new(config, now)
         };
@@ -166,6 +170,27 @@ impl Relay {
         Some([self.turns[0].allocation()?, self.turns[1].allocation()?])
     }
 
+    fn relayed(&self) -> Option<Relayed> {
+        let both = self.allocations()?;
+        let of = |found: Allocation, family| {
+            let all = [Some(found.relayed), found.other].into_iter().flatten();
+            all.filter(|at| Family::of(at.ip()) == family)
+                .find(|at| is_usable(at) && !leads_nowhere(at, &self.server))
+        };
+        let pair = |family| Some([of(both[0], family)?, of(both[1], family)?]);
+        let pairs = [Family::V4, Family::V6].into_iter().filter_map(pair);
+        Some(Relayed {
+            addresses: pairs.collect(),
+            mapped: both.map(|found| found.mapped),
+        })
+    }
+
+    /// How long it took to learn that the server does not give both addresses.
+    fn lost(&self) -> Duration {
+        let [rtp, rtcp] = &self.turns;
+        rtp.lost().max(rtcp.lost())
+    }
+
     fn failure(&self) -> Option<&TurnError> {
         self.turns.iter().find_map(|turn| match turn.state() {
             TurnState::Failed(why) => Some(why),
@@ -201,6 +226,8 @@ pub(crate) struct Early {
 /// What has to go on as long as the call does: packets that keep the routers' mappings, and the
 /// relay. It has no sockets: whoever reads them drives it.
 pub(crate) struct Kept {
+    /// Whether a relay is asked for an address of IPv6 beside the one of IPv4.
+    both: bool,
     /// The servers that get a packet now and then.
     alive: Vec<SocketAddr>,
     next: Option<Instant>,
@@ -221,6 +248,7 @@ impl Default for Kept {
     fn default() -> Kept {
         let (to_came, came) = mpsc::channel(WAITING);
         Kept {
+            both: false,
             alive: Vec::new(),
             next: None,
             due: VecDeque::new(),
@@ -250,6 +278,12 @@ pub(crate) enum Act {
 }
 
 impl Kept {
+    /// What the search has lost to refusals, with a relay that may still come.
+    fn lost(&self) -> Duration {
+        let asked = self.others.iter().filter(|relay| !relay.given_up);
+        asked.map(Relay::lost).max().unwrap_or_default()
+    }
+
     pub(crate) fn poll(&mut self, now: Instant) -> Act {
         if self.next.is_some_and(|next| next <= now) {
             self.next = Some(now + KEPT_ALIVE_EVERY);
@@ -285,7 +319,7 @@ impl Kept {
 
     /// Ask a server that was reached for a relay.
     fn ask(&mut self, number: usize, access: &TurnServer, reached: Reached) {
-        let mut relay = Relay::new(number, reached.server, access, Instant::now());
+        let mut relay = Relay::new(number, reached.server, access, self.both);
         relay.lines = reached.streams.map(|[rtp, rtcp]| {
             let line = |stream, component| {
                 let to = self.to_came.clone();
@@ -402,7 +436,7 @@ impl Kept {
     }
 
     /// The call is over: give the relay back. Done when the server has said yes, or soon.
-    pub(crate) async fn leave(mut self, sockets: [Arc<UdpSocket>; 2]) {
+    pub(crate) async fn leave(mut self, sockets: [MediaSocket; 2]) {
         let end = Instant::now() + LEAVING;
         self.next = None;
         self.due.clear();
@@ -433,7 +467,7 @@ impl Kept {
     }
 
     /// Send all there is to send now. When to come back?
-    async fn send_due(&mut self, sockets: &[Arc<UdpSocket>; 2]) -> Option<Instant> {
+    async fn send_due(&mut self, sockets: &[MediaSocket; 2]) -> Option<Instant> {
         loop {
             match self.poll(Instant::now()) {
                 Act::Send(component, to, datagram) => {
@@ -448,7 +482,7 @@ impl Kept {
 
 /// The next datagram before `wake`: the component it came to, its length and its source.
 async fn arrival(
-    sockets: &[Arc<UdpSocket>; 2],
+    sockets: &[MediaSocket; 2],
     buffers: &mut [Vec<u8>; 2],
     wake: Instant,
 ) -> Option<(u8, usize, SocketAddr)> {
@@ -460,10 +494,20 @@ async fn arrival(
     }
 }
 
+/// What a relay gave for the two sockets of a stream, RTP first.
+#[derive(Debug)]
+pub(crate) struct Relayed {
+    /// One pair for each family that it gave both an address of, IPv4 first.
+    pub(crate) addresses: Vec<[SocketAddr; 2]>,
+    /// The sockets' own as the server sees them.
+    pub(crate) mapped: [SocketAddr; 2],
+}
+
 /// What the servers gave, RTP first.
 pub(crate) struct Gathered {
-    pub(crate) public: Option<[SocketAddr; 2]>,
-    pub(crate) relayed: Option<[Allocation; 2]>,
+    /// One pair for each family that we know them of.
+    pub(crate) public: Vec<[SocketAddr; 2]>,
+    pub(crate) relayed: Option<Relayed>,
     pub(crate) keeper: Keeper,
 }
 
@@ -520,10 +564,14 @@ pub(crate) fn together(
 }
 
 /// Ask `servers` for the public addresses of `sockets` and for a relay. What one of the sockets does
-/// not get in time is left out for both: a far end could not be told of only one.
+/// not get in time is left out for both: a far end could not be told of only one. Before that,
+/// `network` is asked for a way to IPv4, if `sockets` have none. A relay is asked for
+/// `both` addresses, or for the one of IPv4.
 pub(crate) fn gather(
-    sockets: [Arc<UdpSocket>; 2],
+    sockets: [MediaSocket; 2],
+    network: Network,
     servers: IceServers,
+    both: bool,
     tls: Option<TurnTls>,
     patience: Patience,
     leaving: Leaving,
@@ -531,7 +579,7 @@ pub(crate) fn gather(
     let (stop, stopped) = oneshot::channel();
     let (ready, found) = oneshot::channel();
     let task = tokio::spawn(keep(
-        sockets, servers, tls, patience, leaving, ready, stopped,
+        sockets, network, servers, both, tls, patience, leaving, ready, stopped,
     ));
     let keeper = Keeper {
         stop: Some(stop),
@@ -547,9 +595,9 @@ pub(crate) fn gather(
     })
 }
 
-type Found = (Option<[SocketAddr; 2]>, Option<[Allocation; 2]>);
+type Found = (Vec<[SocketAddr; 2]>, Option<Relayed>);
 
-/// The questions to the STUN server, one from each socket.
+/// The questions to the STUN server at one address, one from each socket.
 struct Questions {
     server: SocketAddr,
     open: [Option<Binding>; 2],
@@ -567,7 +615,7 @@ impl Questions {
     }
 
     /// Send what is due, and say when more is.
-    async fn send_due(&mut self, sockets: &[Arc<UdpSocket>; 2]) -> Result<Option<Instant>, String> {
+    async fn send_due(&mut self, sockets: &[MediaSocket; 2]) -> Result<Option<Instant>, String> {
         let mut wake = None;
         for (binding, socket) in self.open.iter_mut().zip(sockets) {
             let Some(binding) = binding else { continue };
@@ -604,7 +652,12 @@ impl Questions {
         };
         self.open[at] = None;
         self.public[at] = Some(answer.map_err(|e| e.to_string())?);
-        Ok(true)
+        match self.addresses() {
+            Some(both) if !both.iter().all(is_usable) => {
+                Err(format!("the STUN server gave {both:?}"))
+            }
+            _ => Ok(true),
+        }
     }
 
     fn addresses(&self) -> Option<[SocketAddr; 2]> {
@@ -617,11 +670,150 @@ fn is_usable(address: &SocketAddr) -> bool {
     !address.ip().is_unspecified() && !address.ip().is_multicast() && address.port() != 0
 }
 
-async fn server_at(host: &str, port: u16, ipv4: bool) -> io::Result<SocketAddr> {
+/// A server may give an address of a family that it does not have: coturn takes the one of loopback
+/// then. Nobody but the server's own host gets there.
+fn leads_nowhere(relayed: &SocketAddr, server: &SocketAddr) -> bool {
+    let is_of_a_link = matches!(relayed.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local());
+    is_of_a_link || relayed.ip().is_loopback() && !server.ip().is_loopback()
+}
+
+/// Where `sockets` can reach the server: at one address of each family at most, IPv4 first. A phone
+/// whose SIP goes over IPv6 asks there first, as if it had nothing else.
+async fn ways_to(host: &str, port: u16, sockets: &MediaSocket) -> io::Result<Vec<SocketAddr>> {
     let found = lookup(host, port).await?;
-    let server = found.into_iter().find(|a| a.is_ipv4() == ipv4);
-    server
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address of the socket's family"))
+    let found: Vec<_> = found.into_iter().map(|at| sockets.plain(at)).collect();
+    let of = |family| {
+        let is_it = move |at: &SocketAddr| Family::of(at.ip()) == family;
+        let known = found.iter().copied().find(is_it);
+        known.filter(|_| sockets.reaches(family))
+    };
+    let mut ways: Vec<_> = [of(Family::V4), of(Family::V6)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if sockets.has_ipv4_beside() {
+        ways.reverse();
+    }
+    if ways.is_empty() {
+        let why = "no address of a family that we have";
+        return Err(io::Error::new(io::ErrorKind::NotFound, why));
+    }
+    Ok(ways)
+}
+
+/// The search for our public addresses: at the STUN server's first address, and at its second when
+/// that gives nothing.
+#[derive(Default)]
+struct Mirror {
+    /// The server is not found yet.
+    is_sought: bool,
+    /// It is asked at both at once, and both answers count.
+    takes_both: bool,
+    /// Until when the second then holds up the offer.
+    second_until: Option<Instant>,
+    /// Those that were asked and have not failed.
+    asked: Vec<Questions>,
+    /// Where it is too, and when it is asked there.
+    other: Option<(SocketAddr, Instant)>,
+    /// Why there is no public address.
+    failed: Vec<String>,
+}
+
+impl Mirror {
+    fn found(&mut self, ways: io::Result<Vec<SocketAddr>>, now: Instant) {
+        self.is_sought = false;
+        match ways {
+            Ok(ways) => {
+                self.second_until = self.takes_both.then(|| now + HEAD_START);
+                let mut ways = ways.into_iter();
+                let first = ways.next().map(|server| Questions::new(server, now));
+                self.asked.extend(first);
+                let head_start = if self.takes_both {
+                    Duration::ZERO
+                } else {
+                    HEAD_START
+                };
+                self.other = ways.next().map(|server| (server, now + head_start));
+            }
+            Err(e) => self.failed.push(e.to_string()),
+        }
+    }
+
+    /// Go on. When again, if nothing comes before?
+    async fn send_due(&mut self, sockets: &[MediaSocket; 2]) -> Option<Instant> {
+        loop {
+            let mut wake = None;
+            let mut going = Vec::new();
+            for mut asked in std::mem::take(&mut self.asked) {
+                match asked.send_due(sockets).await {
+                    Ok(until) => wake = wake.into_iter().chain(until).min(),
+                    Err(why) => {
+                        self.failed.push(why);
+                        continue;
+                    }
+                }
+                going.push(asked);
+            }
+            self.asked = going;
+            let now = Instant::now();
+            match self.other.filter(|_| !self.has_answer()) {
+                Some((server, at)) if now >= at || self.asked.is_empty() => {
+                    self.other = None;
+                    self.asked.push(Questions::new(server, now));
+                }
+                other => {
+                    let second = self.second_until.filter(|until| now < *until);
+                    let others = other.map(|(_, at)| at).into_iter().chain(second);
+                    return wake.into_iter().chain(others).min();
+                }
+            }
+        }
+    }
+
+    /// Whether the datagram was an answer to one of the questions.
+    fn receive(&mut self, component: u8, from: SocketAddr, datagram: &[u8]) -> bool {
+        for at in 0..self.asked.len() {
+            match self.asked[at].receive(component, from, datagram) {
+                Ok(false) => {}
+                Ok(true) => return true,
+                Err(why) => {
+                    self.asked.remove(at);
+                    self.failed.push(why);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The first that was asked has answered, of those that did not fail, and the second if it still
+    /// holds up the offer.
+    fn has_answer(&self) -> bool {
+        let mut answers = self.asked.iter().map(|asked| asked.addresses().is_some());
+        let first = answers.next().unwrap_or(false);
+        let waits = self
+            .second_until
+            .is_some_and(|until| Instant::now() < until);
+        first && (!waits || (self.other.is_none() && answers.all(|has| has)))
+    }
+
+    /// Whether there is nothing to wait for.
+    fn is_over(&self) -> bool {
+        let gives_nothing = self.asked.is_empty() && self.other.is_none();
+        !self.is_sought && (gives_nothing || self.has_answer())
+    }
+
+    /// The time is over.
+    fn end(&mut self) {
+        let is_open = |asked: &Questions| asked.addresses().is_none();
+        if self.is_sought || self.asked.iter().any(is_open) {
+            self.failed
+                .push("the STUN server took too long".to_string());
+        }
+        self.is_sought = false;
+        self.other = None;
+        self.asked.retain(|asked| !is_open(asked));
+    }
 }
 
 /// A TURN server that can be asked: over TCP and TLS by its connections, RTP's first.
@@ -631,44 +823,83 @@ struct Reached {
     patience: Patience,
 }
 
+/// Which of its addresses a TURN server over UDP is asked at. Over TCP and TLS that is settled while
+/// we connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    First,
+    /// `reach` gives `None` when there is none.
+    Second,
+}
+
 async fn reach(
     access: TurnServer,
     tls: Option<TurnTls>,
-    ipv4: bool,
+    sockets: MediaSocket,
+    at: At,
     patience: Patience,
-) -> io::Result<Reached> {
+) -> io::Result<Option<Reached>> {
     let provider = match (access.transport, &tls) {
         (Transport::Udp | Transport::Tcp, _) => None,
         (Transport::Tls, Some(TurnTls(provider))) => Some((&access.host[..], &**provider)),
         (Transport::Tls, None) => return Err(io::Error::other("the app has no TLS for it")),
     };
-    let server = server_at(&access.host, access.port, ipv4).await?;
-    let streams = match access.transport {
-        Transport::Udp => None,
-        Transport::Tcp | Transport::Tls => {
-            let connect = || line::connect(server, provider, patience);
-            let (rtp, rtcp) = tokio::try_join!(connect(), connect())?;
-            Some([rtp, rtcp])
-        }
-    };
-    Ok(Reached {
+    let ways = ways_to(&access.host, access.port, &sockets).await?;
+    let (first, second) = (ways[0], ways.get(1).copied());
+    let reached = |server, streams| Reached {
         server,
         streams,
         patience,
-    })
+    };
+    if access.transport == Transport::Udp {
+        let server = match at {
+            At::First => Some(first),
+            At::Second => second,
+        };
+        return Ok(server.map(|server| reached(server, None)));
+    }
+    let connect = async |server| {
+        let one = || line::connect(sockets.written(server), provider, patience);
+        let (rtp, rtcp) = tokio::try_join!(one(), one())?;
+        Ok(reached(server, Some([rtp, rtcp])))
+    };
+    let Some(second) = second else {
+        return connect(first).await.map(Some);
+    };
+    // The one that has the start is not given up when the other begins (RFC 8305).
+    let mut early = pin!(connect(first));
+    let mut late = pin!(connect(second));
+    let begun = tokio::time::timeout(HEAD_START, &mut early).await;
+    let connected = match begun {
+        Ok(Ok(connected)) => Ok(connected),
+        Ok(Err(why)) => late.await.map_err(|_| why),
+        Err(_) => tokio::select! {
+            connected = &mut early => match connected {
+                Err(why) => late.await.map_err(|_| why),
+                connected => connected,
+            },
+            connected = &mut late => match connected {
+                Err(_) => early.await,
+                connected => connected,
+            },
+        },
+    };
+    connected.map(Some)
 }
 
-/// The search for a relay: among the servers over UDP first.
+/// The search for a relay: among the servers over UDP first, at their first address.
 struct Search {
     servers: Vec<TurnServer>,
     tls: Option<TurnTls>,
-    ipv4: bool,
+    sockets: MediaSocket,
     patience: Patience,
-    reaching: JoinSet<(usize, io::Result<Reached>)>,
-    /// The servers that may still give one, by their number.
+    reaching: JoinSet<(usize, io::Result<Option<Reached>>)>,
+    /// Which server each question was for. Its place here is the question's number.
+    asked: Vec<usize>,
+    /// The questions that may still give one, by their number.
     open: Vec<usize>,
-    /// When those over TCP and TLS are asked, unless they are already.
-    connect_at: Option<Instant>,
+    /// When all others are asked, unless they are already.
+    go_on_at: Option<Instant>,
     failed: Vec<String>,
 }
 
@@ -676,40 +907,49 @@ impl Search {
     fn new(
         servers: Vec<TurnServer>,
         tls: Option<TurnTls>,
-        ipv4: bool,
+        sockets: MediaSocket,
         patience: Patience,
     ) -> Search {
+        let is_other = |server: &TurnServer| server.transport != Transport::Udp;
+        let has_both = [Family::V4, Family::V6]
+            .into_iter()
+            .all(|family| sockets.reaches(family));
+        let has_more = servers.iter().any(|server| has_both || is_other(server));
         let mut search = Search {
             servers,
             tls,
-            ipv4,
+            sockets,
             patience,
             reaching: JoinSet::new(),
+            asked: Vec::new(),
             open: Vec::new(),
-            connect_at: None,
+            go_on_at: has_more.then(|| Instant::now() + HEAD_START),
             failed: Vec::new(),
         };
-        search.begin(true);
-        if search.open.len() < search.servers.len() {
-            search.connect_at = Some(Instant::now() + HEAD_START);
-        }
+        search.begin(At::First);
         search
     }
 
-    /// Reach for all servers over UDP, or for all others.
-    fn begin(&mut self, over_udp: bool) {
-        for (number, access) in self.servers.iter().enumerate() {
-            if (access.transport == Transport::Udp) == over_udp {
-                let reached = reach(access.clone(), self.tls.clone(), self.ipv4, self.patience);
-                self.reaching.spawn(async move { (number, reached.await) });
-                self.open.push(number);
+    /// Reach for all servers over UDP at their first address, or for all that is left: those at
+    /// their second, and all others.
+    fn begin(&mut self, at: At) {
+        for (server, access) in self.servers.iter().enumerate() {
+            if access.transport != Transport::Udp && at == At::First {
+                continue;
             }
+            let (access, tls) = (access.clone(), self.tls.clone());
+            let reached = reach(access, tls, self.sockets.clone(), at, self.patience);
+            let number = self.asked.len();
+            self.asked.push(server);
+            self.reaching.spawn(async move { (number, reached.await) });
+            self.open.push(number);
         }
     }
 
-    fn reached(&mut self, number: usize, reached: io::Result<Reached>, kept: &mut Kept) {
+    fn reached(&mut self, number: usize, reached: io::Result<Option<Reached>>, kept: &mut Kept) {
         match reached {
-            Ok(reached) => kept.ask(number, &self.servers[number], reached),
+            Ok(Some(reached)) => kept.ask(number, &self.servers[self.asked[number]], reached),
+            Ok(None) => self.open.retain(|open| *open != number),
             Err(e) => self.fail(number, &e.to_string()),
         }
     }
@@ -720,46 +960,64 @@ impl Search {
             port,
             transport,
             ..
-        } = &self.servers[number];
+        } = &self.servers[self.asked[number]];
         let why = format!("{host}:{port} over {transport:?}: {why}");
-        self.failed.push(why);
+        // The same at both of its addresses is said once.
+        if !self.failed.contains(&why) {
+            self.failed.push(why);
+        }
         self.open.retain(|open| *open != number);
     }
 
     fn is_over(&self) -> bool {
-        self.open.is_empty() && self.connect_at.is_none()
+        self.open.is_empty() && self.go_on_at.is_none()
     }
 
     /// Look at what has come of it, and go on. When to look again, if nothing comes before?
     fn step(&mut self, kept: &mut Kept, now: Instant) -> Option<Instant> {
         let mut won = None;
+        let both = kept.both;
+        // Has an address of IPv6 only, as the server has no other left.
+        let mut spare = None;
+        let mut spares = 0;
         let mut heard = false;
         for (at, relay) in kept.others.iter_mut().enumerate() {
             if !self.open.contains(&relay.number) {
                 continue;
             }
-            heard |= relay.heard;
-            let why = match (relay.failure(), relay.allocations()) {
+            let why = match (relay.failure(), relay.relayed()) {
                 (Some(why), _) => why.to_string(),
-                (None, Some(both)) if both.iter().all(|a| is_usable(&a.relayed)) => {
-                    won = won.or(Some(at));
+                (None, Some(relayed)) if !relayed.addresses.is_empty() => {
+                    if both && relayed.addresses.iter().all(|pair| pair[0].is_ipv6()) {
+                        spare = spare.or(Some(at));
+                        spares += 1;
+                    } else {
+                        won = won.or(Some(at));
+                    }
                     continue;
                 }
-                (None, Some(both)) => format!("the TURN server gave {both:?}"),
-                (None, None) => continue,
+                (None, Some(_)) => format!("the TURN server gave {:?}", relay.allocations()),
+                (None, None) => {
+                    heard |= relay.heard;
+                    continue;
+                }
             };
+            heard |= relay.heard;
             relay.release(now);
             self.fail(relay.number, &why);
+        }
+        let may_come = self.open.len() > spares;
+        if !may_come && self.go_on_at.is_none() {
+            won = won.or(spare);
         }
         if let Some(at) = won {
             kept.relay = Some(kept.others.remove(at));
             self.stop(kept, now);
         }
-        let at = self.connect_at?;
-        let over_udp = |number: &usize| self.servers[*number].transport == Transport::Udp;
-        if !self.open.iter().any(over_udp) || (now >= at && !heard) {
-            self.connect_at = None;
-            self.begin(false);
+        let at = self.go_on_at?;
+        if !may_come || (now >= at && !heard) {
+            self.go_on_at = None;
+            self.begin(At::Second);
             return None;
         }
         // One that has answered is waited for, unless it fails.
@@ -769,7 +1027,7 @@ impl Search {
     /// The call has a relay, or goes without.
     fn stop(&mut self, kept: &mut Kept, now: Instant) {
         self.open.clear();
-        self.connect_at = None;
+        self.go_on_at = None;
         self.reaching = JoinSet::new();
         for relay in &mut kept.others {
             relay.release(now);
@@ -778,6 +1036,16 @@ impl Search {
 
     /// The time is over.
     fn end(&mut self, kept: &mut Kept) {
+        // One with an address of IPv6 only, that others were waited for.
+        let is_spare = |relay: &Relay| {
+            let given = relay.relayed().filter(|_| relay.failure().is_none());
+            self.open.contains(&relay.number) && given.is_some_and(|by| !by.addresses.is_empty())
+        };
+        if let Some(at) = kept.others.iter().position(is_spare) {
+            let relay = kept.others.remove(at);
+            self.open.retain(|open| *open != relay.number);
+            kept.relay = Some(relay);
+        }
         for number in std::mem::take(&mut self.open) {
             self.fail(number, "it took too long");
         }
@@ -788,30 +1056,44 @@ impl Search {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn keep(
-    sockets: [Arc<UdpSocket>; 2],
+    sockets: [MediaSocket; 2],
+    network: Network,
     servers: IceServers,
+    both: bool,
     tls: Option<TurnTls>,
     patience: Patience,
     leaving: Leaving,
     ready: oneshot::Sender<Found>,
     mut stopped: oneshot::Receiver<()>,
 ) -> Option<Kept> {
+    if sockets[0].lacks_ipv4() {
+        tokio::select! {
+            nat64 = network.nat64(GATHERING) => match nat64 {
+                Some(nat64) => sockets[0].translate(nat64),
+                None => tracing::info!("we have no IPv4, and the network has no NAT64"),
+            },
+            _ = &mut stopped => return None,
+        }
+    }
     let deadline = Instant::now() + GATHERING;
-    let ipv4 = sockets[0].local_addr().is_ok_and(|a| a.is_ipv4());
     let mut kept = Kept {
+        both,
         _leaving: Some(leaving),
         ..Kept::default()
     };
     let mut ready = Some(ready);
-    let mut search = Search::new(servers.turn, tls, ipv4, patience);
-    // Whether we still look for the STUN server, and why there is no public address.
-    let mut find_stun = servers.stun.is_some();
-    let mut questions: Option<Questions> = None;
-    let mut no_public: Option<String> = None;
+    let mut search = Search::new(servers.turn, tls, sockets[0].clone(), patience);
+    let mut mirror = Mirror {
+        is_sought: servers.stun.is_some(),
+        // The description names the address of SIP's family, and the far end may have IPv4 only.
+        takes_both: sockets[0].has_ipv4_beside(),
+        ..Mirror::default()
+    };
     let mut stun = pin!(async {
         match &servers.stun {
-            Some((host, port)) => server_at(host, *port, ipv4).await,
+            Some((host, port)) => ways_to(host, *port, &sockets[0]).await,
             None => std::future::pending().await,
         }
     });
@@ -819,23 +1101,16 @@ async fn keep(
     loop {
         let look = search.step(&mut kept, Instant::now());
         let mut wake = kept.send_due(&sockets).await.into_iter().chain(look).min();
-        if let Some(asked) = &mut questions {
-            match asked.send_due(&sockets).await {
-                Ok(until) => wake = wake.into_iter().chain(until).min(),
-                Err(why) => (questions, no_public) = (None, Some(why)),
-            }
-        }
         if ready.is_some() {
-            let settled = !find_stun
-                && search.is_over()
-                && questions.as_ref().is_none_or(|q| q.addresses().is_some());
+            let until = mirror.send_due(&sockets).await;
+            wake = wake.into_iter().chain(until).min();
+            let settled = mirror.is_over() && search.is_over();
+            // The call must not lose its relay by a question that the server refuses.
+            let deadline = deadline + kept.lost();
             if settled || Instant::now() >= deadline {
-                if find_stun {
-                    no_public = Some("the STUN server took too long".to_string());
-                }
-                find_stun = false;
+                mirror.end();
                 search.end(&mut kept);
-                let found = conclude(&mut kept, questions.take(), no_public.take());
+                let found = conclude(&mut kept, &mut mirror);
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(found);
                 }
@@ -850,18 +1125,12 @@ async fn keep(
                 return match stop {
                     Ok(()) => Some(kept),
                     Err(_) => {
-                        kept.leave(sockets).await;
+                        kept.leave(sockets.clone()).await;
                         None
                     }
                 };
             }
-            found = &mut stun, if find_stun => {
-                find_stun = false;
-                match found {
-                    Ok(server) => questions = Some(Questions::new(server, Instant::now())),
-                    Err(e) => no_public = Some(e.to_string()),
-                }
-            }
+            found = &mut stun, if mirror.is_sought => mirror.found(found, Instant::now()),
             Some(Ok((number, reached))) = search.reaching.join_next() => {
                 search.reached(number, reached, &mut kept);
             }
@@ -873,15 +1142,8 @@ async fn keep(
             came = arrival(&sockets, &mut buffers, wake) => {
                 let Some((component, len, from)) = came else { continue };
                 let datagram = &buffers[usize::from(component - 1)][..len];
-                if let Some(asked) = &mut questions {
-                    match asked.receive(component, from, datagram) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(why) => {
-                            (questions, no_public) = (None, Some(why));
-                            continue;
-                        }
-                    }
+                if mirror.receive(component, from, datagram) {
+                    continue;
                 }
                 let (relayed, from, datagram) = match kept.receive(component, from, datagram) {
                     Received::Data { peer, data } => (true, peer, data),
@@ -895,28 +1157,23 @@ async fn keep(
 }
 
 /// The time to gather is over: what there is, and only that is kept.
-fn conclude(kept: &mut Kept, questions: Option<Questions>, no_public: Option<String>) -> Found {
-    let relayed = kept.relay.as_ref().and_then(Relay::allocations);
+fn conclude(kept: &mut Kept, mirror: &mut Mirror) -> Found {
+    let relayed = kept.relay.as_ref().and_then(Relay::relayed);
     // Of a connection the server sees another address than of our sockets, and no router needs
     // packets to keep it.
     let over_udp = kept.relay.as_ref().filter(|relay| relay.lines.is_none());
-    let asked = questions.is_some() || no_public.is_some();
-    let from_stun = questions.as_ref().and_then(Questions::addresses);
-    let by_stun = from_stun.filter(|both| both.iter().all(is_usable));
-    let from_turn = over_udp.and_then(Relay::allocations);
-    let from_turn = from_turn.map(|both| both.map(|a| a.mapped));
-    let by_turn = from_turn.filter(|both| both.iter().all(is_usable));
-    let public = by_stun.or(by_turn);
-    if public.is_none() && asked {
-        let why = no_public.unwrap_or_else(|| match from_stun {
-            Some(both) => format!("the STUN server gave {both:?}"),
-            None => "the STUN server took too long".to_string(),
-        });
+    let mut by_stun = std::mem::take(&mut mirror.asked);
+    by_stun.retain(|asked| asked.addresses().is_some());
+    let mut public: Vec<_> = by_stun.iter().filter_map(Questions::addresses).collect();
+    if public.is_empty() {
+        let by_turn = over_udp.and_then(Relay::relayed).map(|by| by.mapped);
+        public.extend(by_turn.filter(|both| both.iter().all(is_usable)));
+    }
+    if public.is_empty() && !mirror.failed.is_empty() {
+        let why = mirror.failed.join("; ");
         tracing::warn!("no public address for this call: {why}");
     }
-    if let (Some(_), Some(questions)) = (by_stun, &questions) {
-        kept.alive.push(questions.server);
-    }
+    kept.alive.extend(by_stun.iter().map(|asked| asked.server));
     if let Some(relay) = over_udp
         && !kept.alive.contains(&relay.server)
     {
@@ -931,30 +1188,44 @@ fn conclude(kept: &mut Kept, questions: Option<Questions>, no_public: Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
+
+    #[test]
+    fn a_relay_on_the_servers_loopback_leads_nowhere_unless_we_are_there_too() {
+        let server = |at: &str| SocketAddr::new(at.parse().unwrap(), 3478);
+        let is_lost = |relayed, of| leads_nowhere(&server(relayed), &server(of));
+        assert!(is_lost("::1", "192.0.2.1") && is_lost("::1", "2001:db8::1"));
+        assert!(is_lost("fe80::1", "192.0.2.1") && is_lost("fe80::1", "127.0.0.1"));
+        assert!(!is_lost("::1", "127.0.0.1") && !is_lost("::1", "::1"));
+        assert!(is_lost("127.0.0.1", "2001:db8::1") && !is_lost("127.0.0.1", "::1"));
+        assert!(!is_lost("2001:db8::1", "192.0.2.1") && !is_lost("fd00::1", "192.0.2.1"));
+        assert!(!is_lost("10.0.0.1", "192.0.2.1") && !is_lost("169.254.0.1", "192.0.2.1"));
+    }
 
     /// What comes to the sockets before the media starts is there when it does, in its order.
     #[tokio::test]
     async fn what_comes_early_is_kept_up_to_a_limit() {
-        let bind = async || Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let (rtp, rtcp, far) = (bind().await, bind().await, bind().await);
+        let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (sockets, _waiting) = MediaSocket::bind([127, 0, 0, 1].into()).unwrap();
+        let at = |socket: &MediaSocket| SocketAddr::from(([127, 0, 0, 1], socket.port()));
+        let [rtp, rtcp] = [at(&sockets[0]), at(&sockets[1])];
         let calls = tokio::sync::watch::Sender::new(1);
-        let sockets = [rtp.clone(), rtcp.clone()];
         let leaving = Leaving(calls);
         let found = gather(
             sockets,
+            Network::default(),
             IceServers::default(),
+            false,
             None,
             Patience::AUDIO,
             leaving,
         )
         .await;
-        assert!(found.public.is_none() && found.relayed.is_none());
-        let to = rtcp.local_addr().unwrap();
-        far.send_to(b"reports", to).await.unwrap();
+        assert!(found.public.is_empty() && found.relayed.is_none());
+        far.send_to(b"reports", rtcp).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let to = rtp.local_addr().unwrap();
         for n in 0..=MAX_EARLY as u8 {
-            far.send_to(&[n], to).await.unwrap();
+            far.send_to(&[n], rtp).await.unwrap();
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

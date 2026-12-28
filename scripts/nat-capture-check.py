@@ -32,6 +32,7 @@ cut <pcap> <client> <output> <seconds> <gone> <back> <cut>
 The pcap is of `tcpdump -i any -w`. Exit 0: all checks pass, 1: one failed, 2: the capture cannot be judged.
 """
 import hashlib
+import ipaddress
 import re
 import struct
 import sys
@@ -51,7 +52,7 @@ def fail(why):
 
 
 def udp_packets(path):
-    """(time, (source ip, port), (target ip, port), payload) of each UDP packet over IPv4, in order."""
+    """(time, (source ip, port), (target ip, port), payload) of each UDP packet, in order."""
     with open(path, "rb") as f:
         data = f.read()
     order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(data[:4])
@@ -65,21 +66,34 @@ def udp_packets(path):
         frame = data[at + 16:at + 16 + size]
         at += 16 + size
         ip = frame[head:]
-        if frame[kind:kind + 2] != b"\x08\x00" or len(ip) < 28 or ip[9] != 17:
+        if frame[kind:kind + 2] == b"\x86\xdd" and len(ip) >= 48 and ip[6] in (17, 44):
+            if ip[6] == 44:
+                unusable("a packet in fragments")
+            udp, ends = ip[40:], (ip[8:24], ip[24:40])
+        elif frame[kind:kind + 2] == b"\x08\x00" and len(ip) >= 28 and ip[9] == 17:
+            if struct.unpack(">H", ip[6:8])[0] & 0x3FFF:
+                unusable("a packet in fragments")
+            udp, ends = ip[(ip[0] & 15) * 4:], (ip[12:16], ip[16:20])
+        else:
             continue
-        if struct.unpack(">H", ip[6:8])[0] & 0x3FFF:
-            unusable("a packet in fragments")
-        udp = ip[(ip[0] & 15) * 4:]
         source, target, length = struct.unpack(">HHH", udp[:6])
-        address = [".".join(map(str, ip[n:n + 4])) for n in (12, 16)]
+        address = [str(ipaddress.ip_address(end)) for end in ends]
         yield seconds + micros / 1e6, (address[0], source), (address[1], target), udp[8:length]
 
 
+def candidates(sdp):
+    return re.findall(r"^a=candidate:\S+ \d+ \S+ \d+ (\S+)", sdp, re.M)
+
+
 def descriptions(packets, client):
-    """(time, first line, SDP) of what the client itself sent."""
+    """(time, first line, SDP) of what the client itself sent. No candidate may be an address that leads nowhere."""
     for time, source, _, payload in packets:
         head, _, body = payload.partition(b"\r\n\r\n")
         if source[0] == client and b"application/sdp" in head:
+            for candidate in candidates(body.decode()):
+                address = ipaddress.ip_address(candidate)
+                if address.is_loopback or address.is_link_local:
+                    fail(f"the client offers {candidate}")
             yield time, head.split(b"\r\n")[0].decode(), body.decode()
 
 
@@ -110,7 +124,8 @@ def relayed(packets, client, outer, server, how, *sip):
     turn = server, 3478
     counts = {}
     for _, source, target, payload in packets:
-        if len(payload) >= 8 and payload[0] >> 6 == 2:
+        # The id that a DNS message begins with may look like RTP.
+        if len(payload) >= 8 and payload[0] >> 6 == 2 and 53 not in (source[1], target[1]):
             fail(f"media from {source} to {target}, past the relay")
         inner = payload[4:]
         if turn in (source, target) and len(inner) >= 12 and payload[0] >> 4 == 4 and inner[0] >> 6 == 2 \
@@ -123,7 +138,7 @@ def relayed(packets, client, outer, server, how, *sip):
     if how == "only":
         said = list(descriptions(packets, client)) or unusable("the client sent no description")
         for _, first, sdp in said:
-            addresses = set(re.findall(r"\b\d+\.\d+\.\d+\.\d+\b", sdp)) - {"0.0.0.0"}
+            addresses = set(re.findall(r"\b\d+\.\d+\.\d+\.\d+\b", sdp)) - {"0.0.0.0"} | set(candidates(sdp))
             kinds = set(re.findall(r" typ (\w+)", sdp))
             if addresses != {server} or kinds - {"relay"}:
                 fail(f"{first}: names {sorted(addresses)}, candidates {sorted(kinds)}")

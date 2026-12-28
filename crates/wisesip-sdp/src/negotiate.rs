@@ -66,15 +66,15 @@ pub struct LocalAudio {
     pub crypto: Option<LocalKey>,
     /// Our side of ICE for this stream: offered, and taken when the far end has it. A
     /// server-reflexive candidate in it is where we receive for a far end without ICE too, instead
-    /// of `address` and `port`.
+    /// of `address` and `port`, and so is a relayed one when none of our own is of the family that counts.
     pub ice: Option<IceDescription>,
 }
 
 impl LocalAudio {
-    /// Where a far end without ICE sends this stream.
-    pub(crate) fn receives_at(&self) -> SocketAddr {
-        let public = self.ice.as_ref().and_then(|ice| ice::named(ice, 1));
-        public.unwrap_or_else(|| SocketAddr::new(self.address, self.port))
+    /// Where a far end without ICE, `at` this address if that is known, sends this stream.
+    pub(crate) fn receives_at(&self, at: Option<IpAddr>) -> SocketAddr {
+        let named = self.ice.as_ref().and_then(|ice| ice::named(ice, 1, at));
+        named.unwrap_or_else(|| SocketAddr::new(self.address, self.port))
     }
 }
 
@@ -120,7 +120,7 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
         .iter()
         .map(|f| (f.payload_type(), *f))
         .collect();
-    let ours = local.receives_at();
+    let ours = local.receives_at(None);
     let mut line = audio_line(
         ours.port(),
         &formats,
@@ -134,7 +134,7 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
             .as_ref(),
     );
     if let Some(ice) = &local.ice {
-        ice::add(&mut line, ice, true, true);
+        ice::offer(&mut line, ice);
     }
     describe(local, ours.ip(), vec![line])
 }
@@ -228,7 +228,7 @@ pub(crate) fn answer_audio_at(
     let remote = remote_of(offer, media)?;
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
-    let named = local.receives_at();
+    let named = local.receives_at(Some(remote.ip()));
 
     let mut answered: Vec<Media> = offer
         .media

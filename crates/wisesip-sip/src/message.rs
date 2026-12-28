@@ -197,6 +197,14 @@ impl std::fmt::Display for Method {
     }
 }
 
+/// `domain` as the host of a URI: an IPv6 address goes in brackets (RFC 3261 section 25.1).
+pub fn uri_host(domain: &str) -> String {
+    match domain.parse::<std::net::Ipv6Addr>() {
+        Ok(_) => format!("[{domain}]"),
+        Err(_) => domain.to_string(),
+    }
+}
+
 impl Uri {
     pub fn new(s: impl Into<String>) -> Uri {
         Uri(s.into())

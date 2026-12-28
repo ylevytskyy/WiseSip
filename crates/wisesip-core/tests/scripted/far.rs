@@ -1,8 +1,8 @@
 //! A far end that does ICE with the client.
 
 use super::{
-    H264, OUR_PRINT, TAG, THEIR_PRINT, audio_packet, client_key, dtls_lines, hello, pair, port_of,
-    server_key,
+    H264, OUR_PRINT, TAG, THEIR_PRINT, Way, audio_packet, client_key, dtls_lines, hello, pair_at,
+    port_of, server_key,
 };
 use std::{net::SocketAddr, ops::Range, sync::Mutex, time::Duration};
 use tokio::{net::UdpSocket, time::Instant};
@@ -65,7 +65,12 @@ pub fn port(socket: &UdpSocket) -> u16 {
 
 impl Far {
     pub async fn new(muxed: bool) -> Far {
-        let (rtp, rtcp) = pair().await;
+        Far::on(Way::Ipv4, muxed).await
+    }
+
+    /// One that is reached this way.
+    pub async fn on(way: Way, muxed: bool) -> Far {
+        let (rtp, rtcp) = pair_at(way.works()).await;
         Far {
             rtp,
             rtcp,
@@ -81,10 +86,14 @@ impl Far {
     }
 
     pub async fn video(muxed: bool) -> Far {
+        Far::video_on(Way::Ipv4, muxed).await
+    }
+
+    pub async fn video_on(way: Way, muxed: bool) -> Far {
         Far {
             kind: "video",
             ufrag: "farcam",
-            ..Far::new(muxed).await
+            ..Far::on(way, muxed).await
         }
     }
 
@@ -106,6 +115,7 @@ impl Far {
 
     /// The media lines; `PORT` is the silent address. `with_default`: that one is a candidate.
     pub fn lines(&self, ufrag: &str, with_default: bool) -> Vec<String> {
+        let at = self.rtp.local_addr().unwrap().ip();
         let mut lines = vec![
             match self.kind {
                 "video" => "m=video PORT RTP/AVP 96".to_string(),
@@ -114,23 +124,21 @@ impl Far {
             format!("a=ice-ufrag:{ufrag}"),
             format!("a=ice-pwd:{PASSWORD}"),
             "a=ice-options:ice2".to_string(),
-            format!(
-                "a=candidate:2 1 UDP 1000 127.0.0.1 {} typ host",
-                port(&self.rtp)
-            ),
+            format!("a=candidate:2 1 UDP 1000 {at} {} typ host", port(&self.rtp)),
         ];
         if self.kind == "video" {
             lines.extend(H264.map(String::from));
         }
         if with_default {
-            lines.push("a=candidate:1 1 UDP 2000 127.0.0.1 PORT typ host".to_string());
+            lines.push("a=candidate:1 1 UDP 2000 HOST PORT typ host".to_string());
         }
         if self.muxed {
             lines.push("a=rtcp-mux".to_string());
         } else {
             let rtcp = port(&self.rtcp);
-            lines.push(format!("a=rtcp:{rtcp}"));
-            lines.push(format!("a=candidate:2 2 UDP 999 127.0.0.1 {rtcp} typ host"));
+            let family = if at.is_ipv4() { "IP4" } else { "IP6" };
+            lines.push(format!("a=rtcp:{rtcp} IN {family} {at}"));
+            lines.push(format!("a=candidate:2 2 UDP 999 {at} {rtcp} typ host"));
         }
         lines
     }
@@ -195,6 +203,8 @@ impl Far {
         };
         let now = std::time::Instant::now;
         let mut theirs = None;
+        // Until a new handshake is over, media still comes under the keys of the last one.
+        let mut before: Option<(u8, std::time::Instant)> = None;
         let mut agent = Agent::new(config, remote, now());
         let mut heard = Heard::default();
         let (mut one, mut two) = ([0u8; 2048], [0u8; 2048]);
@@ -277,13 +287,20 @@ impl Far {
                     b'C' => [keys[1], keys[0]],
                     _ => keys,
                 };
+                if theirs != Some(their_key) {
+                    before = theirs.map(|key| (key, now() + Duration::from_millis(500)));
+                }
                 (key, theirs) = (Some(our_key), Some(their_key));
                 heard.shaken.get_or_insert((n, start.elapsed()));
                 continue;
             }
             if self.shake.is_some() {
                 let tag = theirs.expect("media before the keys");
-                assert_eq!(packet[packet.len() - TAG..], [tag; TAG]);
+                let has = |tag| packet[packet.len() - TAG..] == [tag; TAG];
+                if !before.is_some_and(|(key, until)| has(key) && now() < until) {
+                    assert_eq!(packet[packet.len() - TAG..], [tag; TAG]);
+                    before = None;
+                }
             }
             if (200..=204).contains(&packet[1]) {
                 heard.rtcp += 1;
@@ -348,11 +365,22 @@ pub fn says_the_pair(
     first: &IceDescription,
     remote: Option<&UdpSocket>,
 ) {
+    let ours = first.candidates[0].address;
+    says_the_pair_of(ours, description, kind, first, remote);
+}
+
+/// The same when our side of the pair is `local`.
+pub fn says_the_pair_of(
+    local: SocketAddr,
+    description: &[u8],
+    kind: &str,
+    first: &IceDescription,
+    remote: Option<&UdpSocket>,
+) {
     let text = String::from_utf8(description.to_vec()).unwrap();
     let ours = ice_of(description, kind);
     let credentials = |ice: &IceDescription| (ice.ufrag.clone(), ice.password.clone());
     assert_eq!(credentials(&ours), credentials(first));
-    let local = first.candidates[0].address;
     let named = ours.candidates.iter().map(|c| (c.component, c.address));
     let named: Vec<_> = named.collect();
     assert_eq!(named, [(1, local)], "{text}");
@@ -360,7 +388,8 @@ pub fn says_the_pair(
     let line = &text[text.find(&format!("m={kind}")).unwrap()..];
     let line = line[2..].find("m=").map_or(line, |end| &line[..end + 2]);
     let says = line.lines().find(|line| line.starts_with("a=remote-cand"));
-    let to = remote.map(|far| format!("a=remote-candidates:1 127.0.0.1 {}", port(far)));
+    let to = remote.map(|far| far.local_addr().unwrap());
+    let to = to.map(|far| format!("a=remote-candidates:1 {} {}", far.ip(), far.port()));
     assert_eq!(says, to.as_deref(), "{text}");
 }
 

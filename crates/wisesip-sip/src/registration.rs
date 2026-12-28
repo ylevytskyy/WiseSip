@@ -9,6 +9,7 @@ use crate::{
     digest::{
         Credentials, DigestChallenge, DigestError, authorize, authorize_ha1_raw, has_control_char,
     },
+    uri_host,
 };
 use bytes::Bytes;
 use std::time::{Duration, Instant};
@@ -160,7 +161,7 @@ impl Registration {
     }
 
     fn aor(&self) -> String {
-        format!("sip:{}@{}", self.cfg.user, self.cfg.domain)
+        format!("sip:{}@{}", self.cfg.user, uri_host(&self.cfg.domain))
     }
 
     fn begin(&mut self, expires: u32, unregistering: bool) -> Request {
@@ -187,7 +188,7 @@ impl Registration {
         h.push("Content-Length", "0");
         Request {
             method: Method::Register,
-            uri: Uri::new(format!("sip:{}", self.cfg.domain)),
+            uri: Uri::new(format!("sip:{}", uri_host(&self.cfg.domain))),
             headers: h,
             body: Bytes::new(),
         }

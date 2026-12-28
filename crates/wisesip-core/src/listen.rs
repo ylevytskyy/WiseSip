@@ -1,7 +1,9 @@
 //! Taking calls: stay registered, answer each incoming INVITE, one call at a time.
 
 use crate::call::{CallReport, EndReason, NO_STATUS, SILENT_BYE_WAIT, last_heard};
-use crate::client::{Account, Client, Ids, RegisterError, RegistrationHandle, sleep_until};
+use crate::client::{
+    Account, Client, FarPlace, Ids, RegisterError, RegistrationHandle, sleep_until,
+};
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_bye};
 use crate::gate::Ends;
@@ -1211,8 +1213,8 @@ impl Client {
             });
         }
         // The sockets, and the source and sink (checked once already when listening began).
-        let audio = self.bind_audio().await;
-        let video_sockets = self.bind_video(video).await;
+        let audio = self.bind_audio(contact.ip()).await;
+        let video_sockets = self.bind_video(video, contact.ip()).await;
         let source = live.map_or_else(
             || AudioSource::open(&options.audio_source),
             |live| Ok(live.source()),
@@ -1268,10 +1270,17 @@ impl Client {
             id,
         );
         let agreed_video = video_session.as_ref().zip(negotiated.video.as_ref());
+        let audio = &negotiated.audio;
+        let far = |ice, remote| Some(FarPlace { remote, ice });
         let gathering = together(
-            self.gather(&media, Patience::AUDIO, negotiated.audio.ice.is_some()),
+            self.gather(
+                &media,
+                Patience::AUDIO,
+                far(audio.ice.as_ref(), audio.remote),
+            ),
             agreed_video.and_then(|(session, video)| {
-                self.gather(session.sockets(), Patience::VIDEO, video.ice.is_some())
+                let far = far(video.ice.as_ref(), video.remote);
+                self.gather(session.sockets(), Patience::VIDEO, far)
             }),
         );
         let prepared = Box::new(Prepared {

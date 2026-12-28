@@ -87,8 +87,11 @@ def check(first, far, again, we_called, outside, forms):
             faults.append(f"it names {offer['at'][0]}")
         # The controlling side names the far end's address too. That is who called; but Asterisk takes the other role when
         # it starts ICE again, and one of the two then has to change.
-        remote = [f"1 {far['at'][0]} {far['at'][1]}"]
-        if offer["remote"] not in ([remote] if we_called else [[], remote] if number else [[]]):
+        # On a pair of IPv6 that is not the address of Asterisk's description, but one of its candidates.
+        remote = [[f"1 {far['at'][0]} {far['at'][1]}"]]
+        if ":" in outside and ":" not in far["at"][0]:
+            remote = [[f"1 {host} {port}"] for _, host, port in far["candidates"] if ":" in host]
+        if offer["remote"] not in (remote if we_called else [[], *remote] if number else [[]]):
             faults.append(f"remote-candidates {offer['remote']}, and Asterisk is at {remote}")
         wrong += faults
         forms["bad" if faults else "good"] += 1
@@ -104,6 +107,7 @@ def main():
         if "INVITE" in message.headers.get("cseq", "") and message.body:
             calls.setdefault(message.headers["call-id"], []).append(message)
     counts, forms = collections.Counter(), collections.Counter()
+    wanted = 0
     for call, said in calls.items():
         ours = [message for message in said if message.received]
         theirs = [message for message in said if not message.received]
@@ -115,6 +119,9 @@ def main():
                  if message.start.startswith("INVITE ") and ";tag=" in message.headers["to"]}
         # One that Asterisk wants with authentication comes twice, the second time under a number of its own.
         for n, (first, far) in enumerate(zip(described(ours[0], streams), described(theirs[0], streams))):
+            # Without IPv6 it cannot start with a client that names nothing else, and only answers that one's checks.
+            hosts = [host for _, host, _ in first["candidates"]]
+            wanted += 1 if ":" not in far["at"][0] and all(":" in host for host in hosts) else 2
             faulty = check(first, far, [offer[n] for offer in again.values()], we_called, outside, forms)
             wrong += [f"{call}, stream {n + 1}: {fault}" for fault in faulty]
     if counts[True] != made or counts[False] != taken:
@@ -137,8 +144,8 @@ def main():
                 wrong.append(f"ICE {event[1]} started again and was not completed before")
             running[event[1]] = when
     wrong += [f"ICE {name} was never completed" for name in running]
-    if starts < 2 * streams * len(calls):
-        wrong.append(f"only {starts} starts of ICE in {len(calls)} calls")
+    if starts < wanted:
+        wrong.append(f"only {starts} starts of ICE in {len(calls)} calls, not {wanted}")
     print(f"{forms['good']} of {sum(forms.values())} streams in re-INVITEs have the form and the first credentials; "
           f"{starts} starts of ICE at Asterisk, {starts - len(running)} completed, the slowest after {slowest:.1f} s")
     for line in wrong[:12]:

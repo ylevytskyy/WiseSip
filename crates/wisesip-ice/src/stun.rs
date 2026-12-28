@@ -36,6 +36,7 @@ pub mod attr {
     pub const XOR_MAPPED_ADDRESS: u16 = 0x0020;
     pub const PRIORITY: u16 = 0x0024;
     pub const USE_CANDIDATE: u16 = 0x0025;
+    pub const ADDITIONAL_ADDRESS_FAMILY: u16 = 0x8000;
     pub const SOFTWARE: u16 = 0x8022;
     pub const FINGERPRINT: u16 = 0x8028;
     pub const ICE_CONTROLLED: u16 = 0x8029;
@@ -211,7 +212,16 @@ impl<'a> Message<'a> {
 
     /// An address attribute in the form of XOR-MAPPED-ADDRESS (RFC 8489 section 14.2).
     pub fn xor_address(&self, kind: u16) -> Option<SocketAddr> {
-        let value = self.attribute(kind)?;
+        self.read_address(self.attribute(kind)?)
+    }
+
+    /// Every such attribute of this type, for the one that may be there twice (RFC 8656 section 7.3).
+    pub fn xor_addresses(&self, kind: u16) -> impl Iterator<Item = SocketAddr> {
+        let all = self.attributes().filter(move |(k, _)| *k == kind);
+        all.filter_map(|(_, value)| self.read_address(value))
+    }
+
+    fn read_address(&self, value: &[u8]) -> Option<SocketAddr> {
         let (head, address) = value.split_at_checked(4)?;
         let port = u16_at(head, 2) ^ u16_at(&COOKIE, 0);
         let mask = address_mask(self.transaction());

@@ -1,6 +1,7 @@
 //! ICE in a session description (RFC 8839): the credentials and candidates of one stream.
 
 use crate::crypto::attributes_for;
+use crate::negotiate::remote_of;
 use crate::session::{Attribute, Connection, Media, MediaKind, SessionDescription, address_type};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -194,14 +195,14 @@ enum FarIce {
     Usable(IceDescription),
 }
 
-/// Put `ours` on `media`, our line. RTCP has the port of RTP when `muxed`, one of its own when not;
-/// in an offer the far end chooses, and both ways are there.
-pub(crate) fn add(media: &mut Media, ours: &IceDescription, muxed: bool, offer: bool) {
+/// Put `ours` on `media`, our line. In an answer to a far end `at` this address, RTCP has the port of
+/// RTP when `muxed`, one of its own when not; in an offer the far end chooses, and both ways are there.
+fn add(media: &mut Media, ours: &IceDescription, muxed: bool, at: Option<IpAddr>, offer: bool) {
     let own_port = offer || !muxed;
     if (muxed || offer) && !crate::crypto::has_mux(media) {
         media.attributes.push(attribute("rtcp-mux", None));
     }
-    if own_port && let (Some(rtp), Some(rtcp)) = (named(ours, 1), named(ours, 2)) {
+    if own_port && let (Some(rtp), Some(rtcp)) = (named(ours, 1, at), named(ours, 2, at)) {
         media.attributes.push(rtcp_line(rtp, rtcp));
     }
     media.attributes.extend([
@@ -217,14 +218,35 @@ pub(crate) fn add(media: &mut Media, ours: &IceDescription, muxed: bool, offer: 
     );
 }
 
-/// The address of `component` that a far end without ICE goes by: the public one if we know it.
-pub(crate) fn named(ours: &IceDescription, component: u8) -> Option<SocketAddr> {
-    let of = |public: bool| {
-        ours.candidates
-            .iter()
-            .find(|c| c.component == component && (c.kind == IceKind::ServerReflexive) == public)
+/// Put `ours` on `media`, a line that we offer.
+pub(crate) fn offer(media: &mut Media, ours: &IceDescription) {
+    add(media, ours, true, None, true);
+}
+
+/// The address of `component` that a far end without ICE goes by: the public one if we know it. It is
+/// of the family that the far end has, if it is known to be `at` an address, and else of that of our
+/// first, or IPv4 when we have none of that: an address of IPv6 is no use to those who have only the
+/// other, and they are many. Without an address of our own of that family we name the relay's.
+pub(crate) fn named(
+    ours: &IceDescription,
+    component: u8,
+    at: Option<IpAddr>,
+) -> Option<SocketAddr> {
+    let all = || ours.candidates.iter().filter(|c| c.component == component);
+    let of = |kind: IceKind, ipv4: bool| {
+        let mut found = all().filter(|c| c.kind == kind && c.address.is_ipv4() == ipv4);
+        found.next().map(|c| c.address)
     };
-    of(true).or_else(|| of(false)).map(|c| c.address)
+    let own = |ipv4| of(IceKind::ServerReflexive, ipv4).or_else(|| of(IceKind::Host, ipv4));
+    let has_ipv4 = of(IceKind::Host, true).is_some();
+    let first = all().find(|c| c.kind == IceKind::Host);
+    let of_first = first.is_none_or(|c| c.address.is_ipv4());
+    let ipv4 = at.map_or(!has_ipv4 || of_first, |ip| ip.is_ipv4());
+    let relayed = || of(IceKind::Relayed, ipv4).filter(|_| of(IceKind::Host, ipv4).is_none());
+    relayed()
+        .or_else(|| own(ipv4))
+        .or_else(|| own(!ipv4))
+        .or_else(|| all().next().map(|c| c.address))
 }
 
 /// Where RTCP comes, for a line that names `rtp` (RFC 3605).
@@ -239,8 +261,8 @@ fn rtcp_line(rtp: SocketAddr, rtcp: SocketAddr) -> Attribute {
 
 /// Say on `media`, an answer to a far end without ICE, where RTCP comes, unless that is the port
 /// after RTP's: what it expects.
-fn add_rtcp(media: &mut Media, ours: &IceDescription) {
-    if let (Some(rtp), Some(rtcp)) = (named(ours, 1), named(ours, 2))
+fn add_rtcp(media: &mut Media, ours: &IceDescription, at: Option<IpAddr>) {
+    if let (Some(rtp), Some(rtcp)) = (named(ours, 1, at), named(ours, 2, at))
         && (rtcp.ip() != rtp.ip() || Some(rtcp.port()) != rtp.port().checked_add(1))
     {
         media.attributes.push(rtcp_line(rtp, rtcp));
@@ -280,13 +302,14 @@ pub(crate) fn answer(
     ours: &IceDescription,
 ) -> Option<IceDescription> {
     let muxed = crate::crypto::has_mux(media);
+    let at = remote_of(offer, media).ok().map(|remote| remote.ip());
     let theirs = of(offer, media, muxed);
     if let FarIce::Usable(theirs) = theirs {
-        add(line, ours, muxed, false);
+        add(line, ours, muxed, at, false);
         return Some(theirs);
     }
     if !crate::crypto::has_mux(line) {
-        add_rtcp(line, ours);
+        add_rtcp(line, ours, at);
     }
     if let FarIce::Rewritten = theirs {
         add_mismatch(line);

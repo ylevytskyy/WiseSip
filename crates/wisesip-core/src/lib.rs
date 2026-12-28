@@ -19,12 +19,14 @@ pub mod listen;
 pub mod live;
 mod lookup;
 pub mod media;
+mod network;
 pub mod pager;
 mod path;
 pub mod peer;
 pub mod phone;
 pub mod safety;
 pub mod secure;
+mod socket;
 pub mod srtp;
 pub mod state;
 pub mod stun;
@@ -55,6 +57,8 @@ pub use media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, DEFAULT_MEDIA_TIMEOUT,
     MediaEnd, MediaHandle, MediaSession,
 };
+#[doc(hidden)]
+pub use network::{Family, Network};
 pub use pager::{MessageAccepted, MessageError, default_message_types};
 pub use peer::normalise_peer;
 pub use phone::{AudioInput, Phone, PhoneConfig, PhoneHandle, PhoneMedia, VideoInput};

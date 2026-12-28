@@ -6,6 +6,7 @@ use crate::gather::{Act, Keeper, Kept, Out, Way};
 use crate::ice::{IcePair, Restart, Route, Turn, is_stun};
 use crate::line::Came;
 use crate::media::{FarEnd, Mark, rtcp_address};
+use crate::socket::{MediaSocket, Waiting};
 use std::{
     io,
     net::SocketAddr,
@@ -17,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::UdpSocket,
     sync::{mpsc, oneshot, watch},
     time::MissedTickBehavior,
 };
@@ -101,11 +101,10 @@ pub(crate) enum Next {
 pub(crate) struct Path {
     /// `audio` or `video`, for the log.
     pub(crate) stream: &'static str,
-    pub(crate) rtp: Arc<UdpSocket>,
-    /// The socket of `rtp` once more, to read what is there now. The runtime only knows what was
-    /// there when it looked last, and that is long ago when this process stood still since.
-    pub(crate) waiting: std::net::UdpSocket,
-    pub(crate) rtcp: Arc<UdpSocket>,
+    pub(crate) rtp: MediaSocket,
+    /// The sockets of `rtp` once more.
+    pub(crate) waiting: Waiting,
+    pub(crate) rtcp: MediaSocket,
     /// Has kept the relay, and the routers' mappings, until [`begin`](Self::begin).
     pub(crate) keeper: Option<Keeper>,
     pub(crate) kept: Kept,
@@ -185,7 +184,7 @@ impl Path {
         Some(routes.any(|route| route.knows(from)))
     }
 
-    fn socket(&self, component: u8) -> &UdpSocket {
+    fn socket(&self, component: u8) -> &MediaSocket {
         match component {
             1 => &self.rtp,
             _ => &self.rtcp,
@@ -351,7 +350,7 @@ impl Path {
 
     /// The next datagram that waits in the RTP socket now, though the runtime may not have seen it.
     pub(crate) fn next_waiting(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
-        self.waiting.recv_from(buf).ok()
+        self.waiting.read(buf)
     }
 
     /// Wait for what comes next. Nothing is lost when this is given up.
@@ -444,7 +443,7 @@ impl Path {
             && let Some(role) = self.role
         {
             let Restart { ours, theirs } = *restart;
-            match Route::new(&ours, role, &theirs) {
+            match Route::new(&ours, role, &theirs, self.rtp.nat64().is_some()) {
                 Ok(new) => {
                     let old = self.route.replace(new);
                     // One that has no pair yet is no better than the new one.
@@ -473,14 +472,18 @@ impl Path {
         };
         // Made and encrypted once: a packet that has to wait for the socket goes out as it is.
         let (mut make, mut made) = (Some(make), None);
-        while self.rtp.writable().await.is_ok() {
+        let mut next = (!way.relayed).then_some(way.to);
+        while self.rtp.writable(next).await.is_ok() {
             // Nothing may wait inside the gate.
             let sent = gate.pass(|| {
                 if let Some(make) = make.take() {
                     made = make().and_then(|packet| self.kept.frame(1, way, packet));
                 }
                 match &made {
-                    Some(Out::Datagram(to, packet)) => self.rtp.try_send_to(packet, *to),
+                    Some(Out::Datagram(to, packet)) => {
+                        next = Some(*to);
+                        self.rtp.try_send_to(packet, *to)
+                    }
                     Some(Out::Taken) => Ok(0),
                     None => Err(io::Error::other("no keys for the packet, or no way")),
                 }
@@ -743,6 +746,7 @@ impl Driven {
 mod tests {
     use super::*;
     use crate::media::MediaSession;
+    use tokio::net::UdpSocket;
 
     /// A re-INVITE is told how many packets had gone out before it, and a closed gate or a stopped
     /// stream lets none out.

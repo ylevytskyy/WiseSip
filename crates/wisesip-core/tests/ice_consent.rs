@@ -72,12 +72,20 @@ fn telling() -> (mpsc::UnboundedSender<CallProgress>, Told) {
 /// A call to `far`, which talks on for 100 s whatever becomes of the call. How long the call lasted,
 /// and when our last packet of media came to the far end, both after the answer.
 async fn call(far: &Far, options: CallOptions) -> (CallReport, Told, Duration, Duration) {
+    call_on(Way::Ipv4, far, options).await
+}
+
+async fn call_on(
+    way: Way,
+    far: &Far,
+    options: CallOptions,
+) -> (CallReport, Told, Duration, Duration) {
     let dtls = far.shake.is_some();
     let lines = match dtls {
         true => far.dtls_lines("farend"),
         false => far.lines("farend", true),
     };
-    let server = server_that(Some(taking(lines)), None).await;
+    let server = server_on(way, Some(taking(lines)), None).await;
     let client = match dtls {
         true => {
             let required = MediaEncryption::Required;
@@ -112,11 +120,25 @@ fn between(what: Duration, from: u64, to: u64) {
 /// 4 s at the latest, and may have come as early as with the first pair.
 #[tokio::test]
 async fn without_consent_the_app_is_told_and_the_media_stops_and_the_call_ends() {
+    without_consent(Way::Ipv4).await;
+}
+
+#[tokio::test]
+async fn so_it_is_on_ipv6() {
+    without_consent(Way::Ipv6).await;
+}
+
+#[tokio::test]
+async fn so_it_is_through_a_nat64() {
+    without_consent(Way::Nat64).await;
+}
+
+async fn without_consent(way: Way) {
     let far = Far {
         deaf: Duration::from_secs(4)..LONG,
-        ..Far::new(true).await
+        ..Far::on(way, true).await
     };
-    let (report, told, lasted, last) = call(&far, options(None)).await;
+    let (report, told, lasted, last) = call_on(way, &far, options(None)).await;
     assert_eq!(report.reason, EndReason::MediaTimeout, "{report:?}");
     assert!(report.stats.received > 1000, "it is heard: {report:?}");
     between(last, 29, 35);

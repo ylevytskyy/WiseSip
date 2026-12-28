@@ -27,6 +27,7 @@ fn run(data: &[u8]) {
             TransactionId(id)
         }),
         timing: Timing::default(),
+        both: true,
     };
     let key = long_term_key("u", REALM, "p");
     let peers: [SocketAddr; 3] = [
@@ -68,6 +69,11 @@ fn run(data: &[u8]) {
                     let lifetime = u32::from(*how) * 16;
                     let mut said = Builder::new(class, asked.method(), asked.transaction());
                     if yes {
+                        // Of the other family too, or of the same one twice.
+                        if how % 4 != 0 {
+                            let second = peers[usize::from(how % 4 - 1)];
+                            said = said.xor_address(attr::XOR_RELAYED_ADDRESS, second);
+                        }
                         said = said
                             .xor_address(
                                 attr::XOR_RELAYED_ADDRESS,

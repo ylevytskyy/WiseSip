@@ -1,6 +1,7 @@
 //! The far end of an end-to-end chat: a peer's normalised SIP address.
 
 use crate::e2e::E2eError;
+use wisesip_sip::uri_host;
 
 /// The longest target or address accepted.
 const TARGET_MAX: usize = 256;
@@ -32,7 +33,7 @@ pub fn normalise_peer(target: &str, domain: &str) -> Result<String, E2eError> {
         None => match strip_scheme(addr) {
             // "sip:host" names no user; a bare user has no scheme.
             (true, _) => return Err(E2eError::InvalidPeer),
-            (false, user) => (user, domain),
+            (false, user) => (user, &uri_host(domain)[..]),
         },
     };
     let host = host_of(host).ok_or(E2eError::InvalidPeer)?;
@@ -129,6 +130,11 @@ mod tests {
         assert_eq!(
             normalise_peer("Alice", "PBX.Example").as_deref(),
             Ok("Alice@pbx.example")
+        );
+        // An address of IPv6 is written without its brackets there.
+        assert_eq!(
+            normalise_peer("7", "2001:DB8::1").as_deref(),
+            Ok("7@[2001:db8::1]")
         );
     }
 

@@ -40,6 +40,7 @@ fn config() -> TurnConfig {
             TransactionId([last; 12])
         }),
         timing: Timing::default(),
+        both: true,
     }
 }
 
@@ -137,12 +138,154 @@ fn lasting(seconds: u32, now: Instant) -> Turn {
     turn.receive(&refusal(&first, 401, "n1"), now);
     let second = one(&mut turn, now);
     turn.receive(&allocated(&second, seconds), now);
-    let (relayed, mapped) = (relayed(), mapped());
-    assert_eq!(
-        turn.state(),
-        &TurnState::Allocated(Allocation { relayed, mapped })
-    );
+    assert_eq!(turn.state(), &TurnState::Allocated(only_ipv4()));
     turn
+}
+
+fn only_ipv4() -> Allocation {
+    Allocation {
+        relayed: relayed(),
+        other: None,
+        mapped: mapped(),
+    }
+}
+
+fn relayed_v6() -> SocketAddr {
+    "[2001:db8:1::1]:50001".parse().unwrap()
+}
+
+fn peer_v6() -> SocketAddr {
+    "[2001:db8:2::7]:9000".parse().unwrap()
+}
+
+/// The Allocate request that comes after the first 401.
+fn asked(turn: &mut Turn, now: Instant) -> Vec<u8> {
+    let first = one(turn, now);
+    assert!(is(&first, ALLOCATE) && wants_both(&first));
+    turn.receive(&refusal(&first, 401, "n1"), now);
+    one(turn, now)
+}
+
+/// Whether it asks for an address of IPv6 beside that of IPv4 (RFC 8656 section 18.11).
+fn wants_both(request: &[u8]) -> bool {
+    let message = Message::parse(request).unwrap();
+    match message.attribute(0x8000) {
+        Some(value) => {
+            assert_eq!(value, [2, 0, 0, 0]);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The answer to an Allocate, with these relayed addresses in this order.
+fn given(request: &[u8], relayed: &[SocketAddr]) -> Vec<u8> {
+    granted(request, |yes| {
+        let each = relayed.iter();
+        each.fold(yes, |yes, at| {
+            yes.xor_address(attr::XOR_RELAYED_ADDRESS, *at)
+        })
+        .xor_address(attr::XOR_MAPPED_ADDRESS, mapped())
+        .attribute(attr::LIFETIME, &600u32.to_be_bytes())
+    })
+}
+
+#[test]
+fn turn_gets_an_address_of_each_family() {
+    for order in [[relayed(), relayed_v6()], [relayed_v6(), relayed()]] {
+        let now = Instant::now();
+        let mut turn = Turn::new(config(), now);
+        let request = asked(&mut turn, now);
+        assert!(wants_both(&request) && signed(&request, "n1"));
+        turn.receive(&given(&request, &order), now);
+        let both = Allocation {
+            other: Some(relayed_v6()),
+            ..only_ipv4()
+        };
+        assert_eq!(turn.state(), &TurnState::Allocated(both));
+        for peer in [peer(), peer_v6()] {
+            turn.send(peer, b"hello", now);
+            let permit = one(&mut turn, now);
+            assert!(is(&permit, CREATE_PERMISSION));
+            turn.receive(&yes(&permit), now);
+            assert_eq!(indicated(&one(&mut turn, now)), (peer, b"hello".to_vec()));
+        }
+    }
+}
+
+#[test]
+fn turn_goes_on_with_the_one_address_that_a_server_gives() {
+    let nowhere: SocketAddr = "[::]:0".parse().unwrap();
+    for given_ones in [
+        vec![relayed()],
+        vec![relayed(), nowhere],
+        vec![nowhere, relayed()],
+    ] {
+        let now = Instant::now();
+        let mut turn = Turn::new(config(), now);
+        let request = asked(&mut turn, now);
+        turn.receive(&given(&request, &given_ones), now);
+        assert_eq!(turn.state(), &TurnState::Allocated(only_ipv4()));
+        turn.permit(peer_v6().ip(), now);
+        assert_eq!(sent(&mut turn, now).len(), 0, "no permission for IPv6");
+    }
+}
+
+#[test]
+fn turn_asks_for_one_address_when_the_server_refuses_to_give_both() {
+    for code in [400, 420, 440, 508] {
+        let now = Instant::now();
+        let mut turn = Turn::new(config(), now);
+        let request = asked(&mut turn, now);
+        turn.receive(&refusal(&request, code, "n1"), now);
+        let request = one(&mut turn, now);
+        assert!(is(&request, ALLOCATE) && signed(&request, "n1"));
+        assert!(!wants_both(&request), "after a {code}");
+        turn.receive(&refusal(&request, 438, "n2"), now);
+        let request = one(&mut turn, now);
+        assert!(!wants_both(&request) && signed(&request, "n2"));
+        turn.receive(&allocated(&request, 600), now);
+        assert_eq!(turn.state(), &TurnState::Allocated(only_ipv4()));
+    }
+}
+
+#[test]
+fn turn_asks_for_ipv6_only_if_it_is_to() {
+    let now = Instant::now();
+    let config = TurnConfig {
+        both: false,
+        ..config()
+    };
+    let mut turn = Turn::new(config, now);
+    let first = one(&mut turn, now);
+    turn.receive(&refusal(&first, 401, "n1"), now);
+    let second = one(&mut turn, now);
+    assert!(!wants_both(&first) && !wants_both(&second));
+}
+
+#[test]
+fn turn_asks_no_third_time_when_the_server_has_nothing_to_give() {
+    // Nothing would change with only one address: the server is full, or does not want us.
+    for (code, more) in [(486, 0), (403, 0), (508, 1)] {
+        let now = Instant::now();
+        let mut turn = Turn::new(config(), now);
+        let request = asked(&mut turn, now);
+        turn.receive(&refusal(&request, code, "n1"), now);
+        for _ in 0..more {
+            let request = one(&mut turn, now);
+            turn.receive(&refusal(&request, code, "n1"), now);
+        }
+        assert_eq!(
+            sent(&mut turn, now + 60 * SECOND).len(),
+            0,
+            "after a {code}"
+        );
+        let state = turn.state();
+        assert!(
+            matches!(state, TurnState::Failed(TurnError::Refused { code: c, .. }) if *c == code),
+            "{state:?}"
+        );
+    }
 }
 
 fn yes(request: &[u8]) -> Vec<u8> {

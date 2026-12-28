@@ -7,7 +7,9 @@ use crate::gather::{Keeper, Kept};
 use crate::ice::{IcePair, IceStream, Route, Turn};
 use crate::line::Came;
 use crate::live::{AudioFeed, AudioTap, tap_of_call, tap_received};
+use crate::network::Family;
 use crate::path::{Change, Health, Next, Path, Standing};
+use crate::socket::{MediaSocket, Waiting};
 use crate::srtp::{Arrived, Protection, Srtp, SrtpProvider, StreamKeys};
 use crate::state::CallId;
 use crate::video::VideoHandle;
@@ -23,7 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::UdpSocket,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
@@ -34,7 +35,7 @@ use wisesip_audio::{
     wav,
 };
 use wisesip_ice::Role;
-use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, IceDescription, Negotiated};
+use wisesip_sdp::{AgreedKeys, AudioFormat, Direction, IceDescription, IceKind, Negotiated};
 
 /// The only sample rate there is before other codecs arrive.
 const SAMPLE_RATE: u32 = 8000;
@@ -45,8 +46,6 @@ const READS_PER_TICK: usize = 32;
 const TONE_AMPLITUDE: i16 = 8000;
 /// How long a call may go without one RTP or RTCP packet from the far end before it is ended.
 pub const DEFAULT_MEDIA_TIMEOUT: Duration = Duration::from_secs(30);
-/// How many times to look for an even port with a free port above it.
-const BIND_ATTEMPTS: usize = 32;
 
 /// Where the audio we send comes from, as given on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,11 +395,9 @@ pub(crate) fn first_sequence(random: u64) -> u16 {
 /// The sockets of one call's audio, bound before the offer or answer names their port.
 #[derive(Debug)]
 pub struct MediaSession {
-    rtp: Arc<UdpSocket>,
-    /// The socket of `rtp` once more, to read what is there now. The runtime only knows what was
-    /// there when it looked last, and that is long ago when this process stood still since.
-    waiting: std::net::UdpSocket,
-    rtcp: Arc<UdpSocket>,
+    rtp: MediaSocket,
+    waiting: Waiting,
+    rtcp: MediaSocket,
     srtp: Option<Srtp>,
     /// Our side of ICE, if we offered or answered with one.
     ice: Option<(IceDescription, Role)>,
@@ -413,32 +410,35 @@ pub struct MediaSession {
 impl MediaSession {
     /// Bind an even port for RTP and the next one for RTCP (RFC 3550 section 11) on `local`.
     pub async fn bind(local: IpAddr) -> io::Result<MediaSession> {
-        let mut last = io::Error::other("no free RTP port pair");
-        for _ in 0..BIND_ATTEMPTS {
-            let rtp = std::net::UdpSocket::bind(SocketAddr::new(local, 0))?;
-            let port = rtp.local_addr()?.port();
-            if port % 2 != 0 || port == u16::MAX {
-                continue;
-            }
-            let waiting = rtp.try_clone()?;
-            rtp.set_nonblocking(true)?;
-            waiting.set_nonblocking(true)?;
-            match UdpSocket::bind(SocketAddr::new(local, port + 1)).await {
-                Ok(rtcp) => {
-                    return Ok(MediaSession {
-                        rtp: Arc::new(UdpSocket::from_std(rtp)?),
-                        waiting,
-                        rtcp: Arc::new(rtcp),
-                        srtp: None,
-                        ice: None,
-                        keeper: None,
-                        relay_only: false,
-                    });
-                }
-                Err(e) => last = e,
-            }
+        let ([rtp, rtcp], waiting) = MediaSocket::bind(local)?;
+        Ok(MediaSession {
+            rtp,
+            waiting,
+            rtcp,
+            srtp: None,
+            ice: None,
+            keeper: None,
+            relay_only: false,
+        })
+    }
+
+    /// Have two ports on `address` as well, for ICE: our address of the other family. Without them
+    /// the call goes on with one family.
+    pub(crate) fn beside(self, address: Option<IpAddr>) -> MediaSession {
+        let Some(address) = address else {
+            return self;
+        };
+        let (mut ports, mut waiting) = ([self.rtp, self.rtcp], self.waiting);
+        if let Err(e) = MediaSocket::join(&mut ports, &mut waiting, address) {
+            tracing::info!("no ports on {address} for the media: {e}");
         }
-        Err(last)
+        let [rtp, rtcp] = ports;
+        MediaSession {
+            rtp,
+            waiting,
+            rtcp,
+            ..self
+        }
     }
 
     /// Encrypt with `provider` when keys are agreed. Without it such a session sends nothing.
@@ -461,7 +461,7 @@ impl MediaSession {
     }
 
     /// The sockets of RTP and of RTCP, to ask for their public addresses before the media starts.
-    pub(crate) fn sockets(&self) -> [Arc<UdpSocket>; 2] {
+    pub(crate) fn sockets(&self) -> [MediaSocket; 2] {
         [self.rtp.clone(), self.rtcp.clone()]
     }
 
@@ -494,7 +494,7 @@ impl MediaSession {
         let answered = matches!(self.ice, Some((_, Role::Controlled)));
         let route = self.ice.as_ref().zip(theirs);
         let route = route.and_then(|((ours, role), far)| {
-            Route::new(ours, *role, far)
+            Route::new(ours, *role, far, self.rtp.nat64().is_some())
                 .inspect_err(|e| tracing::warn!("no ICE for {stream}: {e}"))
                 .ok()
         });
@@ -502,6 +502,18 @@ impl MediaSession {
             let remote = far.remote;
             tracing::info!("{stream} goes without ICE: the far end's is at {remote}");
         }
+        // Where the description names the relay because we have nothing of the far end's family, the
+        // media has to take it too.
+        let family = Family::of(far.remote.ip());
+        let relayed = |(ours, _): &(IceDescription, Role)| {
+            let mut relays = ours
+                .candidates
+                .iter()
+                .filter(|c| c.kind == IceKind::Relayed);
+            relays.any(|c| Family::of(c.address.ip()) == family)
+        };
+        let needs_relay = !self.rtp.has(family);
+        let has_relay = self.ice.as_ref().is_some_and(relayed);
         let (standing, stands) = watch::channel(Standing::default());
         let path = Path {
             stream,
@@ -517,7 +529,7 @@ impl MediaSession {
             removed: false,
             role: None,
             described: None,
-            through_relay: self.relay_only,
+            through_relay: self.relay_only || (needs_relay && has_relay),
             relay_only: self.relay_only,
             strays: Arc::default(),
             standing,
@@ -529,25 +541,31 @@ impl MediaSession {
 
     /// The RTP port, for the session description.
     pub fn local_port(&self) -> u16 {
-        self.rtp.local_addr().map_or(0, |a| a.port())
+        self.rtp.port()
     }
 
-    /// The ports of RTP and of RTCP.
-    pub(crate) fn local_ports(&self) -> (u16, u16) {
-        let rtcp = self.rtcp.local_addr().map_or(0, |a| a.port());
-        (self.local_port(), rtcp)
+    /// Where RTP and RTCP come, in SIP's family, where we have `address`, and then in the other one.
+    pub(crate) fn hosts(&self, address: IpAddr) -> Vec<[SocketAddr; 2]> {
+        let ports = [&self.rtp, &self.rtcp];
+        let first = ports.map(|port| SocketAddr::new(address, port.port()));
+        let second = self.rtp.beside().zip(self.rtcp.beside());
+        let second = second.map(|(rtp, rtcp)| [rtp, rtcp]);
+        std::iter::once(first).chain(second).collect()
+    }
+
+    /// Whether the phone has an address of this `family` of its own for the stream.
+    pub(crate) fn has(&self, family: Family) -> bool {
+        self.rtp.has(family)
+    }
+
+    /// Whether the phone can only get to IPv4 through the network's NAT64.
+    pub(crate) fn lacks_ipv4(&self) -> bool {
+        self.rtp.lacks_ipv4()
     }
 
     /// The two sockets as blocking-free std sockets (RTP, RTCP), for a thread of their own.
     pub(crate) fn into_std(self) -> io::Result<(std::net::UdpSocket, std::net::UdpSocket)> {
-        let own = |socket| {
-            Arc::into_inner(socket).ok_or_else(|| io::Error::other("the socket is still in use"))
-        };
-        let rtp = own(self.rtp)?.into_std()?;
-        let rtcp = own(self.rtcp)?.into_std()?;
-        rtp.set_nonblocking(true)?;
-        rtcp.set_nonblocking(true)?;
-        Ok((rtp, rtcp))
+        Ok((self.rtp.into_std()?, self.rtcp.into_std()?))
     }
 
     /// [`start`](Self::start) of the media of a call: nothing that a live source was given
@@ -1173,7 +1191,10 @@ impl Run {
 mod tests {
     use super::*;
     use crate::live::{tapped_at, tapped_call};
-    use std::sync::Mutex;
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        sync::Mutex,
+    };
 
     /// A call of which nothing goes out ends, though it is held, or hears something.
     #[test]
@@ -1281,23 +1302,48 @@ mod tests {
 
     #[tokio::test]
     async fn what_waits_is_read_before_the_runtime_has_seen_it() {
-        let session = MediaSession::bind("127.0.0.1".parse().unwrap());
-        let session = session.await.unwrap();
-        let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        far.send_to(b"now", ("127.0.0.1", session.local_port()))
-            .unwrap();
+        let addresses: [IpAddr; 2] = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+        let session = MediaSession::bind(addresses[0]).await.unwrap();
+        let session = session.beside(Some(addresses[1]));
+        let hosts = session.hosts(addresses[0]);
+        let far = addresses.map(|at| std::net::UdpSocket::bind((at, 0)).unwrap());
+        let far_at = far.each_ref().map(|far| far.local_addr().unwrap());
         let to = FarEnd {
-            remote: far.local_addr().unwrap(),
+            remote: far_at[0],
             rtcp_mux: false,
             ice: false,
         };
         let (path, _standing) = session.into_path("audio", to, None);
-        // It may be on its way for a moment. Without an `await` the runtime does not look.
+        for ((far, at), [rtp, _]) in far.iter().zip(far_at).zip(hosts) {
+            far.send_to(b"now", rtp).unwrap();
+            // It may be on its way for a moment. Without an `await` the runtime does not look.
+            let read = (0..1000).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                path.next_waiting(&mut [0; 8])
+            });
+            assert_eq!(read, Some((3, at)));
+        }
+
+        // Behind a NAT64 it is from the address that everybody else knows. The system has one of its
+        // own for sockets of IPv6 that take IPv4 too.
+        let session = MediaSession::bind(Ipv6Addr::UNSPECIFIED.into())
+            .await
+            .unwrap();
+        let known = vec!["::ffff:192.0.0.170".parse().unwrap()];
+        let network = crate::Network {
+            ipv4_only: Some((Duration::ZERO, known)),
+            ..Default::default()
+        };
+        let nat64 = network.nat64(Duration::from_secs(1)).await;
+        session.rtp.translate(nat64.unwrap());
+        let port = session.local_port();
+        let (path, _standing) = session.into_path("audio", to, None);
+        far[0].send_to(b"now", (addresses[0], port)).unwrap();
         let read = (0..1000).find_map(|_| {
             std::thread::sleep(Duration::from_millis(1));
             path.next_waiting(&mut [0; 8])
         });
-        assert_eq!(read, Some((3, far.local_addr().unwrap())));
+        assert_eq!(read, Some((3, far_at[0])));
     }
 
     #[tokio::test]

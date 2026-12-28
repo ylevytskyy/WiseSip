@@ -4,7 +4,7 @@
 
 mod scripted;
 
-use scripted::far::{Far, Heard, PASSWORD, ice_in, says_the_pair};
+use scripted::far::{Far, Heard, PASSWORD, ice_in, says_the_pair, says_the_pair_of};
 use scripted::log::Log;
 use scripted::*;
 use std::{
@@ -125,11 +125,12 @@ async fn answered<T>(
         &mut mpsc::UnboundedReceiver<ListenProgress>,
     ) -> T,
 ) -> T {
-    answered_by(listen_options(), lines, script).await
+    answered_by(Way::Ipv4, listen_options(), lines, script).await
 }
 
 /// The far end takes whatever the listener offers later with `lines` too.
 async fn answered_by<T>(
+    way: Way,
     options: wisesip_core::ListenOptions,
     lines: &[String],
     script: impl AsyncFnOnce(
@@ -139,11 +140,8 @@ async fn answered_by<T>(
     ) -> T,
 ) -> T {
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let server = server_that(
-        Some(taking(lines.iter().map(ToString::to_string).collect())),
-        Some(&lines),
-    )
-    .await;
+    let taking = taking(lines.iter().map(ToString::to_string).collect());
+    let server = server_on(way, Some(taking), Some(&lines)).await;
     let client = server
         .client_with(MediaEncryption::Off)
         .await
@@ -286,6 +284,7 @@ async fn our_hold_of_a_call_we_took_keeps_the_pair() {
         ..listen_options()
     };
     answered_by(
+        Way::Ipv4,
         options,
         &far.lines("farend", true),
         async |server, ok, _| {
@@ -349,11 +348,30 @@ async fn without_the_setting_there_is_no_ice() {
 
 #[tokio::test]
 async fn a_call_we_take_follows_the_pair_through_reoffers_and_a_new_start_of_ice() {
+    follows_the_pair(Way::Ipv4).await;
+}
+
+#[tokio::test]
+async fn so_does_one_on_ipv6() {
+    follows_the_pair(Way::Ipv6).await;
+}
+
+#[tokio::test]
+async fn so_does_one_through_a_nat64() {
+    follows_the_pair(Way::Nat64).await;
+}
+
+async fn follows_the_pair(way: Way) {
     let (log, _logging) = Log::start();
-    let far = Far::new(true).await;
+    let far = Far::on(way, true).await;
     let lines = far.lines("farend", true);
-    answered(&lines, async |server, ok, steps| {
+    answered_by(way, listen_options(), &lines, async |server, ok, steps| {
         let client = ice_in(&ok.body);
+        let ours = match way {
+            Way::Ipv6 => client.candidates[1].address,
+            // As the far end sees it.
+            _ => (way.works(), client.candidates[0].address.port()).into(),
+        };
         let second = Duration::from_secs(1);
         let heard = far
             .talk(Role::Controlling, client.clone(), None, second)
@@ -363,7 +381,7 @@ async fn a_call_we_take_follows_the_pair_through_reoffers_and_a_new_start_of_ice
 
         // The same credentials: a refresh, or a hold.
         let answer = offer_again(server, &ok, 2, &lines).await;
-        says_the_pair(answer.as_bytes(), "audio", &client, None);
+        says_the_pair_of(ours, answer.as_bytes(), "audio", &client, None);
         let (heard, _) = next_media(&far.rtp).await;
         assert_eq!(heard, 0, "RTP goes on to the pair");
         assert_eq!(at_the_silent(&server.media).1, 0);
@@ -372,7 +390,7 @@ async fn a_call_we_take_follows_the_pair_through_reoffers_and_a_new_start_of_ice
         // until there is a new one.
         let moved = Far {
             ufrag: "another",
-            ..Far::new(true).await
+            ..Far::on(way, true).await
         };
         let new_lines = moved.lines("another", true);
         let answer = offer_again(server, &ok, 3, &new_lines).await;
@@ -392,7 +410,7 @@ async fn a_call_we_take_follows_the_pair_through_reoffers_and_a_new_start_of_ice
         assert_eq!(at_the_silent(&far.rtp).1, 0, "and to no other");
         assert_eq!(at_the_silent(&server.media).1, 0);
         let answer = offer_again(server, &ok, 4, &new_lines).await;
-        says_the_pair(answer.as_bytes(), "audio", &anew, None);
+        says_the_pair_of(ours, answer.as_bytes(), "audio", &anew, None);
 
         let (mut pairs, mut told) = (Vec::new(), log.text());
         while let Ok(step) = steps.try_recv() {

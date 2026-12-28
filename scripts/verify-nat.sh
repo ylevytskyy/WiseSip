@@ -30,6 +30,14 @@
 #     path-cut         calls that nobody holds, that we hold and that the far end holds go on after a break of 2 s. When the path
 #                      is gone for good, each end is told once, sends no media after 30 s and ends its call by itself. A
 #                      call begun then is told that ICE found no way
+#     dual-cut-v4      a call to Asterisk, both with an address of each family, where media over IPv4 gets nowhere; SIP goes over it
+#     dual-cut-v6      the same with IPv6
+#     v6only-relay     a client without any IPv4 address calls the IPv4-only Asterisk through the TURN server, an extension
+#                      with ICE and one without; the network translates SIP to the PBX and nothing else
+#     v6only-nat64     the same in a network with NAT64, without a STUN or TURN server. Then a video call with DTLS keys, which
+#                      goes on after 35 s on hold
+#     relay-v6         a client with IPv4 only calls Asterisk, whose media works over IPv6 only: through the TURN server, from its
+#                      IPv6 address. Then through one that refuses to give an address of each family, with `--ice relay`
 #
 # Exit 0: all passed. 1: one failed. 2: a check could not run. Logs and captures: .logs/nat/<stage>/.
 # WISESIP_NAT_CLI: a Linux CLI to test instead of building one, as a path under the repository.
@@ -39,11 +47,12 @@ source scripts/lib/linux-cli.sh
 source scripts/lib/nat-rig.sh
 source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
+source scripts/lib/families-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -54,11 +63,12 @@ fail() { echo "FAIL $STAGE: $*"; exit 1; }
 docker info >/dev/null 2>&1 || setup_error "Docker is not running"
 RIG=""
 cleanup() {
-  [[ "$RIG" != ice && "$RIG" != routers ]] || docker logs "$NAT-pbx" >"$LOGS/asterisk.log" 2>&1 || true
-  [[ "$RIG" != routers ]] || docker logs "$NAT-server" >"$LOGS/coturn.log" 2>&1 || true
+  [[ -z "$RIG" || "$RIG" == nat ]] || docker logs "$NAT-pbx" >"$LOGS/asterisk.log" 2>&1 || true
+  [[ "$RIG" != routers && "$RIG" != six && "$RIG" != four ]] || docker logs "$NAT-server" >"$LOGS/coturn.log" 2>&1 || true
   nat_rig_down
   ice_rig_down
   routers_rig_down
+  families_rig_down
 }
 trap cleanup EXIT
 if [[ -n "${WISESIP_NAT_CLI:-}" ]]; then
@@ -67,7 +77,7 @@ else
   build_linux_cli >"$LOGS/build.log" 2>&1 || setup_error "the Linux build failed: $(tail -n 1 "$LOGS/build.log")"
 fi
 
-rig() {  # nat|ice|routers: have that one up, and no other
+rig() {  # nat|ice|routers|dual|six|four: have that one up, and no other
   [[ "$RIG" != "$1" ]] || return 0
   cleanup
   RIG="$1"
@@ -147,7 +157,7 @@ call() {
 call_check() {  # <mode> <target> <hz>
   local share line verdict=0 out="$LOG_DIR/$2.out"
   line="$(grep '^ICE ' "$out" || true)"
-  python3 -I scripts/ice-capture-check.py "$1" "$LOG_DIR/$2.pcap" "$CLIENT_IP" "$line" >"$LOG_DIR/$2-check.txt" || verdict=$?
+  python3 -I scripts/ice-capture-check.py "$1" "$LOG_DIR/$2.pcap" "$CLIENT_IP" "$line" ${NAT64:-} >"$LOG_DIR/$2-check.txt" || verdict=$?
   (( verdict != 2 )) || setup_error "$(cat "$LOG_DIR/$2-check.txt")"
   (( verdict == 0 )) || fail "$(cat "$LOG_DIR/$2-check.txt")"
   share="$(python3 -I scripts/lib/tone-share.py "$LOG_DIR/$2.wav" "$3")" || fail "the sound of $2: $share"
@@ -317,9 +327,10 @@ relayed_call() {
 
 # The TURN server says that all it had been asked for was given back, by the clients themselves.
 relay_released() {
-  local made back ticks=0 log="$LOG_DIR/coturn.log"
+  local made back ticks=0 from="${2:-server}" log
+  log="$LOG_DIR/coturn-$from.log"
   while :; do
-    docker logs "$NAT-server" 2>&1 | tail -n +"$(( $1 + 1 ))" >"$log"
+    docker logs "$NAT-$from" 2>&1 | tail -n +"$(( $1 + 1 ))" >"$log"
     made="$(grep -c 'allocation new, ' "$log" || true)"
     back="$(grep -cE 'allocation refreshed, .* lifetime=0[ ,]' "$log" || true)"
     (( made == 0 || back < made )) || break
@@ -592,25 +603,25 @@ stage_holds() {  # <none|dtls>
   done
   echo "  sound both ways after the hold in ${#delays[@]} of 20 calls, back after $(printf '%s\n' ${delays[@]+"${delays[@]}"} | sort -n | sed -n '1p;$p' | paste -sd- -) s"
   router_check_pbx asterisk.log 10 10 "$ROUTER_OUT" || ok=1
-  long_hold "$1" "$(( base + 1 ))" "${where[@]}" || ok=1
+  long_hold "$1" "$(( base + 1 ))" 90 --stun "$SERVER_IP" "${where[@]}" || ok=1
   (( ok == 0 )) || fail "not every call went on as it should after the hold"
 }
 
-long_hold() {  # <none|dtls> <user> <where>...
-  local kind="$1" user="$2" out="$LOG_DIR/long.out" name="$LOG_DIR/long" delay pictures video=() before ok=0
-  shift 2
+long_hold() {  # <none|dtls> <user> <seconds on hold> <where>...
+  local kind="$1" user="$2" on_hold="$3" out="$LOG_DIR/long.out" name="$LOG_DIR/long" delay pictures video=() before ok=0
+  shift 3
   before="$(pbx_lines)"
   [[ "$kind" == none ]] || video=(--video-source camera)
-  stamped client long call 9001 --duration 103 --user "$user" --password "test$user" "$@" --ice on --stun "$SERVER_IP" \
-    --hold-at 3 --hold-for 90 --audio-source tone:440 --audio-sink "file:/work/$name.wav" ${video[@]+"${video[@]}"} || true
+  stamped client long call 9001 --duration "$(( on_hold + 13 ))" --user "$user" --password "test$user" "$@" --ice on \
+    --hold-at 3 --hold-for "$on_hold" --audio-source tone:440 --audio-sink "file:/work/$name.wav" ${video[@]+"${video[@]}"} || true
   if delay="$(python3 -I scripts/lib/tone-back.py "$name.wav" 440 "$out" 2>&1)"; then
-    echo "  after 90 s on hold the sound is back in $delay s"
+    echo "  after $on_hold s on hold the sound is back in $delay s"
   else
-    echo "  after 90 s on hold: ${delay//$'\n'/, }"
+    echo "  after $on_hold s on hold: ${delay//$'\n'/, }"
     ok=1
   fi
   if grep -E ' ICE (interrupted|failed|restored)' "$out" || ! grep -q ' ENDED .*reason=local-bye' "$out"; then
-    echo "  the call on hold for 90 s did not simply go on"
+    echo "  the call on hold for $on_hold s did not simply go on"
     ok=1
   fi
   if [[ "$kind" != none ]]; then
@@ -619,7 +630,7 @@ long_hold() {  # <none|dtls> <user> <where>...
     (( ${pictures:-0} >= 50 )) || ok=1
   fi
   docker logs -t "$NAT-pbx" 2>&1 | tail -n +"$(( before + 1 ))" >"$LOG_DIR/long-asterisk.log"
-  router_check_pbx long-asterisk.log 1 0 "$ROUTER_OUT" "$(( 1 + ${#video[@]} / 2 ))" || ok=1
+  router_check_pbx long-asterisk.log 1 0 "${SEEN_AT:-$ROUTER_OUT}" "$(( 1 + ${#video[@]} / 2 ))" || ok=1
   return "$ok"
 }
 router_check_pbx() {  # <log> <calls we made> <calls Asterisk made> <address> [streams]
@@ -680,6 +691,120 @@ stage_path_cut() {
   [[ "$(grep -c ' ICE failed stream=audio' "$LOG_DIR/lost.out")" == 1 ]] || ok=1
   grep -q ' ENDED .*reason=media-timeout' "$LOG_DIR/lost.out" || ok=1
   (( ok == 0 )) || fail "not every end noticed the cut as it should"
+}
+
+# have_families <the client's> <the PBX's>: which addresses they have, and that these are all.
+have_families() {
+  local side is ok=0
+  for side in client pbx; do
+    is="$(families "$side")" || setup_error "the addresses of $side"
+    echo "  $side has $is" | tee -a "$LOG_DIR/addresses.txt"
+    [[ "${is%%:*}" == "$1" ]] || ok=1
+    shift
+  done
+  (( ok == 0 )) || fail "not the addresses that this stage is about"
+}
+
+# The call goes over the family that is not cut, and SIP over the one that is.
+stage_dual_cut() {  # <4|6>
+  local at="$PBX_IP" pair='local=\[.* remote=\[' ok=0
+  [[ "$1" == 4 ]] || { at="$PBX_SIX"; pair='local=[0-9.]*:.* remote=[0-9.]*:'; }
+  have_families inet+inet6 inet+inet6
+  family_cut "$1" on || setup_error "media over IPv$1 was not cut"
+  call pair 1253 test1253 "$at" 5070 9001
+  [[ "$1" != 4 ]] || rest_of_a_call "$(six_ip "$NAT-client" "$NAT-in")" || ok=1
+  family_cut "$1" off || setup_error "media over IPv$1 stays cut"
+  grep "^ICE " "$LOG_DIR/9001.out" | sed 's/^/  /'
+  grep -q "^ICE $pair" "$LOG_DIR/9001.out" || fail "the pair is of the family that is cut"
+  (( ok == 0 )) || fail "the held call did not go on as it should"
+}
+
+# rest_of_a_call <the client's address as Asterisk sees it>: DTLS keys, video, and a hold that is longer than a consent lasts.
+rest_of_a_call() {
+  docker exec "$NAT-pbx" asterisk -rx 'pjsip set logger on' >/dev/null
+  SEEN_AT="$1" long_hold dtls 1281 35 --domain "$PBX_NAME" --port 5071 --transport tls --ca-file "/work/$TURN_TLS/ca.crt" \
+    --media-encryption required --key-exchange dtls
+}
+
+# without_ice <address> <options>...: calls with an extension without ICE, one that the client makes and one that it takes. Its
+# descriptions name that address, and the echo has to find its way to a client without IPv4.
+without_ice() {
+  local at="$1" before side ok=0 name="$LOG_DIR/without-ice"
+  local client=("$LINUX_BIN" --user 1001 --password test1001 --domain "$PBX_NAME" --port 5070 --ice on "${@:2}" --audio-source tone:440)
+  docker exec "$NAT-pbx" asterisk -rx 'pjsip set logger on' >/dev/null
+  before="$(pbx_lines)"
+  docker exec "$NAT-client" "${client[0]}" call 9001 "${client[@]:1}" --duration 8 --audio-sink "file:/work/$name-made.wav" \
+    >"$name-made.out" 2>&1 || fail "the call without ICE: $(tail -n 1 "$name-made.out")"
+  docker logs "$NAT-pbx" 2>&1 | tail -n +"$(( before + 1 ))" | tr -d '\r' >"$name-made.log"
+  before="$(pbx_lines)"
+  docker exec "$NAT-client" "${client[0]}" listen "${client[@]:1}" --auto-answer --max-calls 1 --audio-sink "file:/work/$name-taken.wav" \
+    >"$name-taken.out" 2>&1 &
+  wait_for "$name-taken.out" LISTENING "the listener did not start"
+  docker exec "$NAT-pbx" asterisk -rx 'channel originate PJSIP/1001 extension 9001@default' >/dev/null
+  wait_for "$name-taken.out" ANSWERED "Asterisk's call was not taken"
+  sleep 8
+  docker exec "$NAT-pbx" asterisk -rx 'channel request hangup all' >/dev/null
+  wait $! || fail "the listener: $(tail -n 1 "$name-taken.out")"
+  docker logs "$NAT-pbx" 2>&1 | tail -n +"$(( before + 1 ))" | tr -d '\r' >"$name-taken.log"
+  for side in made taken; do
+    # Only the client's descriptions say `c=` with that address.
+    grep -qx "c=IN IP[46] $at" "$name-$side.log" || fail "the client's description in the call $side does not name $at"
+    ! grep -q '^ICE ' "$name-$side.out" || fail "the client says that it has a pair with an extension without ICE"
+    heard "$name-$side.wav" 440 "the echo without ICE, in a call $side" || ok=1
+  done
+  (( ok == 0 )) || fail "the client does not hear the echo of an extension without ICE"
+}
+
+stage_six_nat64() {
+  local before
+  have_families inet6 inet
+  nat64_for all || setup_error "the gateway"
+  before="$(pbx_lines)"
+  NAT64="$NAT64_PREFIX" call pair 1251 test1251 "$PBX_NAME" 5070 9001
+  pbx_completed "$before"
+  grep "^ICE " "$LOG_DIR/9001.out" | sed 's/^/  /'
+  without_ice "$CLIENT_IP"
+  rest_of_a_call "$ROUTER_OUT" || fail "the held call did not go on as it should"
+}
+
+# echo_by_relay <name> <user> <PBX> <TURN server> <its address for the client> <pair> <on|relay> [<option>]...
+echo_by_relay() {
+  local out="$LOG_DIR/$1.out" wav="$LOG_DIR/$1.wav"
+  record client capture2
+  docker exec "$NAT-client" "$LINUX_BIN" call 9001 --user "$2" --password "test$2" --domain "$3" --port 5070 --ice "$7" "${@:8}" \
+    --turn "$4" --turn-user "$TURN_USER" --turn-password "$TURN_PASSWORD" --duration 8 --audio-source tone:440 \
+    --audio-sink "file:/work/$wav" >"$out" 2>&1 || fail "the call: $(tail -n 1 "$out")"
+  recorded capture2
+  mv "$LOG_DIR/capture2.pcap" "$LOG_DIR/$1.pcap"
+  heard "$wav" 440 "the echo" || fail "the caller does not hear the echo"
+  router_check relayed "$LOG_DIR/$1.pcap" "$CLIENT_IP" "$CLIENT_IP" "$5" any
+  grep "^ICE " "$out" | sed 's/^/  /'
+  grep -q "^ICE $6" "$out" || fail "the pair is not the relay's"
+}
+
+stage_six_relay() {
+  local before turn=(--turn "$TURN_NAME" --turn-user "$TURN_USER" --turn-password "$TURN_PASSWORD")
+  have_families inet6 inet
+  nat64_for sip || setup_error "the gateway"
+  before="$(server_lines)"
+  echo_by_relay 9001 1251 "$PBX_NAME" "$TURN_NAME" "$SERVER_SIX" "local=$SERVER_IP:" on
+  without_ice "$SERVER_IP" "${turn[@]}"
+  relay_released "$before"
+}
+
+# SIP goes over TCP: with an address of each family the INVITE is too long for one packet over UDP.
+stage_four_relay() {
+  local before
+  have_families inet inet+inet6
+  before="$(server_lines)"
+  family_cut 4 on pbx || setup_error "media over IPv4 was not cut"
+  echo_by_relay 9001 1253 "$PBX_IP" "$SERVER_IP" "$SERVER_IP" "local=\\[$SERVER_SIX\\]:.* remote=\\[$PBX_SIX\\]:" on --transport tcp
+  relay_released "$before"
+  family_cut 4 off pbx || setup_error "media over IPv4 stays cut"
+  echo_by_relay refused 1253 "$PBX_IP" "$SERVER2_IP" "$SERVER2_IP" "local=$SERVER2_IP:" relay --transport tcp
+  relay_released 0 server2
+  grep -m 1 -oE 'error 508: .*' "$LOG_DIR/coturn-server2.log" | sed 's/^/  the second TURN server: /' \
+    || fail "the second TURN server did not refuse to give an address of each family"
 }
 
 for STAGE in "$@"; do
@@ -756,6 +881,22 @@ for STAGE in "$@"; do
     path-cut)
       rig routers
       stage_path_cut
+      echo "PASS $STAGE" ;;
+    dual-cut-v4|dual-cut-v6)
+      rig dual
+      stage_dual_cut "${STAGE#dual-cut-v}"
+      echo "PASS $STAGE" ;;
+    v6only-relay)
+      rig six
+      stage_six_relay
+      echo "PASS $STAGE" ;;
+    v6only-nat64)
+      rig six
+      stage_six_nat64
+      echo "PASS $STAGE" ;;
+    relay-v6)
+      rig four
+      stage_four_relay
       echo "PASS $STAGE" ;;
     relay-tls-badcert)
       rig routers

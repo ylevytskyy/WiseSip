@@ -87,6 +87,22 @@ fn builds_a_register_with_identity_contact_and_expires() {
     assert_eq!(r.headers.get("Expires"), Some("3600"));
 }
 
+/// RFC 3261 section 25.1: an IPv6 address is in brackets in a URI.
+#[test]
+fn an_ipv6_domain_is_in_brackets() {
+    for domain in ["2001:db8::1", "[2001:db8::1]"] {
+        let config = RegistrationConfig {
+            domain: domain.into(),
+            ..config()
+        };
+        let register = Registration::new(config).unwrap().register(Instant::now());
+        assert_eq!(register.uri.as_str(), "sip:[2001:db8::1]");
+        let from = register.headers.get("From").unwrap();
+        assert!(from.starts_with("<sip:1001@[2001:db8::1]>"), "{from}");
+        assert_eq!(register.headers.get("To"), Some("<sip:1001@[2001:db8::1]>"));
+    }
+}
+
 #[test]
 fn answers_a_401_once_with_the_digest_and_the_next_cseq() {
     let mut reg = Registration::new(config()).unwrap();
