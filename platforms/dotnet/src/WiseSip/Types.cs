@@ -183,7 +183,7 @@ namespace WiseSip
         public override string ToString() =>
             $"Account {{ User = {User}, Domain = {Domain}, Transport = {Transport}, OutboundProxy = {OutboundProxy}, Port = {Port}, "
             + $"CaFile = {CaFile}, MediaEncryption = {MediaEncryption}, KeyExchange = {KeyExchange}, Ice = {Ice}, "
-            + $"IceServers = [{string.Join(", ", IceServers ?? Array.Empty<IceServer>())}], FollowsNetworkChanges = {FollowsNetworkChanges} }}";
+            + $"IceServers = [{string.Join(", ", IceServers)}], FollowsNetworkChanges = {FollowsNetworkChanges} }}";
 
         // Properties, not parameters: an app built against the constructor above keeps working.
 
@@ -220,8 +220,9 @@ namespace WiseSip
         public IReadOnlyList<IceServer> IceServers
         {
             get => _iceServers;
-            // One empty list for all: an account without servers equals itself after it was saved and read again.
-            init => _iceServers = value is { Count: 0 } ? Array.Empty<IceServer>() : value;
+            // One empty list for all: an account without servers equals itself after it was saved and read again. An account that
+            // an earlier version saved has none in its text, for which some JSON readers give null.
+            init => _iceServers = value is { Count: > 0 } ? value : Array.Empty<IceServer>();
         }
 
         private readonly IReadOnlyList<IceServer> _iceServers = Array.Empty<IceServer>();

@@ -65,4 +65,14 @@ public sealed class AccountTextTests
         Account? restored = JsonSerializer.Deserialize<Account>(JsonSerializer.Serialize(Full));
         Assert.Equal(Full, restored);
     }
+
+    [Fact]
+    public void An_account_that_an_earlier_version_saved_has_no_ice_servers()
+    {
+        // System.Text.Json's source generator gives null for a property that the text does not have.
+        Account restored = Full with { IceServers = null! };
+
+        Assert.Empty(restored.IceServers);
+        Assert.Equal(Full, restored);
+    }
 }

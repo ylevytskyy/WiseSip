@@ -8,7 +8,6 @@ mod ice;
 use common::{Seen, Side};
 use ice::*;
 use std::{
-    ffi::CString,
     io::{Read, Write},
     mem::offset_of,
     net::{TcpListener, TcpStream},
@@ -168,7 +167,7 @@ fn a_network_that_is_told_while_the_phone_connects_counts() {
 #[test]
 fn over_tls_the_new_connection_trusts_the_phones_own_ca_too() {
     let registrar = common::registrar::Registrar::start("network");
-    let ca = CString::new(registrar.ca_file()).unwrap();
+    let ca = std::ffi::CString::new(registrar.ca_file()).unwrap();
     let phone = on(Given {
         transport: WS_TRANSPORT_TLS,
         ca_file: Some(&ca),

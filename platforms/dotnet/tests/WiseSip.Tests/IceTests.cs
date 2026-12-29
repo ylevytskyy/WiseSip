@@ -247,7 +247,6 @@ public sealed class IceTests
             }
         }
         Assert.Throws<ArgumentNullException>(() => phone.SetIceServers(null!));
-        Assert.Throws<ArgumentNullException>(() => new Phone(Of(Ice.On, sip.Port) with { IceServers = null! }));
 
         await Called(phone);
         Assert.Equal(new[] { "anna" }, server.Users);

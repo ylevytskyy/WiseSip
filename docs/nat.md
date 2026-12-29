@@ -398,7 +398,7 @@ config.ice_servers = servers;
 config.ice_server_count = 2;
 ```
 
-These are the last fields of `WsPhoneConfig`, so a program that was compiled with an older `wisesip.h` has phones without ICE, as before.
+These fields were added at the end of `WsPhoneConfig`, so a program that was compiled with an older `wisesip.h` has phones without ICE, as before.
 [`scripts/lib/relay-call.c`](../scripts/lib/relay-call.c) is a whole program.
 
 - **The servers:** one for STUN at most, and any number for TURN: `WS_ICE_SERVER_TURN_UDP`, `WS_ICE_SERVER_TURN_TCP` and
