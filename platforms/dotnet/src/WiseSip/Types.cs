@@ -179,6 +179,12 @@ namespace WiseSip
         Transport Transport = Transport.Udp,
         string? OutboundProxy = null)
     {
+        /// <summary>Every property but the password: an app may log its accounts.</summary>
+        public override string ToString() =>
+            $"Account {{ User = {User}, Domain = {Domain}, Transport = {Transport}, OutboundProxy = {OutboundProxy}, Port = {Port}, "
+            + $"CaFile = {CaFile}, MediaEncryption = {MediaEncryption}, KeyExchange = {KeyExchange}, Ice = {Ice}, "
+            + $"IceServers = [{string.Join(", ", IceServers ?? Array.Empty<IceServer>())}], FollowsNetworkChanges = {FollowsNetworkChanges} }}";
+
         // Properties, not parameters: an app built against the constructor above keeps working.
 
         /// <summary>
@@ -209,9 +215,16 @@ namespace WiseSip
         /// <summary>
         /// The servers for ICE: one <see cref="IceServerKind.Stun"/> at most and any number for TURN, one for each way to reach it. The list
         /// must be right with <see cref="Ice.Off"/> too, but has no effect then. <see cref="Phone.SetIceServers"/> replaces it on a
-        /// running phone. Like every list in a record, two of them are equal only when they are the same object.
+        /// running phone. Two lists with servers are equal only when they are the same object.
         /// </summary>
-        public IReadOnlyList<IceServer> IceServers { get; init; } = Array.Empty<IceServer>();
+        public IReadOnlyList<IceServer> IceServers
+        {
+            get => _iceServers;
+            // One empty list for all: an account without servers equals itself after it was saved and read again.
+            init => _iceServers = value is { Count: 0 } ? Array.Empty<IceServer>() : value;
+        }
+
+        private readonly IReadOnlyList<IceServer> _iceServers = Array.Empty<IceServer>();
 
         /// <summary>
         /// Whether the phone goes on when the device moves to another network. Without it a phone that loses its connection to the server

@@ -522,7 +522,7 @@ async with Phone("1001", secret, "sip.example.com", ice="on", ice_servers=server
   and `dial` raises `CallFailed`, whose end says so. Nothing tells the program why there was no relay, such as a wrong password.
 - **TURN over TLS** trusts the system's certificates. For a private CA name its file in `CaFile` of the .NET account, or for Python in the
   environment variable [`SSL_CERT_FILE`](../platforms/python/README.md#tls-and-encrypted-media).
-- **The text that a server prints** has no password. That of an account has the password of the account itself, so keep it out of your logs.
+- **The text that a server or an account prints** has no password.
 
 ## Limits
 

@@ -42,7 +42,7 @@ class Account:
     when their user and domain are (R10); the rest is how that phone connects, as in `Phone`."""
 
     user: str
-    password: str = field(compare=False)
+    password: str = field(compare=False, repr=False)  # an app may log its accounts
     domain: str
     port: int = field(default=None, compare=False)  # type: ignore[assignment]  # see __post_init__
     transport: str = field(default="udp", compare=False)
