@@ -122,6 +122,11 @@ namespace WiseSip
         Transport Transport = Transport.Udp,
         string? OutboundProxy = null)
     {
+        /// <summary>Every property but the password: an app may log its accounts.</summary>
+        public override string ToString() =>
+            $"Account {{ User = {User}, Domain = {Domain}, Transport = {Transport}, OutboundProxy = {OutboundProxy}, Port = {Port}, "
+            + $"CaFile = {CaFile}, MediaEncryption = {MediaEncryption}, KeyExchange = {KeyExchange} }}";
+
         // Properties, not parameters: an app built against the constructor above keeps working.
 
         /// <summary>
