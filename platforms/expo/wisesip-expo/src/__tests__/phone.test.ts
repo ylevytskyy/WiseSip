@@ -169,7 +169,9 @@ describe('call events', () => {
     const seen: PhoneEvent[] = [];
     createPhone(f.native).subscribe((e) => seen.push(e));
     f.emit('onCallEvent', { type: 'incoming', account: '1001@127.0.0.1', call: nativeCall });
-    expect(seen).toEqual([{ type: 'incoming', account: '1001@127.0.0.1', call: { ...nativeCall, end: null } }]);
+    expect(seen).toEqual([{
+      type: 'incoming', account: '1001@127.0.0.1', call: { ...nativeCall, audioPath: 'normal', videoPath: 'normal', end: null },
+    }]);
   });
 
   it('turns an ended call event into a CallEnd with sipStatus null when the native side sent none', () => {

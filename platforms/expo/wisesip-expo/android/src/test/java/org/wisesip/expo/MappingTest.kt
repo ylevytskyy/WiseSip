@@ -11,6 +11,8 @@ import org.wisesip.Accounts
 import org.wisesip.CallEnd
 import org.wisesip.CallEndKind
 import org.wisesip.CallStats
+import org.wisesip.Ice
+import org.wisesip.IceServer
 import org.wisesip.IncomingMessage
 import org.wisesip.KeyExchange
 import org.wisesip.MediaEncryption
@@ -108,7 +110,7 @@ class MappingTest {
         assertEquals(
             mapOf(
                 "user" to "u", "password" to "pw", "domain" to "d", "port" to 5070, "transport" to "tcp", "outboundProxy" to null,
-                "caFile" to null, "mediaEncryption" to "off", "keyExchange" to "sdes",
+                "caFile" to null, "mediaEncryption" to "off", "keyExchange" to "sdes", "ice" to "off", "iceServers" to emptyList<Any>(),
             ),
             accountPayload(Account("u", "pw", "d", 5070, Transport.Tcp, null)),
         )
@@ -134,9 +136,13 @@ class MappingTest {
         )
     }
 
-    @Test fun a_ca_file_is_dropped_for_an_account_that_is_not_tls() {
-        assertNull(accountOf("u", "pw", "d", 5060, "tcp", null, "/data/ca.pem").caFile)
-        assertNull(accountOf("u", "pw", "d", 5060, "udp", null, "/data/ca.pem").caFile)
+    /** A TURN server over TLS needs it, whatever SIP goes over. */
+    @Test fun a_ca_file_is_kept_over_every_transport() {
+        for (transport in listOf("udp", "tcp", "tls")) {
+            val made = accountOf("u", "pw", "d", 5060, transport, null, "/data/ca.pem")
+            assertEquals(transport, "/data/ca.pem", made.caFile)
+            assertEquals(transport, "/data/ca.pem", accountPayload(made)["caFile"])
+        }
     }
 
     @Test fun the_encryption_settings_go_both_ways() {
@@ -167,6 +173,50 @@ class MappingTest {
     @Test fun an_unknown_encryption_setting_is_refused_and_never_off() {
         for ((encryption, keys) in listOf("Required" to "sdes", "" to "sdes", "required" to "zrtp", "off" to "")) {
             val refused = assertThrows(PhoneRefused::class.java) { accountOf("u", "pw", "d", 5071, "tls", null, null, encryption, keys) }
+            assertEquals("invalidArgument", refused.code)
+        }
+    }
+
+    private val servers = listOf(
+        "stun" to IceServer(IceServer.Kind.Stun, "stun.example.org"),
+        "turnUdp" to IceServer(IceServer.Kind.TurnUdp, "192.0.2.7", 3479, "anna", "turn-secret"),
+        "turnTcp" to IceServer(IceServer.Kind.TurnTcp, "2001:db8::7", 1, "boris", "другий"),
+        "turnTls" to IceServer(IceServer.Kind.TurnTls, "turn.example.org", 65535, "clara", "third"),
+    )
+
+    @Test fun ice_and_its_servers_go_both_ways() {
+        val settings = mapOf("off" to Ice.Off, "on" to Ice.On, "relayOnly" to Ice.RelayOnly)
+        assertEquals(Ice.entries, settings.values.toList())
+        assertEquals(IceServer.Kind.entries, servers.map { it.second.kind })
+        for ((name, ice) in settings) {
+            val made = servers.map { (kind, s) -> iceServerOf(kind, s.host, s.port, s.user, s.password) }
+            val account = accountOf("u", "pw", "d", 5070, "udp", null, ice = name, iceServers = made)
+            assertEquals(Account("u", "pw", "d", 5070, ice = ice, iceServers = servers.map { it.second }), account)
+            val listed = accountPayload(account)
+            assertEquals(name, listed["ice"])
+            assertEquals(
+                servers.map { (kind, s) -> mapOf("kind" to kind, "host" to s.host, "port" to s.port, "user" to s.user, "password" to s.password) },
+                listed["iceServers"],
+            )
+        }
+    }
+
+    @Test fun an_account_that_names_no_ice_is_off_without_servers() {
+        val account = AccountRecord().account()
+        assertEquals(Ice.Off to emptyList<IceServer>(), account.ice to account.iceServers)
+    }
+
+    /** Read as "off", a phone that must show no address of its own would show them all. */
+    @Test fun an_unknown_ice_setting_is_refused_and_never_off() {
+        for (ice in listOf("", "On", "relay-only", "relayonly", "all")) {
+            val refused = assertThrows(PhoneRefused::class.java) { accountOf("u", "pw", "d", 5070, "udp", null, ice = ice) }
+            assertEquals("invalidArgument", refused.code)
+        }
+    }
+
+    @Test fun a_server_of_an_unknown_kind_or_port_is_refused() {
+        for ((kind, port) in listOf("" to 0, "turn" to 0, "turnUDP" to 0, "stuns" to 0, "stun" to -1, "turnTls" to 65536)) {
+            val refused = assertThrows("$kind $port", PhoneRefused::class.java) { iceServerOf(kind, "192.0.2.7", port, "u", "p") }
             assertEquals("invalidArgument", refused.code)
         }
     }

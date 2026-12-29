@@ -103,6 +103,7 @@ import WiseSip
                 guard !Task.isCancelled, let self else { return }
                 self.emit(AutomationLine.videoDecoded(counter.value))
                 if let stats = await call.stats() {
+                    self.emit("MESSENGER audio stats rtp-sent=\(stats.audioRtpSent) rtp-received=\(stats.audioRtpReceived)")
                     self.emit("MESSENGER video stats rtp-sent=\(stats.videoRtpSent) rtp-received=\(stats.videoRtpReceived) "
                         + "encoded=\(stats.videoFramesEncoded) core-decoded=\(stats.videoFramesDecoded)")
                 }
@@ -120,6 +121,8 @@ import WiseSip
         if options.shotsDir != nil { model.callCenter.endedHold = 60 }
         model.accounts.mediaEncryption = options.mediaEncryption ?? .off
         model.accounts.keyExchange = options.keyExchange ?? .sdes
+        model.accounts.ice = options.ice ?? .off
+        model.accounts.iceServers = options.iceServers
         await model.accounts.restoreAtLaunch()
         if let account = options.account {
             user = account.user

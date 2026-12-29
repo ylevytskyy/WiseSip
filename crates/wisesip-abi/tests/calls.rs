@@ -693,6 +693,33 @@ fn stop_called_from_a_thread_of_a_tokio_runtime_returns_and_does_not_abort() {
     assert_eq!(status, WS_OK);
 }
 
+/// Where a network has IPv6 only, a socket of IPv4 leads nowhere.
+#[test]
+fn over_udp_the_phone_gets_to_a_server_of_either_family() {
+    let mut tried = 0;
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let Some(registrar) = udp_registrar(bind) else {
+            eprintln!("no {bind} on this machine");
+            continue;
+        };
+        tried += 1;
+        let proxy = registrar.to_string();
+        let mut phone = Side::start_with(&Config {
+            user: "1001",
+            domain: "pbx.invalid",
+            port: 0,
+            transport: WS_TRANSPORT_UDP,
+            outbound_proxy: Some(&proxy),
+            ca_file: None,
+            media_encryption: WS_MEDIA_ENCRYPTION_OFF,
+            key_exchange: WS_KEY_EXCHANGE_SDES,
+        });
+        phone.wait_registered();
+        assert_eq!(phone.stop(), WS_OK);
+    }
+    assert!(tried >= 1, "no loopback address to listen on");
+}
+
 #[test]
 fn over_tcp_the_phone_connects_to_the_outbound_proxy_and_names_the_domain() {
     // The domain does not resolve: only the outbound proxy can be where the phone connects.

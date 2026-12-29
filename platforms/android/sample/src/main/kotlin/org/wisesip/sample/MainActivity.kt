@@ -45,6 +45,8 @@ import org.wisesip.AccountEvent
 import org.wisesip.Accounts
 import org.wisesip.Call
 import org.wisesip.CallState
+import org.wisesip.Ice
+import org.wisesip.IceServer
 import org.wisesip.KeyExchange
 import org.wisesip.MediaEncryption
 import org.wisesip.MediaOptions
@@ -62,12 +64,12 @@ import org.wisesip.ui.IncomingCallScreen
 
 /**
  * Extras: user, password, server, port, transport (tls, else UDP), ca_pem, media_encryption (off, optional, required),
- * key_exchange (sdes, dtls), synthetic, auto_call, auto_answer, no_telecom, gateway. Log tag WiseSipQuickstart.
+ * key_exchange (sdes, dtls), ice (off, on, relayOnly), turn_host, turn_port, turn_user, turn_password (a TURN server over UDP), synthetic, auto_call, auto_answer, no_telecom, gateway. Log tag WiseSipQuickstart.
  * With gateway=<url> the phone is the one of PushCalls (it rings when the app is closed); that needs the google-services.json
  * of a Firebase project in platforms/android/sample, and without it a log line says push is off and the sample runs as before.
  *
  * Multi mode: accounts=1161:test1161,1162:test1162 (two or more; each entry split at its first ":") holds all of them on one
- * [Accounts] (server, port, transport, ca_pem and the encryption extras apply to each; no Telecom, no gateway; every incoming call is answered). Further
+ * [Accounts] (server, port, transport, ca_pem and the encryption and ICE extras apply to each; no Telecom, no gateway; every incoming call is answered). Further
  * extras: tone_hz (the Bridge's microphone tone, default 1000), merge_after_ms, split (a user), split_after_ms,
  * hangup_after_ms (all counted from the moment every account has an active call), exit_when_done=true. It prints, through
  * Log.i with the tag WiseSipQuickstart, the lines of "wisesip conference": CONFERENCE <unix_ms> registered|call|leg|merged|split|hanging-up|ended-early.
@@ -111,7 +113,8 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * An account with the server and the encryption of the extras. An encryption the SDK does not know stops the app: it must not become a plain call.
+     * An account with the server, the encryption and the ICE of the extras. A setting the SDK does not know stops the app: it must not become a plain
+     * call, or a direct one.
      * ca_pem is base64 (the app cannot read the Mac's files; a CA certificate is public).
      */
     private fun account(user: String = extra("user") ?: "", password: String = extra("password") ?: ""): Account {
@@ -121,6 +124,12 @@ class MainActivity : ComponentActivity() {
             if (extra("transport") == "tls") Transport.Tls else Transport.Udp, caFile = ca,
             mediaEncryption = extra("media_encryption")?.let { name -> MediaEncryption.entries.first { it.name.lowercase() == name } } ?: MediaEncryption.Off,
             keyExchange = extra("key_exchange")?.let { name -> KeyExchange.entries.first { it.name.lowercase() == name } } ?: KeyExchange.Sdes,
+            ice = extra("ice")?.let { name -> Ice.entries.first { it.name.equals(name, ignoreCase = true) } } ?: Ice.Off,
+            iceServers = listOfNotNull(
+                extra("turn_host")?.let {
+                    IceServer(IceServer.Kind.TurnUdp, it, extra("turn_port")?.toInt() ?: 0, extra("turn_user") ?: "", extra("turn_password") ?: "")
+                },
+            ),
         )
     }
 

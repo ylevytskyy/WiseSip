@@ -11,7 +11,8 @@ import WiseSip
     private var mint = CallHandleMint()
 
     public init(media: MediaOptions) throws {
-        accounts = try Accounts(media: media)
+        // As the Expo module does: without a tone, synthetic media would be silent.
+        accounts = try Accounts(media: media, microphoneToneHz: media == .synthetic ? 440 : 0)
     }
 
     // MARK: AccountsControlling

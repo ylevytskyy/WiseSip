@@ -396,8 +396,9 @@ typedef struct {
   const char *outbound_proxy;
   /* For WS_TRANSPORT_TLS, and with ICE for WS_ICE_SERVER_TURN_TLS: path of a PEM file with the
    * certificate(s) of a CA to trust besides the operating system's roots (a private CA). NULL or
-   * "": the OS roots alone. A file that cannot be read or holds no certificate fails the
-   * registration of a phone that needs it, not ws_phone_start. */
+   * "": the OS roots alone. On iOS and Android those are not found, so a server is trusted by this
+   * file alone. A file that cannot be read or holds no certificate fails the registration of a phone
+   * that needs it, not ws_phone_start. */
   const char *ca_file;
   /* NULL: the phone's own audio, as before. Set: its audio goes through the Bridge,
    * ws_phone_push_audio answers WS_ERR_WRONG_STATE, the audio of ws_phone_set_inputs is ignored
@@ -436,8 +437,7 @@ typedef struct {
   /* ICE, chosen when the phone starts; a struct_size that ends before a field reads it as 0: Off,
    * no servers. An unknown value makes ws_phone_start answer WS_ERR_UNSUPPORTED. ICE works over
    * every transport and with every media_encryption. A far end without ICE is called as without
-   * it, but with the public address that a server told, if any. SIP over WS_TRANSPORT_UDP goes
-   * over IPv4 only, with ICE too: a network with IPv6 only needs TCP or TLS.
+   * it, but with the public address that a server told, if any.
    * With WS_ICE_RELAY_ONLY a call that gets no relay ends with WS_END_MEDIA; the phone starts
    * without a TURN server all the same, as ws_phone_set_ice_servers may bring one. A library older
    * than this header does not know the field and calls without ICE, past the relay too: it does not

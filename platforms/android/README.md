@@ -53,7 +53,7 @@ builds it, installs it and starts it; its log is `adb logcat -s WiseSipQuickstar
 
 ## TLS and messages
 
-`Transport.Tls` registers over SIP over TLS; the registrar's certificate is verified against the system's roots and, when set, `Account.caFile` (a PEM file the app can read). Text goes as SIP MESSAGE, plain or end-to-end encrypted:
+`Transport.Tls` registers over SIP over TLS; the registrar's certificate is verified against `Account.caFile`, a PEM file the app can read. Android's own roots are [not found](../../docs/tls.md#ios-and-android), so TLS needs that file for a public certificate too. Text goes as SIP MESSAGE, plain or end-to-end encrypted:
 
 ```kotlin
 val account = Account("1223", "secret", "pbx.example.com", port = 5071, transport = Transport.Tls, caFile = caPath)
@@ -65,7 +65,8 @@ phone.sendMessage("1224", "text/plain", bytes)    // plain, with or without endT
 phone.acceptIdentity(peer, safetyNumber); phone.rejectIdentity(peer, safetyNumber); phone.safetyNumber(peer)
 ```
 
-- Encrypted media: `Account(…, transport = Transport.Tls, mediaEncryption = MediaEncryption.Required, keyExchange = KeyExchange.Sdes)`. `Optional` encrypts when the far end can and is plain otherwise; `Off` is the default. Without `Transport.Tls` the registration fails with "media encryption needs SIP over TLS". `KeyExchange.Dtls` agrees the keys between the two ends; there is no ICE, so through Asterisk it does not work from behind NAT: use `Sdes` there. The SDK does not say whether an `Optional` call is encrypted. `keyExchange` is for the calls you make: they ask for that one way only, so an `Optional` call to a far end that knows only the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](../../docs/srtp.md).
+- Encrypted media: `Account(…, transport = Transport.Tls, mediaEncryption = MediaEncryption.Required, keyExchange = KeyExchange.Sdes)`. `Optional` encrypts when the far end can and is plain otherwise; `Off` is the default. Without `Transport.Tls` the registration fails with "media encryption needs SIP over TLS". `KeyExchange.Dtls` agrees the keys between the two ends; through Asterisk it works from behind NAT only with `ice`: use `Sdes` without it. The SDK does not say whether an `Optional` call is encrypted. `keyExchange` is for the calls you make: they ask for that one way only, so an `Optional` call to a far end that knows only the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](../../docs/srtp.md).
+- Behind a router: `Account(…, ice = Ice.On, iceServers = listOf(IceServer(IceServer.Kind.Stun, host), IceServer(IceServer.Kind.TurnUdp, host, user = …, password = …)))` lets a call find a way through it, or go through a TURN server; `Ice.RelayOnly` always takes the server, and `Ice.Off` is the default. `phone.setIceServers(…)` replaces the servers while the phone runs, and `call.audioPath` and `call.videoPath` say when the way is lost. More in [Calls through NAT](../../docs/nat.md#from-swift-kotlin-and-expo).
 - With `Accounts`, pass `endToEnd` to `add(account, endToEnd = …)` and send with `sendMessage(from, to, text)`.
 - The `save` callback runs on a Core thread inside its callback, and the Core waits for it. Keep the blob before you return, and don't call the phone from it.
 - The SDK saves and logs neither the key nor the state; `EndToEnd.toString` shows only their lengths.

@@ -4,6 +4,8 @@ import org.json.JSONException
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.wisesip.Account
+import org.wisesip.Ice
+import org.wisesip.IceServer
 import org.wisesip.KeyExchange
 import org.wisesip.MediaEncryption
 import org.wisesip.Transport
@@ -37,6 +39,43 @@ class StoredSignInTest {
     @Test
     fun aSavedAccountWithAnUnknownEncryptionIsRefused() {
         for (odd in listOf(""","media_encryption":"Always"""", ""","key_exchange":"Zrtp"""", ""","media_encryption":null""")) {
+            val refused = try {
+                StoredSignIn.fromJson(saved.format(odd))
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            } catch (_: JSONException) {
+                true
+            }
+            assertEquals(odd, true, refused)
+        }
+    }
+
+    @Test
+    fun aSavedAccountKeepsIceAndEveryServer() {
+        val servers = IceServer.Kind.entries.mapIndexed { index, kind ->
+            if (kind == IceServer.Kind.Stun) IceServer(kind, "stun.test") else IceServer(kind, "2001:db8::$index", 3000 + index, "user$index", "word$index")
+        }
+        for (ice in Ice.entries) {
+            val signIn = StoredSignIn(Account("1", "pw", "d", ice = ice, iceServers = servers), "dev", "s")
+            assertEquals(signIn, StoredSignIn.fromJson(signIn.toJson()))
+        }
+    }
+
+    @Test
+    fun anAccountSavedBeforeIceIsOffWithoutServers() {
+        val account = StoredSignIn.fromJson(saved.format("")).account
+        assertEquals(Ice.Off, account.ice)
+        assertEquals(emptyList<IceServer>(), account.iceServers)
+    }
+
+    /** As with the encryption: neither the setting nor a server may be lost in silence. */
+    @Test
+    fun aSavedAccountWithAnUnknownIceIsRefused() {
+        val server = """{"kind":"%s","host":"h","port":1,"user":"u","password":"p"}"""
+        val good = StoredSignIn.fromJson(saved.format(""","ice":"RelayOnly","ice_servers":[${server.format("TurnTls")}]""")).account
+        assertEquals(listOf(IceServer(IceServer.Kind.TurnTls, "h", 1, "u", "p")), good.iceServers)
+        for (odd in listOf(""","ice":"Always"""", ""","ice":null""", ""","ice":"On","ice_servers":[${server.format("TurnQuic")}]""")) {
             val refused = try {
                 StoredSignIn.fromJson(saved.format(odd))
                 false

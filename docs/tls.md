@@ -23,6 +23,13 @@ Python `transport="tls"`, with the environment variable `SSL_CERT_FILE` for a pr
 ([Python](../platforms/python/README.md#tls-and-encrypted-media)). The test
 PBX's certificate names `localhost`, `127.0.0.1` and `10.0.2.2`, so an Android emulator reaches it over TLS too.
 
+## iOS and Android
+
+WiseSip does not find the operating system's roots on iOS and Android yet. An app there trusts only the CAs in the file that `caFile`
+(in C: `ca_file`) names. Without that file no server is trusted, not even one with a certificate from a public CA: the connection fails
+with "unknown issuer". So ship a PEM file with the root of your server's CA and name it in the account. This is so for SIP over TLS and
+for a [TURN server over TLS](nat.md#from-swift-kotlin-and-expo). On macOS, Linux and Windows the system's roots are used.
+
 TLS encrypts the signalling only. To encrypt the audio and video of calls too, see [Encrypted media](srtp.md).
 
 `scripts/verify-tls.sh` registers over TLS, checks that an untrusted CA is refused and makes a video call between

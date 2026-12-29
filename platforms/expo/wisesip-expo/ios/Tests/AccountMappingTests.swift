@@ -52,8 +52,67 @@ import WiseSip
             try account(caFile: "/ca.pem")
                 == Phone.Account(
                     user: "u", password: "pw", domain: "d", port: 5071, transport: .tls, outboundProxy: "p:1", caFile: "/ca.pem"))
-        #expect(try account("tcp", caFile: "/ca.pem").caFile == nil)
         #expect(try account("anything").transport == .udp)
         #expect(accountPayload(try account(caFile: "/ca.pem"))["caFile"] as? String == "/ca.pem")
+    }
+
+    /// A TURN server over TLS needs it, whatever SIP goes over.
+    @Test(arguments: ["udp", "tcp", "tls"]) func theCAFileIsKeptOverEveryTransport(_ transport: String) throws {
+        let made = try account(transport, caFile: "/ca.pem")
+        #expect(made.caFile == "/ca.pem")
+        #expect(accountPayload(made)["caFile"] as? String == "/ca.pem")
+    }
+
+    // MARK: ICE
+
+    private let servers: [(kind: String, server: Phone.ICEServer)] = [
+        ("stun", .init(.stun, host: "stun.example.org")),
+        ("turnUdp", .init(.turnUDP, host: "192.0.2.7", port: 3479, user: "anna", password: "turn-secret")),
+        ("turnTcp", .init(.turnTCP, host: "2001:db8::7", port: 1, user: "boris", password: "другий")),
+        ("turnTls", .init(.turnTLS, host: "turn.example.org", port: 65535, user: "clara", password: "third")),
+    ]
+
+    @Test func iceAndItsServersGoBothWays() throws {
+        let settings: [(String, Phone.ICE)] = [("off", .off), ("on", .on), ("relayOnly", .relayOnly)]
+        #expect(settings.map(\.1) == Phone.ICE.allCases && servers.map(\.server.kind) == Phone.ICEServer.Kind.allCases)
+        for (name, ice) in settings {
+            var made: [Phone.ICEServer] = []
+            for (kind, s) in servers { made.append(try iceServerOf(kind: kind, host: s.host, port: Int(s.port), user: s.user, password: s.password)) }
+            let account = try accountOf(
+                user: "u", password: "pw", domain: "d", port: 5070, transport: "udp", outboundProxy: nil, caFile: nil, ice: name, iceServers: made)
+            #expect(account.ice == ice)
+            #expect(account.iceServers == servers.map(\.server))
+            let listed = accountPayload(account)
+            #expect(listed["ice"] as? String == name)
+            let list = try #require(listed["iceServers"] as? [[String: Any]])
+            #expect(list.map { $0["kind"] as? String } == servers.map(\.kind))
+            #expect(list.map { $0["host"] as? String } == servers.map(\.server.host))
+            #expect(list.map { $0["port"] as? Int } == [0, 3479, 1, 65535])
+            #expect(list.map { $0["user"] as? String } == ["", "anna", "boris", "clara"])
+            #expect(list.map { $0["password"] as? String } == ["", "turn-secret", "другий", "third"])
+        }
+    }
+
+    @Test func anAccountThatNamesNoICEIsOffWithoutServers() throws {
+        let account = try account()
+        #expect(account.ice == .off && account.iceServers.isEmpty)
+    }
+
+    /// Read as "off", a phone that must show no address of its own would show them all.
+    @Test func anUnknownICESettingIsRefusedAndNeverOff() {
+        for ice in ["", "On", "relay-only", "relayonly", "all"] {
+            #expect(throws: PhoneError.invalidArgument, "\(ice)") {
+                try accountOf(
+                    user: "u", password: "pw", domain: "d", port: 5070, transport: "udp", outboundProxy: nil, caFile: nil, ice: ice)
+            }
+        }
+    }
+
+    @Test func aServerOfAnUnknownKindOrPortIsRefused() {
+        for (kind, port) in [("", 0), ("turn", 0), ("turnUDP", 0), ("stuns", 0), ("stun", -1), ("turnTls", 65536)] {
+            #expect(throws: PhoneError.invalidArgument, "\(kind) \(port)") {
+                try iceServerOf(kind: kind, host: "192.0.2.7", port: port, user: "u", password: "p")
+            }
+        }
     }
 }

@@ -16,10 +16,12 @@ struct CoreConfig: @unchecked Sendable, Equatable {
     /// The rate of `onAudio`: 8000, 16000 or 48000.
     var playbackRate: UInt32 = 48000
     var outboundProxy: String?
-    /// `.tls` only: a PEM file of a CA to trust besides the system's roots.
+    /// For TLS: a PEM file of the CAs to trust; on macOS besides the system's roots, which are not found on iOS.
     var caFile: String?
     var mediaEncryption: Phone.MediaEncryption = .off
     var keyExchange: Phone.KeyExchange = .sdes
+    var ice: Phone.ICE = .off
+    var iceServers: [Phone.ICEServer] = []
     /// Non-zero: the phone sends this tone instead of a microphone (a plain phone only).
     var toneHz: UInt32 = 0
     /// The Content-Types of the messages the phone accepts; empty: the Core's default, `text/plain`.
@@ -48,6 +50,43 @@ extension CoreConfig {
         return (Int32(encryption), Int32(keys))
     }
 
+    /// The `ice` of `WsPhoneConfig`.
+    var iceValue: Int32 {
+        switch ice {
+        case .off: Int32(WS_ICE_OFF)
+        case .on: Int32(WS_ICE_ON)
+        case .relayOnly: Int32(WS_ICE_RELAY_ONLY)
+        }
+    }
+
+    /// Runs `body` with the servers as the C interface takes them; they are valid until it returns.
+    static func withICEServers<R>(
+        _ servers: [Phone.ICEServer], _ body: (UnsafePointer<UnsafePointer<WsIceServer>?>?, Int) -> R
+    ) -> R {
+        let texts = servers.map { (host: strdup($0.host), user: strdup($0.user), password: strdup($0.password)) }
+        defer { for text in texts { [text.host, text.user, text.password].forEach { free($0) } } }
+        let raw = zip(servers, texts).map { server, text in
+            var raw = WsIceServer()
+            raw.struct_size = UInt32(MemoryLayout<WsIceServer>.size)
+            raw.kind =
+                switch server.kind {
+                case .stun: Int32(WS_ICE_SERVER_STUN)
+                case .turnUDP: Int32(WS_ICE_SERVER_TURN_UDP)
+                case .turnTCP: Int32(WS_ICE_SERVER_TURN_TCP)
+                case .turnTLS: Int32(WS_ICE_SERVER_TURN_TLS)
+                }
+            raw.host = UnsafePointer(text.host)
+            raw.port = server.port
+            raw.username = UnsafePointer(text.user)
+            raw.password = UnsafePointer(text.password)
+            return raw
+        }
+        return raw.withUnsafeBufferPointer { raw in
+            let pointers = raw.indices.map { index in raw.baseAddress.map { $0 + index } }
+            return pointers.withUnsafeBufferPointer { body($0.isEmpty ? nil : $0.baseAddress, $0.count) }
+        }
+    }
+
     /// The one place an account becomes a Core config: port 0 stays 0 (the Core's default applies).
     init(
         account: Phone.Account, toneHz: UInt32 = 0, messageTypes: [String] = ["text/plain"],
@@ -62,9 +101,14 @@ extension CoreConfig {
         self.init(
             user: account.user, password: account.password, domain: account.domain, port: account.port,
             transport: transport, outboundProxy: account.outboundProxy, caFile: account.caFile,
-            mediaEncryption: account.mediaEncryption, keyExchange: account.keyExchange, toneHz: toneHz,
-            messageTypes: messageTypes, e2eKey: endToEnd?.key, e2eState: endToEnd?.state, bridge: bridge)
+            mediaEncryption: account.mediaEncryption, keyExchange: account.keyExchange, ice: account.ice,
+            iceServers: account.iceServers, toneHz: toneHz, messageTypes: messageTypes, e2eKey: endToEnd?.key, e2eState: endToEnd?.state, bridge: bridge)
     }
+}
+
+extension Phone.ICEServer {
+    /// A C string ends at a NUL, so the Core would take only what is before it.
+    fileprivate var hasNUL: Bool { [host, user, password].contains { $0.utf8.contains(0) } }
 }
 
 enum CoreAudioInput: Int32, Sendable {
@@ -178,6 +222,8 @@ protocol CoreBridging: AnyObject, Sendable {
     func sendDTMF(call: UInt64, digits: String) throws(PhoneError)
     func setMuted(_ muted: Bool) throws(PhoneError)
     func setCameraEnabled(_ enabled: Bool) throws(PhoneError)
+    /// Replaces the ICE servers for the calls that begin from now on; an error changes nothing.
+    func setICEServers(_ servers: [Phone.ICEServer]) throws(PhoneError)
     func setInputs(audio: CoreAudioInput, video: CoreVideoInput)
     func pushAudio(_ buffer: AVAudioPCMBuffer) throws(PhoneError)
     func pushVideo(_ pixelBuffer: CVPixelBuffer, rotation: Int) throws(PhoneError)
@@ -218,6 +264,8 @@ extension CoreBridging {
     func withPhoneKey<T>(_ body: (UInt) -> T) throws(PhoneError) -> T { body(phoneKey) }
 
     func answer(call: UInt64) throws(PhoneError) { try answer(call: call, video: true) }
+
+    func setICEServers(_ servers: [Phone.ICEServer]) throws(PhoneError) { throw .unsupported }
 
     /// A core that takes no captured media (a test's fake) refuses it.
     func pushAudio(_ buffer: AVAudioPCMBuffer) throws(PhoneError) { throw .unsupported }
@@ -407,6 +455,12 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
             throw .invalidArgument
         }
 
+        guard !config.iceServers.contains(where: \.hasNUL) else {
+            context.release()
+            continuation.finish()
+            throw .invalidArgument
+        }
+
         var phone: OpaquePointer?
         let status: WsStatus = config.user.withCString { user in
             config.password.withCString { password in
@@ -437,7 +491,12 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
                                 raw.e2e_state = stateBytes
                                 raw.e2e_state_len = stateLength
                                 (raw.media_encryption, raw.key_exchange) = config.encryption
-                                return ws_phone_start(&raw, &callbacks, &phone)
+                                raw.ice = config.iceValue
+                                return CoreConfig.withICEServers(config.iceServers) { servers, count in
+                                    raw.ice_servers = servers
+                                    raw.ice_server_count = count
+                                    return ws_phone_start(&raw, &callbacks, &phone)
+                                }
                             }
                             }
                             }
@@ -544,6 +603,11 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
 
     func setCameraEnabled(_ enabled: Bool) throws(PhoneError) {
         try command { ws_phone_set_camera_enabled($0, enabled) }
+    }
+
+    func setICEServers(_ servers: [Phone.ICEServer]) throws(PhoneError) {
+        guard !servers.contains(where: \.hasNUL) else { throw .invalidArgument }
+        try command { phone in CoreConfig.withICEServers(servers) { ws_phone_set_ice_servers(phone, $0, $1) } }
     }
 
     func setInputs(audio: CoreAudioInput, video: CoreVideoInput) {

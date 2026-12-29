@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import org.wisesip.internal.CallSnapshot
 import org.wisesip.internal.CoreBridge
+import org.wisesip.internal.PathChange
 import org.wisesip.media.VideoFrame
 
 /**
@@ -44,6 +45,8 @@ class Call internal constructor(
     private val mutableHasVideo = MutableStateFlow(video)
     private val mutableOnHold = MutableStateFlow(false)
     private val mutableRemoteOnHold = MutableStateFlow(false)
+    private val mutableAudioPath = MutableStateFlow(MediaPath.Normal)
+    private val mutableVideoPath = MutableStateFlow(MediaPath.Normal)
     private val modeCell = ModeCell()
 
     /** True once the call has been active; set before [state] shows it. */
@@ -74,6 +77,15 @@ class Call internal constructor(
 
     /** A collector that runs inline must not block or wait: see [Phone.calls]. */
     val isRemoteOnHold: StateFlow<Boolean> get() = mutableRemoteOnHold
+
+    /**
+     * The way of the audio; [MediaPath.Normal] again when there is one after an interruption or a failure. A collector that
+     * runs inline must not block or wait: see [Phone.calls].
+     */
+    val audioPath: StateFlow<MediaPath> get() = mutableAudioPath
+
+    /** The same for the pictures, which have a way of their own. */
+    val videoPath: StateFlow<MediaPath> get() = mutableVideoPath
 
     /**
      * What the Bridge does with this call's audio; [Accounts.Mode.Idle] for a call of a phone with no Bridge. At the
@@ -183,9 +195,10 @@ class Call internal constructor(
         }
     }
 
-    /** Takes what the Core says now. Called by the phone, one thread at a time. */
-    internal fun update(snapshot: CallSnapshot) {
+    /** Takes what the Core says now, [path] about the way of one stream. Called by the phone, one thread at a time. */
+    internal fun update(snapshot: CallSnapshot, path: PathChange? = null) {
         if (mutableState.value is CallState.Ended) return
+        if (path != null) (if (path.isAudio) mutableAudioPath else mutableVideoPath).value = path.path
         if (snapshot.sipCallId.isNotEmpty()) sipCallId = snapshot.sipCallId
         if (snapshot.answered) answered = true
         mutableHasVideo.value = snapshot.video

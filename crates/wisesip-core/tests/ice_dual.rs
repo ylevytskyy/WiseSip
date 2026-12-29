@@ -8,6 +8,7 @@ use scripted::relay::{PASSWORD, Relay};
 use scripted::*;
 use std::{
     collections::HashSet,
+    io::ErrorKind,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
@@ -15,7 +16,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    sync::mpsc,
+    task::JoinHandle,
+};
 use wisesip_core::{
     Account, CallOptions, CallProgress, CallReport, Client, Driver, Ice, IcePair, ListenProgress,
     Transport, TurnServer, UdpTransport,
@@ -786,6 +791,28 @@ fn one(kind: &str, address: &str) -> Vec<(String, String)> {
     vec![(kind.to_string(), address.to_string())]
 }
 
+/// Keeps a port that a server had, with nobody at it: the other tests would get it, and with it what
+/// this one still sends there. Both sockets have a peer, so whoever else comes is refused.
+async fn nobody_at(at: SocketAddr) -> (UdpSocket, TcpListener, TcpStream) {
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free = async {
+        loop {
+            let tcp = TcpSocket::new_v4().unwrap();
+            tcp.set_reuseaddr(true).unwrap();
+            if let (Ok(udp), Ok(())) = (UdpSocket::bind(at).await, tcp.bind(at)) {
+                return (udp, tcp);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (udp, tcp) = to_its_end(free).await;
+    udp.connect(at).await.unwrap();
+    let tcp = tcp.connect(peer.local_addr().unwrap()).await.unwrap();
+    let other = TcpStream::connect(at).await;
+    assert_eq!(other.unwrap_err().kind(), ErrorKind::ConnectionRefused);
+    (udp, peer, tcp)
+}
+
 /// How long a server gets before others are asked too, all of them together, and what a busy machine
 /// adds.
 const HEAD_START: Duration = Duration::from_millis(200);
@@ -820,9 +847,9 @@ async fn a_stun_server_is_asked_over_ipv6_when_ipv4_gives_nothing() {
     // There is nobody at the first one, or somebody who says nothing. It has all the time, since a PBX
     // may want an address of IPv4.
     for is_there in [false, true] {
-        let silent = match is_there {
-            true => Some(Stun::at(at[0], None).await),
-            false => None,
+        let (silent, _nobody) = match is_there {
+            true => (Some(Stun::at(at[0], None).await), None),
+            false => (None, Some(nobody_at(at[0]).await)),
         };
         let (given, after, offer) = offer_by_stun(Way::Ipv6, at[0].port()).await;
         assert_eq!(given, one("srflx", "2001:db8::5"));
@@ -832,6 +859,7 @@ async fn a_stun_server_is_asked_over_ipv6_when_ipv4_gives_nothing() {
     }
 
     // A phone without IPv6 waits for the first alone.
+    let _nobody = nobody_at(at[0]).await;
     let before = six.asked();
     let (given, after, _) = offer_by_stun(Way::Ipv4, at[0].port()).await;
     assert_eq!(given, []);
@@ -917,12 +945,14 @@ async fn a_turn_server_is_asked_over_ipv6_when_ipv4_gives_nothing() {
         );
 
         drop(four);
+        let nobody = nobody_at(at[0]).await;
         let (relays, after) = offer(Way::Ipv6).await;
         assert_eq!(relays, 2, "{transport:?}");
         assert!(after < 2 * HEAD_START + SLACK, "{transport:?} {after:?}");
         assert_eq!(six.allocations().0, 6, "{transport:?}");
         let (relays, _) = offer(Way::Ipv4).await;
         assert_eq!((relays, six.allocations().0), (0, 6), "{transport:?}");
+        drop(nobody);
         // What went wrong is there, and the password is not.
         let log = log.text();
         assert!(

@@ -18,6 +18,7 @@ import org.wisesip.Accounts
 import org.wisesip.Call
 import org.wisesip.CallState
 import org.wisesip.EndToEnd
+import org.wisesip.IceServer
 import org.wisesip.MediaOptions
 import org.wisesip.MessageEvent
 import org.wisesip.MessageFailure
@@ -145,6 +146,7 @@ class PhoneHost(private val context: Context, private val emit: (name: String, p
 
     fun setMuted(phone: String, muted: Boolean) { phoneNamed(phone).isMuted = muted }
     fun setCameraEnabled(phone: String, enabled: Boolean) { phoneNamed(phone).isCameraEnabled = enabled }
+    fun setIceServers(phone: String, servers: List<IceServer>) { val p = phoneNamed(phone); refuse { p.setIceServers(servers) } }
 
     suspend fun stats(id: String): Map<String, Any?>? {
         val c = try { call(id) } catch (_: PhoneRefused) { return null }

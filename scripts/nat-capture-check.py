@@ -28,6 +28,12 @@ cut <pcap> <client> <output> <seconds> <gone> <back> <cut>
         since <cut>. The client told of it once, 15 s after the far end's last answer to a check of its own and not
         before the cut; its last media packet left within 30 s of that answer, and it ended the call for the silence, at
         most so many seconds after the cut. Its checks were 4 to 6 s apart, from the first one after that answer on.
+app <pbx's pcap> <TURN server's pcap> <PBX> <TURN server> <far end> <output.wav>
+        An app outside the PBX's network, which may come to it through any address of Docker's, called the far end once with a
+        relay alone, with sound and pictures (scripts/lib/sdk-ice.sh). At the PBX: its descriptions name no address but the TURN
+        server's and no candidate but relayed ones, one or more for each of the two streams, and all RTP and RTCP is between
+        the PBX and the TURN server or the far end. At the TURN server: only what is in its messages comes from the app or goes to
+        it, with at least 100 RTP packets of each stream each way. The sound that goes to the app is written to the output.
 
 The pcap is of `tcpdump -i any -w`. Exit 0: all checks pass, 1: one failed, 2: the capture cannot be judged.
 """
@@ -36,6 +42,7 @@ import ipaddress
 import re
 import struct
 import sys
+import wave
 
 MIN_PACKETS = 100
 RTP_HEADER, PCMU_FRAME, TAG = 12, 160, 10
@@ -51,8 +58,10 @@ def fail(why):
     sys.exit(1)
 
 
-def udp_packets(path):
-    """(time, (source ip, port), (target ip, port), payload) of each UDP packet, in order."""
+def udp_packets(path, whole=False):
+    """(time, (source ip, port), (target ip, port), payload) of each UDP packet, in order. With `whole`, an IPv4 packet that
+    came in fragments, in their order, is put together again; otherwise it cannot be judged."""
+    parts = {}
     with open(path, "rb") as f:
         data = f.read()
     order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(data[:4])
@@ -71,9 +80,19 @@ def udp_packets(path):
                 unusable("a packet in fragments")
             udp, ends = ip[40:], (ip[8:24], ip[24:40])
         elif frame[kind:kind + 2] == b"\x08\x00" and len(ip) >= 28 and ip[9] == 17:
-            if struct.unpack(">H", ip[6:8])[0] & 0x3FFF:
-                unusable("a packet in fragments")
-            udp, ends = ip[(ip[0] & 15) * 4:], (ip[12:16], ip[16:20])
+            fragment, ends = struct.unpack(">H", ip[6:8])[0] & 0x3FFF, (ip[12:16], ip[16:20])
+            udp = ip[(ip[0] & 15) * 4:struct.unpack(">H", ip[2:4])[0]]
+            if fragment:
+                if not whole:
+                    unusable("a packet in fragments")
+                key = ip[4:6], *ends
+                before = parts.pop(key, b"")
+                if len(before) != (fragment & 0x1FFF) * 8:
+                    unusable("fragments out of order")
+                udp = before + udp
+                if fragment & 0x2000:
+                    parts[key] = udp
+                    continue
         else:
             continue
         source, target, length = struct.unpack(">HHH", udp[:6])
@@ -153,6 +172,53 @@ def relayed(packets, client, outer, server, how, *sip):
                     fail("a packet to the relay names the client's own address")
         reports or unusable("no RTCP report of the client's was captured")
     print(f"outside the router: RTP {outside[0]} out, {outside[1]} in, all in the channels of {server}")
+
+
+def app(packets, path, pbx, server, far, output):
+    ours, turn = {pbx, server, far}, (server, 3478)
+    invites = {source[0] for _, source, target, payload in packets
+               if source[0] not in ours and target == (pbx, 5070) and payload.startswith(b"INVITE ")}
+    if len(invites) != 1:
+        unusable(f"INVITEs from {sorted(invites)}")
+    for _, first, sdp in descriptions(packets, invites.pop()):
+        named = set(re.findall(r"\b\d+\.\d+\.\d+\.\d+\b", sdp)) - {"0.0.0.0"} | set(candidates(sdp))
+        kinds = [set(re.findall(r" typ (\w+)", media)) for media in re.split(r"^m=", sdp, flags=re.M)[1:]]
+        if named != {server} or kinds != [{"relay"}] * 2:
+            fail(f"{first}: names {sorted(named)}, candidates {[sorted(kind) for kind in kinds]}")
+    for _, source, target, payload in packets:
+        if len(payload) >= 8 and payload[0] >> 6 == 2 and 53 not in (source[1], target[1]) \
+                and {source[0], target[0]} not in ({pbx, server}, {pbx, far}):
+            fail(f"media from {source} to {target}, past the relay")
+    counts = dict.fromkeys(((stream, way) for stream in ("sound", "pictures") for way in ("from", "to")), 0)
+    sound = {}
+    for _, source, target, payload in udp_packets(path, whole=True):
+        if turn not in (source, target):
+            if not {source[0], target[0]} <= ours and 53 not in (source[1], target[1]):
+                fail(f"at the TURN server, a packet from {source} to {target}")
+            continue
+        inner = in_turn(payload)
+        if inner is None and stun_type(payload) is None:
+            fail(f"what goes from {source} to {target} is no TURN message")
+        if inner and len(inner) >= 12 and inner[0] >> 6 == 2 and not 192 <= inner[1] <= 223:
+            stream, way = "pictures" if inner[1] & 127 else "sound", "from" if target == turn else "to"
+            counts[stream, way] += 1
+            if (stream, way) == ("sound", "to"):
+                sound[struct.unpack(">I", inner[4:8])[0]] = inner[RTP_HEADER:]
+    if min(counts.values()) < MIN_PACKETS:
+        fail(f"RTP packets in the relay's messages: {counts}")
+    with wave.open(output, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"".join(struct.pack("<h", from_mu_law(byte)) for time in sorted(sound) for byte in sound[time]))
+    print("the app names the relay alone; RTP in the relay's messages: "
+          + ", ".join(f"{count} of {stream} {way} the app" for (stream, way), count in counts.items()))
+
+
+def from_mu_law(byte):
+    byte ^= 0xFF
+    size = ((byte & 0x0F) * 8 + 0x84 << (byte >> 4 & 7)) - 0x84
+    return -size if byte & 0x80 else size
 
 
 def stun_type(payload):
@@ -330,4 +396,4 @@ def cut(packets, client, output, seconds, *times):
 
 if __name__ == "__main__":
     mode, path, *rest = sys.argv[1:]
-    {"media": media, "kept": kept, "offered": offered, "relayed": relayed, "encrypted": encrypted, "cut": cut}[mode](list(udp_packets(path)), *rest)
+    {"media": media, "kept": kept, "offered": offered, "relayed": relayed, "encrypted": encrypted, "cut": cut, "app": app}[mode](list(udp_packets(path, whole=mode == "app")), *rest)

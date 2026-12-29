@@ -12,11 +12,17 @@ srtp_kotlin_build() {
   srtp_emulator
 }
 
-# The sample has no script: this waits until both ends had time, then its Back key stops the phone, which hangs up.
 srtp_kotlin_launch() {
+  srtp_kotlin_run "$@" "port=$SRTP_TLS_PORT" transport=tls "ca_pem=$(base64 <"$SRTP_DIR/ca.pem" | tr -d '\n')" \
+    media_encryption=required "key_exchange=$1"
+}
+
+# srtp_kotlin_run <name of the call> <me> <far> <log> <option of the app>...
+# The sample has no script: this waits until both ends had time, then its Back key stops the phone, which hangs up.
+srtp_kotlin_run() {
   local keys="$1" me="$2" far="$3" log="$4" adb="$ANDROID_HOME/platform-tools/adb"
-  run_logged "$keys-run" scripts/run-android-quickstart.sh "user=$me" "password=test$me" server=10.0.2.2 "port=$SRTP_TLS_PORT" transport=tls \
-    "ca_pem=$(base64 <"$SRTP_DIR/ca.pem" | tr -d '\n')" media_encryption=required "key_exchange=$keys" synthetic=true \
+  shift 4
+  run_logged "$keys-run" scripts/run-android-quickstart.sh "user=$me" "password=test$me" server=10.0.2.2 "$@" synthetic=true \
     "auto_call=$far" no_telecom=true || return 1
   "$adb" logcat -s WiseSipQuickstart:V >"$log" 2>&1 &
   SRTP_APP_PID=$!

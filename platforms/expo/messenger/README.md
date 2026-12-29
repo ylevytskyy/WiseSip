@@ -36,7 +36,7 @@ scripts/run-expo-messenger.sh --android
 ## Launch options
 
 The gate drives the app with a query: launch arguments on iOS, the link `wisesip-messenger://launch?<query>` on Android, the address on the web. Keys:
-- `data-dir`, `account`, `transport`, `ca-file`, `ca-pem`, `synthetic`, `appearance`, `lang`, `seed`, `shots-dir`;
+- `data-dir`, `account`, `transport`, `ca-file`, `ca-pem`, `media-encryption`, `key-exchange`, `ice`, `turn`, `turn-later`, `synthetic`, `appearance`, `lang`, `seed`, `shots-dir`;
 - `script`: steps such as `wait`, `text`, `call`, `call-audio`, `answer`, `accept-key`, `open`, `screen`, `screenshot`, `hang-up`, `quit`.
 
 The full grammar is in `src/kit/launchOptions.ts`.
@@ -64,5 +64,5 @@ The live stages, `restart`, `release` and `shots` need the PBX, an unlocked Mac 
 The app doesn't protect the following, by decision; they match the Swift Messenger's limits:
 - **Chat history at rest.** Texts are end-to-end encrypted on the wire, but every text sent and received is stored as plain text in the app's SQLite store (`messenger.db` in the data directory). Only the OS protects it.
 - **Keys.** Passwords are in `expo-secure-store`: the iOS Keychain (readable after the first unlock, on this device only) and Keystore-backed storage on Android. The end-to-end key is in the iOS Keychain and, on Android, in a file wrapped with an Android Keystore key (AES-GCM). The end-to-end state is a file in the app's data, sealed with the end-to-end key.
-- **Imported CA.** A CA file is trusted in addition to the system's roots; it does not pin the PBX's certificate.
+- **Imported CA.** Over TLS the app trusts the CAs in this file alone: the system's roots are [not found](../../../docs/tls.md#ios-and-android) on iOS and Android, so a PBX with a public certificate needs the file too.
 - **Android launch links.** Android's own system log may record the link that opened the app, password included. Use test accounts only in links.

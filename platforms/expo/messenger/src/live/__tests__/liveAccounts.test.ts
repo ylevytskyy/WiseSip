@@ -33,7 +33,7 @@ async function rig(...users: string[]): Promise<Rig> {
 
 const callInfo = (id: string, state: NativeCallInfo['state'], fields: Partial<NativeCallInfo> = {}): NativeCallInfo => ({
   id, account: id.split('/')[0], direction: 'incoming', remote: 'sip:1222@pbx.test', sipCallId: 'x', state, hasVideo: false,
-  isOnHold: false, isRemoteOnHold: false, mode: 'idle', end: null, ...fields,
+  isOnHold: false, isRemoteOnHold: false, mode: 'idle', audioPath: 'normal', videoPath: 'normal', end: null, ...fields,
 });
 
 describe('LiveAccounts', () => {

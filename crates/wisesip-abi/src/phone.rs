@@ -18,7 +18,6 @@ use std::{
     collections::VecDeque,
     ffi::{CStr, c_char, c_void},
     mem::offset_of,
-    net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc},
     thread::JoinHandle,
     time::Duration,
@@ -235,14 +234,14 @@ pub(crate) fn tls_provider(
     }
 }
 
-/// A client on the account's transport: a fresh UDP socket, or a TCP connection to the server
+/// A client on the account's transport: a fresh UDP socket for the server, or a TCP connection to it
 /// (the outbound proxy when the account has one, else the registrar), with TLS on it for
 /// `Transport::Tls`, where `ca_file` is the PEM file of a CA trusted besides the OS roots.
 async fn connect(account: &Account, ca_file: Option<&str>) -> std::io::Result<Client> {
     let driver = match account.transport {
         Transport::Udp => {
-            let any: SocketAddr = ([0, 0, 0, 0], 0).into();
-            Driver::start(UdpTransport::bind(any).await?)
+            let (host, port) = account.server();
+            Driver::start(UdpTransport::bind_toward(&host, port).await?)
         }
         Transport::Tcp => {
             let (host, port) = account.server();

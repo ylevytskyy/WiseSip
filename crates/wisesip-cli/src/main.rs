@@ -6,7 +6,6 @@ mod message;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
     str::FromStr,
@@ -737,7 +736,7 @@ async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
     let driver = match transport {
         Transport::Udp => {
             let (host, port) = account.server();
-            let socket = UdpTransport::bind(udp_address_for(&host, port).await)
+            let socket = UdpTransport::bind_toward(&host, port)
                 .await
                 .map_err(|e| setup("cannot bind UDP socket", e))?;
             Driver::start(socket)
@@ -791,23 +790,6 @@ fn tls_provider(ca_file: Option<&Path>) -> std::io::Result<Arc<dyn TlsProvider>>
 #[cfg(not(feature = "tls"))]
 fn tls_provider(_ca_file: Option<&Path>) -> std::io::Result<Arc<dyn TlsProvider>> {
     Err(std::io::Error::other("no TLS provider in this build"))
-}
-
-/// Where to bind a UDP socket for the server at `host`: on IPv6 only when we have no way to an
-/// address of IPv4. A name that is not found is left to whoever sends there.
-async fn udp_address_for(host: &str, port: u16) -> SocketAddr {
-    let found = tokio::net::lookup_host((host, port)).await;
-    let found: Vec<SocketAddr> = found.map(Iterator::collect).unwrap_or_default();
-    // To connect a UDP socket sends nothing, and fails without a way.
-    let leads_to = |any: SocketAddr, server: SocketAddr| {
-        any.is_ipv4() == server.is_ipv4()
-            && std::net::UdpSocket::bind(any).is_ok_and(|socket| socket.connect(server).is_ok())
-    };
-    let ipv4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-    let ipv6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    let mut each = [ipv4, ipv6].into_iter();
-    let found = each.find(|any| found.iter().any(|server| leads_to(*any, *server)));
-    found.unwrap_or(ipv4)
 }
 
 /// A TLS connection to the registrar, trusting `ca_file` or else the system roots. The connect

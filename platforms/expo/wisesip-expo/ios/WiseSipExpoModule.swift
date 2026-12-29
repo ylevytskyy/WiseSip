@@ -9,9 +9,6 @@ struct Outgoing: @unchecked Sendable {
 
 func phoneID(_ account: Phone.Account) -> String { "\(account.user)@\(account.domain)" }
 
-/// The id of a call that is unique across the `Accounts`: Swift call ids are per phone, so it is `<PhoneId>/<core id>`.
-func callID(_ phone: String, _ call: Call) -> String { "\(phone)/\(call.id)" }
-
 func registrationOutgoing(_ phone: String, _ registration: Phone.Registration) -> Outgoing {
     var out: [String: Any] = ["phone": phone]
     switch registration {
@@ -24,62 +21,6 @@ func registrationOutgoing(_ phone: String, _ registration: Phone.Registration) -
     case .stopped: out["kind"] = "stopped"
     }
     return Outgoing(name: "onRegistrationChanged", payload: out)
-}
-
-func modeName(_ mode: Accounts.Mode) -> String {
-    switch mode {
-    case .idle: "idle"
-    case .held: "held"
-    case .private: "private"
-    case .merged: "merged"
-    }
-}
-
-func endKindName(_ kind: CallEnd.Kind) -> String {
-    switch kind {
-    case .localHangup: "localHangup"
-    case .remoteHangup: "remoteHangup"
-    case .declined: "declined"
-    case .busy: "busy"
-    case .notFound: "notFound"
-    case .rejected: "rejected"
-    case .noAnswer: "noAnswer"
-    case .cancelled: "cancelled"
-    case .missed: "missed"
-    case .localDeclined: "localDeclined"
-    case .network: "network"
-    case .media: "media"
-    case .invalidTarget: "invalidTarget"
-    case .mediaTimeout: "mediaTimeout"
-    case .sessionExpired: "sessionExpired"
-    case .noAck: "noAck"
-    case .registrationLost: "registrationLost"
-    case .phoneStopped: "phoneStopped"
-    case .unknown: "unknown"
-    }
-}
-
-/// The snapshot of a call that every call event carries (`CallInfo` of the TypeScript interface).
-@MainActor func callInfo(_ phone: String, _ call: Call) -> [String: Any] {
-    var out: [String: Any] = [
-        "id": callID(phone, call), "account": phone,
-        "direction": call.direction == .incoming ? "incoming" : "outgoing",
-        "remote": call.remote, "sipCallId": call.sipCallID,
-        "hasVideo": call.hasVideo, "isOnHold": call.isOnHold, "isRemoteOnHold": call.isRemoteOnHold,
-        "mode": modeName(call.mode),
-    ]
-    switch call.state {
-    case .calling: out["state"] = "calling"
-    case .ringing: out["state"] = "ringing"
-    case .incoming: out["state"] = "incoming"
-    case .active: out["state"] = "active"
-    case .ended(let end):
-        out["state"] = "ended"
-        var e: [String: Any] = ["kind": endKindName(end.kind), "reason": end.reason, "report": end.report]
-        if let status = end.sipStatus { e["sipStatus"] = status }
-        out["end"] = e
-    }
-    return out
 }
 
 func statsPayload(_ s: CallStats) -> [String: Any] {
@@ -114,6 +55,22 @@ func messageOutgoing(_ phone: String, _ event: MessageEvent) -> Outgoing {
     return Outgoing(name: "onMessageEvent", payload: out)
 }
 
+struct IceServerRecord: Record {
+    @Field var kind: String = ""
+    @Field var host: String = ""
+    @Field var port: Int = 0
+    @Field var user: String = ""
+    @Field var password: String = ""
+
+    static func servers(_ records: [IceServerRecord]) throws(PhoneError) -> [Phone.ICEServer] {
+        var servers: [Phone.ICEServer] = []
+        for it in records {
+            servers.append(try iceServerOf(kind: it.kind, host: it.host, port: it.port, user: it.user, password: it.password))
+        }
+        return servers
+    }
+}
+
 struct AccountRecord: Record {
     @Field var user: String = ""
     @Field var password: String = ""
@@ -124,6 +81,8 @@ struct AccountRecord: Record {
     @Field var caFile: String?
     @Field var mediaEncryption: String = "off"
     @Field var keyExchange: String = "sdes"
+    @Field var ice: String = iceUnlessNamed
+    @Field var iceServers: [IceServerRecord] = []
 
     /// The account, or the `PhoneRefused` that `add` rejects with.
     var account: Result<Phone.Account, any Error> {
@@ -131,7 +90,8 @@ struct AccountRecord: Record {
             return .success(
                 try accountOf(
                     user: user, password: password, domain: domain, port: port, transport: transport, outboundProxy: outboundProxy,
-                    caFile: caFile, mediaEncryption: mediaEncryption, keyExchange: keyExchange))
+                    caFile: caFile, mediaEncryption: mediaEncryption, keyExchange: keyExchange, ice: ice,
+                    iceServers: IceServerRecord.servers(iceServers)))
         } catch {
             return .failure(PhoneRefused(error))
         }
@@ -322,6 +282,11 @@ final class EndToEndRefused: Exception, @unchecked Sendable {
 
     func setMuted(_ phone: String, _ muted: Bool) throws { try phoneNamed(phone).isMuted = muted }
     func setCameraEnabled(_ phone: String, _ enabled: Bool) throws { try phoneNamed(phone).isCameraEnabled = enabled }
+
+    func setIceServers(_ phone: String, _ servers: [Phone.ICEServer]) throws {
+        let found = try phoneNamed(phone)
+        try refuse { () throws(PhoneError) in try found.setICEServers(servers) }
+    }
 
     func stats(_ id: String) async throws -> [String: Any]? {
         let c: Call
@@ -602,6 +567,11 @@ public final class WiseSipExpoModule: Module {
 
         AsyncFunction("setCameraEnabled") { (phone: String, enabled: Bool, promise: Promise) in
             self.run(promise) { host in try host.setCameraEnabled(phone, enabled); return nil }
+        }
+
+        AsyncFunction("setIceServers") { (phone: String, servers: [IceServerRecord], promise: Promise) in
+            let servers = Result { () throws(PhoneError) in try IceServerRecord.servers(servers) }.mapError { PhoneRefused($0) }
+            self.run(promise) { host in try host.setIceServers(phone, servers.get()); return nil }
         }
 
         AsyncFunction("stats") { (call: String, promise: Promise) in

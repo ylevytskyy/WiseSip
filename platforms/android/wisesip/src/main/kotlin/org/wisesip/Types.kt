@@ -29,10 +29,77 @@ enum class KeyExchange(internal val code: Int) {
     Sdes(0),
 
     /**
-     * By a DTLS handshake between the two ends of the media (RFC 5764). This SDK has no ICE, so a server that sends its
-     * handshake only to the address in the call description (Asterisk) does not reach a phone behind NAT.
+     * By a DTLS handshake between the two ends of the media (RFC 5764). A server that sends its handshake only to the
+     * address in the call description (Asterisk) reaches a phone behind NAT only with [Account.ice].
      */
     Dtls(1),
+}
+
+/** Whether calls look for a way through routers (ICE, RFC 8445); [code] is the C ABI's `WS_ICE_*`. */
+enum class Ice(internal val code: Int) {
+    /** Media goes to the address in the far end's call description. */
+    Off(0),
+
+    /**
+     * The best way that works: direct, through routers, else by a TURN server. A far end without ICE is called as with
+     * [Off], but with the public address that a server told, if any.
+     */
+    On(1),
+
+    /**
+     * By a TURN server only: the call description and the media show the far end no address of the phone (SIP's own
+     * headers still have it). Without a relay there is no call: it ends with [CallEndKind.Media].
+     */
+    RelayOnly(2),
+}
+
+/**
+ * A STUN or TURN server. [host]: an address (IPv6 without brackets) or a name; no port, no "turn:". [port] 0: 3478, or
+ * 5349 for [Kind.TurnTls]. [user] and [password]: for TURN only, which needs both. No event, no error and no printed text
+ * has the password.
+ */
+data class IceServer(
+    val kind: Kind,
+    val host: String,
+    val port: Int = 0,
+    val user: String = "",
+    val password: String = "",
+) {
+    /** What a server is and how it is reached; [code] is the C ABI's `WS_ICE_SERVER_*`. */
+    enum class Kind(internal val code: Int) {
+        /** Tells the phone its public address, over UDP. */
+        Stun(1),
+
+        /** Relays media; reached over UDP. Without a [Stun] it tells the public address too. */
+        TurnUdp(2),
+
+        /** Relays media; reached over TCP, for networks that block UDP. */
+        TurnTcp(3),
+
+        /** Relays media; reached over TLS. The server's certificate is verified, which needs [Account.caFile]. */
+        TurnTls(4),
+    }
+
+    /** Never prints the password. */
+    override fun toString(): String = "IceServer(kind=$kind, host=$host, port=$port, user=$user)"
+}
+
+/** The way of a call's audio or video, for an account with ICE. */
+enum class MediaPath {
+    /** Nothing is known to be wrong: there is a way, it is still looked for, or the call goes without ICE. */
+    Normal,
+
+    /**
+     * The far end has not answered for 15 s: what is sent may be lost. After 30 s without an answer the phone stops sending
+     * the stream for good; a call none of whose streams has a way then ends with [CallEndKind.MediaTimeout].
+     */
+    Interrupted,
+
+    /**
+     * No way was found in 15 s. The phone looks for about 25 s more, but a call in which nothing is heard ends with
+     * [CallEndKind.MediaTimeout] 30 s after the answer.
+     */
+    Failed,
 }
 
 enum class Direction { Outgoing, Incoming }
@@ -40,10 +107,15 @@ enum class Direction { Outgoing, Incoming }
 /**
  * Where a phone registers and as whom. [outboundProxy] ("host:port" or "host"), when set, is
  * where the phone sends its requests instead of resolving [domain]. [caFile], for [Transport.Tls]
- * only: the path of a PEM file with the certificate(s) of a CA to trust besides the system's roots
- * (a private CA); null for the system's roots alone. A file that cannot be read or holds no
- * certificate fails the registration, not the start. [mediaEncryption]: whether calls carry encrypted media; anything but
+ * and for an [IceServer.Kind.TurnTls] server: the path of a PEM file with the certificate(s) of the CAs to trust.
+ * The Core does not find Android's own roots, so with null it trusts no server, not even one with a public
+ * certificate. A file that cannot be read or holds no certificate fails the registration of a phone that needs it, not the start.
+ * [mediaEncryption]: whether calls carry encrypted media; anything but
  * [MediaEncryption.Off] needs [Transport.Tls], and fails the registration without it. [keyExchange] counts only then.
+ * [ice]: whether calls look for a way through routers; it works over every transport and with every encryption.
+ * [iceServers]: the STUN and TURN servers the phone asks when a call begins; no effect with [Ice.Off]. At most one is a
+ * [IceServer.Kind.Stun]. Of the TURN servers the first that gives a relay has the call; those over UDP are asked first.
+ * [Phone.setIceServers] replaces them while the phone runs. A server that cannot be makes the start throw.
  */
 data class Account(
     val user: String,
@@ -55,11 +127,13 @@ data class Account(
     val caFile: String? = null,
     val mediaEncryption: MediaEncryption = MediaEncryption.Off,
     val keyExchange: KeyExchange = KeyExchange.Sdes,
+    val ice: Ice = Ice.Off,
+    val iceServers: List<IceServer> = emptyList(),
 ) {
-    /** Never prints the password. */
+    /** Never prints the password, nor that of a server. */
     override fun toString(): String =
         "Account(user=$user, domain=$domain, port=$port, transport=$transport, outboundProxy=$outboundProxy, caFile=$caFile, " +
-            "mediaEncryption=$mediaEncryption, keyExchange=$keyExchange)"
+            "mediaEncryption=$mediaEncryption, keyExchange=$keyExchange, ice=$ice, iceServers=$iceServers)"
 }
 
 /** Where the phone's audio and pictures come from. */

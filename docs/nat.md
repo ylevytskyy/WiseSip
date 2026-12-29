@@ -3,7 +3,8 @@
 Back to the [README](../README.md).
 
 A phone behind a router has a private address, which the other side cannot send media to. WiseSip is getting its own STUN, TURN and
-ICE for this. **The work is under way:** what there is today is in the Core, the `wisesip` CLI and the C interface; the SDKs have no setting for it yet. It takes calls through
+ICE for this. **The work is under way:** what there is today is in the Core, the `wisesip` CLI, the C interface and the SDKs for Swift, Kotlin
+and Expo; those for .NET and Python have no setting for it yet. It takes calls through
 a router that keeps one public port for a phone's socket; it has been tested with Linux routers only. Where nothing goes directly,
 such as behind a router that gives a phone another public port for every destination, or in a network that blocks UDP, a call can go
 through a TURN server.
@@ -14,7 +15,8 @@ through a TURN server.
 | ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default: audio and video, with SDES or DTLS keys or without, with the phone's own addresses, IPv4 and IPv6, and the public one |
 | TURN (a relay) | `--turn <server>` for the same calls, over UDP; `--turn-tcp` and `--turn-tls` for networks that block UDP. `--ice relay` sends all media that way |
 | C interface | `ice` and `ice_servers` of `WsPhoneConfig`: [below](#from-c) |
-| Swift, Kotlin, Expo, .NET and Python | No setting yet: their calls go without ICE |
+| Swift, Kotlin and Expo | `ice` and `iceServers` of the account: [below](#from-swift-kotlin-and-expo) |
+| .NET and Python | No setting yet: their calls go without ICE |
 
 Without these, a call from behind a router needs a server that sends media back to where it came from, as Asterisk does with
 `rtp_symmetric=yes`. Use SDES keys there, not DTLS: see [Encrypted media](srtp.md#limits). With ICE both work.
@@ -96,8 +98,8 @@ What to know:
 - **Each address makes the offer longer,** by about 170 bytes for each of audio and video. Over UDP a call with a login can need more
   than the 1,470 bytes or so that fit in one packet. It goes in fragments then, and some networks drop those, so that the call is never
   answered: take SIP over TCP or TLS there.
-- **`wisesip` over UDP** takes an IPv6 socket when it has no way to an IPv4 address of the server. A phone of the C interface always has an
-  IPv4 socket for SIP over UDP: in a network that has IPv6 only it needs TCP or TLS.
+- **SIP over UDP** takes an IPv6 socket when the phone starts and has no way to an IPv4 address of the server, and keeps the one it
+  took: a phone that moves between such networks needs TCP or TLS, or a new start.
 - **In Asterisk,** `rtp_ipv6=yes` on the endpoint makes it offer both.
 
 ## When the way is lost
@@ -204,6 +206,61 @@ These are the last fields of `WsPhoneConfig`, so a program that was compiled wit
   the same. No event tells which pair of addresses the call has.
 - **No password** of a server is in an event, in a reason or in the Core's log.
 
+## From Swift, Kotlin and Expo
+
+The setting and the servers are part of the account. In Swift:
+
+```swift
+let turn = Phone.ICEServer(.turnUDP, host: "turn.example.com", user: "anna", password: password)
+let phone = try await Phone.register(Phone.Account(user: "1001", password: secret, domain: "sip.example.com",
+    ice: .on, iceServers: [Phone.ICEServer(.stun, host: "stun.example.com"), turn]))
+```
+
+In Kotlin:
+
+```kotlin
+val turn = IceServer(IceServer.Kind.TurnUdp, "turn.example.com", user = "anna", password = password)
+val phone = Phone.register(Account(user = "1001", password = secret, domain = "sip.example.com",
+    ice = Ice.On, iceServers = listOf(IceServer(IceServer.Kind.Stun, "stun.example.com"), turn)))
+```
+
+With the Expo module:
+
+```ts
+const id = await phone.add({
+  user: '1001', password: secret, domain: 'sip.example.com', port: 5060, transport: 'udp', outboundProxy: null,
+  ice: 'on',
+  iceServers: [
+    { kind: 'stun', host: 'stun.example.com' },
+    { kind: 'turnUdp', host: 'turn.example.com', user: 'anna', password },
+  ],
+});
+```
+
+| | Swift | Kotlin | Expo |
+| --- | --- | --- | --- |
+| Off, the default | `.off` | `Ice.Off` | `'off'` |
+| On | `.on` | `Ice.On` | `'on'` |
+| Relay only | `.relayOnly` | `Ice.RelayOnly` | `'relayOnly'` |
+| TURN over UDP, TCP, TLS | `.turnUDP`, `.turnTCP`, `.turnTLS` | `TurnUdp`, `TurnTcp`, `TurnTls` | `'turnUdp'`, `'turnTcp'`, `'turnTls'` |
+| Replace the servers | `phone.setICEServers(_:)` | `phone.setIceServers(…)` | `phone.setIceServers(id, …)` |
+| The way of a call | `call.audioPath`, `call.videoPath` | the same, each a `StateFlow` | the same, in `CallInfo` |
+
+- **What cannot be is refused** as [in C](#from-c), when the phone starts and when the servers are replaced, with the SDK's own errors:
+  `invalidArgument` and `unsupported`. The Expo module refuses an unknown setting or kind with `invalidArgument`.
+- **Replacing the servers** is for calls that begin afterwards, and takes the whole list. The account that the app saved, and `account` of the
+  running phone, stay as they were: save the new servers with the account too, if the app starts its phones from it.
+- **An account that is saved** (`Codable` in Swift, the push store in Kotlin) keeps the setting and the servers with their passwords. One that
+  was saved by an earlier version has ICE off. The text that an account or a server prints has no password.
+- **The way of a call** is `normal`, `interrupted` or `failed`, for the audio and the video apart, [as above](#when-the-way-is-lost). It says
+  `normal` for a call without ICE as well, and while a way is still looked for. When the call ends for want of one, its end reason says so.
+- **With "relay only" and no relay** a call ends with the reason `media` (Swift `.media`, Kotlin `CallEndKind.Media`, Expo `'media'`). As in C,
+  nothing tells the app why there was no relay, such as a wrong password.
+- **TURN over TLS on iOS and Android needs `caFile`** in the account: the system's own roots are [not found](tls.md#ios-and-android) there yet,
+  so without it even a server with a public certificate is refused, and the app is not told.
+- **An older native part of the Expo module** knows nothing of ICE: `setIceServers`, and `add` with `ice` other than `'off'`, are refused with
+  `unsupported`, so a call never goes out without the relay that the app asked for.
+
 ## Try it
 
 Two phones on one machine, without a relay, through the small test proxy of this repository. The extensions for audio calls of the
@@ -265,7 +322,13 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 | `v6only-relay` | A client without any IPv4 address calls an Asterisk without any of IPv6: the sound goes through coturn, which has both, for an extension without ICE too |
 | `relay-v6` | A client with IPv4 only calls an Asterisk whose media works over IPv6 only: the sound goes through coturn, from its IPv6 address (SIP over TCP). Then a call with `--ice relay` through a coturn that refuses to give an address of each family |
 | `v6only-nat64` | Like `v6only-relay` without a TURN server, in a network with a NAT64. A video call with DTLS keys goes on there after 35 s on hold |
+| `v6only-abi` | From the same network, a call by the C program with SIP over UDP |
 | `path-cut` | Calls that nobody holds, that we hold and that the far end holds go on after a break of 2 s. When the way is gone for good, each end is told once, sends no media after 30 s and ends its call by itself. A call begun then is told that ICE found no way |
+
+`scripts/verify-sdks.sh ice-swift ice-kotlin ice-expo-ios ice-expo-android` makes a video call from each sample app, on the iOS simulator and an
+Android emulator, with "relay only": through an Asterisk and a coturn of its own, in Docker. The descriptions that the app sends name the
+relay alone, all of its media goes through it, and each end gets the sound and the pictures of the other. The Expo app then makes a second call
+with a TURN server that its phone was given while it ran.
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
 `crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs`,

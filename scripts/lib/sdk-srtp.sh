@@ -66,6 +66,11 @@ srtp_stop_call() {
 
 srtp_cleanup() {
   srtp_stop_call
+  srtp_clean_devices
+}
+
+# What the calls leave on the simulator and the emulator, and this run's directory.
+srtp_clean_devices() {
   # The Expo and Swift messengers keep the test accounts' passwords in the simulator's Keychain, by their access group.
   local db="$HOME/Library/Developer/CoreSimulator/Devices/${SRTP_UDID:-none}/data/Library/Keychains/keychain-2-debug.db"
   if [[ -n "$SRTP_UDID" && -f "$db" ]]; then
@@ -169,18 +174,30 @@ srtp_encode() { python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quot
 # What the messenger samples do by themselves: the call, 8 s of it, the hang-up. Its options are those of LaunchOptions.
 srtp_script() { echo "wait=1,call=$1,wait=9,hang-up,wait=2,quit"; }
 
-# srtp_expo <ios|android> <sdes|dtls> <me> <far> <log>: scripts/run-expo-messenger.sh in the background, the app launched.
+# srtp_expo <ios|android> <sdes|dtls> <me> <far> <log>: the Expo app with encryption over TLS.
 srtp_expo() {
+  local options="transport=tls&media-encryption=required&key-exchange=$2"
+  if [[ "$1" == ios ]]; then
+    options+="&ca-file=$SRTP_DIR/ca.pem"
+  else
+    options+="&ca-pem=$(srtp_encode "$(base64 <"$SRTP_DIR/ca.pem" | tr -d '\n')")"
+  fi
+  srtp_expo_run "$1" "$2" "$3" "$4" "$5" "$SRTP_TLS_PORT" "$options"
+}
+
+# srtp_expo_run <ios|android> <name of the call> <me> <far> <log> <port> <options>: scripts/run-expo-messenger.sh in the
+# background, the app launched and registered.
+srtp_expo_run() {
   local platform="$1" keys="$2" me="$3" far="$4" log="$5" query host=127.0.0.1
   if [[ "$platform" == ios ]]; then
     # Launch arguments: the values go as they are.
-    query="ca-file=$SRTP_DIR/ca.pem&data-dir=$SRTP_DIR/expo-$keys&script=$(srtp_script "$far")"
+    query="data-dir=$SRTP_DIR/expo-$keys&script=$(srtp_script "$far")"
   else
     host=10.0.2.2
-    query="ca-pem=$(srtp_encode "$(base64 <"$SRTP_DIR/ca.pem" | tr -d '\n')")&script=$(srtp_encode "$(srtp_script "$far")")"
+    query="script=$(srtp_encode "$(srtp_script "$far")")"
     "$ANDROID_HOME/platform-tools/adb" shell pm clear org.wisesip.messenger.expo >/dev/null 2>&1 || true
   fi
-  query="account=$me:test$me@$host:$SRTP_TLS_PORT&transport=tls&media-encryption=required&key-exchange=$keys&synthetic=1&$query"
+  query="account=$me:test$me@$host:$6&$7&synthetic=1&$query"
   : >"$log"
   scripts/run-expo-messenger.sh "--$platform" --log "$log" -- "$query" >"${log%-app.log}-run.log" 2>&1 &
   SRTP_APP_PID=$!

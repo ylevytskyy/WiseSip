@@ -1,131 +1,10 @@
 package org.wisesip.internal
 
-import java.io.Closeable
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.nio.ByteBuffer
-import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
-import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
-
-private const val WAIT_MS = 30_000L
-private const val REALM = "test"
-
-private fun await(what: String, seen: () -> Any = { "" }, condition: () -> Boolean) {
-    val deadline = System.nanoTime() + WAIT_MS * 1_000_000
-    while (!condition()) {
-        if (System.nanoTime() > deadline) fail("no $what within $WAIT_MS ms: ${seen()}")
-        Thread.sleep(10)
-    }
-}
-
-/** A UDP socket on the loopback interface; what [answer] makes of a packet goes back to its sender. */
-private open class Udp(private val answer: (ByteArray) -> List<ByteArray>) : Closeable {
-    private val socket = DatagramSocket(0, InetAddress.getLoopbackAddress())
-    val port: Int = socket.localPort
-
-    init {
-        thread(isDaemon = true, name = "udp-$port") {
-            val packet = DatagramPacket(ByteArray(4_096), 4_096)
-            try {
-                while (true) {
-                    packet.length = 4_096
-                    socket.receive(packet)
-                    for (bytes in answer(packet.data.copyOf(packet.length))) {
-                        socket.send(DatagramPacket(bytes, bytes.size, packet.socketAddress))
-                    }
-                }
-            } catch (_: java.net.SocketException) {
-                // closed
-            }
-        }
-    }
-
-    override fun close() = socket.close()
-}
-
-/** What a STUN or TURN server was asked: the method, and the user of a request that had the right password. */
-private data class Asked(val method: String, val user: String?)
-
-/** A STUN and TURN server that gives nothing, but looks whether the password of a request is [password]. */
-private class Server(private val password: String, val asked: CopyOnWriteArrayList<Asked> = CopyOnWriteArrayList()) :
-    Udp({ packet -> listOfNotNull(answerOf(packet, password, asked)) }) {
-
-    private companion object {
-        fun attribute(type: Int, value: ByteArray): ByteArray =
-            ByteBuffer.allocate(4 + (value.size + 3) / 4 * 4).putShort(type.toShort()).putShort(value.size.toShort()).put(value).array()
-
-        fun answerOf(packet: ByteArray, password: String, asked: MutableList<Asked>): ByteArray? {
-            val type = ByteBuffer.wrap(packet).short.toInt()
-            if (type == 0x0001) {
-                asked += Asked("binding", null)
-                return null
-            }
-            if (type != 0x0003) return null
-            var user = ""
-            var at = 20
-            while (at + 4 <= packet.size) {
-                val kind = ByteBuffer.wrap(packet, at, 2).short.toInt()
-                val length = ByteBuffer.wrap(packet, at + 2, 2).short.toInt()
-                val value = packet.copyOfRange(at + 4, at + 4 + length)
-                if (kind == 0x0006) user = String(value)
-                if (kind == 0x0008) {
-                    // RFC 8489 14.5: over all before it, with a length that ends behind it.
-                    val key = MessageDigest.getInstance("MD5").digest("$user:$REALM:$password".toByteArray())
-                    val signed = packet.copyOf(at).also { ByteBuffer.wrap(it).putShort(2, (at + 24 - 20).toShort()) }
-                    val mac = Mac.getInstance("HmacSHA1").apply { init(SecretKeySpec(key, "HmacSHA1")) }.doFinal(signed)
-                    asked += Asked("allocate", user.takeIf { mac.contentEquals(value) })
-                    return refusal(packet, 403)
-                }
-                at += 4 + (length + 3) / 4 * 4
-            }
-            return refusal(packet, 401)
-        }
-
-        fun refusal(request: ByteArray, code: Int): ByteArray {
-            val body = attribute(0x0009, byteArrayOf(0, 0, (code / 100).toByte(), (code % 100).toByte())) +
-                attribute(0x0014, REALM.toByteArray()) + attribute(0x0015, "nonce".toByteArray())
-            return ByteBuffer.allocate(20 + body.size).putShort(0x0113).putShort(body.size.toShort())
-                .put(request, 4, 16).put(body).array()
-        }
-    }
-}
-
-/** The SIP server of one phone: it registers the phone and answers its calls with [answer], or refuses them with 486. */
-private class SipServer(
-    private val answer: String? = null,
-    val offers: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
-) : Udp({ packet -> listOfNotNull(replyTo(String(packet), answer, offers)?.toByteArray()) }) {
-    private companion object {
-        fun replyTo(request: String, answer: String?, offers: MutableList<String>): String? {
-            val lines = request.substringBefore("\r\n\r\n").split("\r\n")
-            val method = lines[0].substringBefore(' ')
-            if (method == "ACK" || method == "SIP/2.0" || method.isBlank()) return null
-            fun of(name: String) = lines.filter { it.startsWith("$name:", ignoreCase = true) }
-            var body = ""
-            var status = "200 OK"
-            if (method == "INVITE") {
-                offers += request.substringAfter("\r\n\r\n")
-                if (answer == null) status = "486 Busy Here" else body = answer
-            }
-            val head = mutableListOf("SIP/2.0 $status")
-            head += of("Via") + of("From") + of("To").map { if (";tag=" in it) it else "$it;tag=far" }
-            head += of("Call-ID") + of("CSeq") + "Expires: 600"
-            head += if (method == "INVITE") listOf("Contact: <${lines[0].split(' ')[1]}>") else of("Contact")
-            if (body.isNotEmpty()) head += "Content-Type: application/sdp"
-            head += "Content-Length: ${body.length}"
-            return head.joinToString("\r\n", postfix = "\r\n\r\n") + body
-        }
-    }
-}
 
 private data class Event(val change: Int, val iceStream: Int, val regState: Int, val end: Int)
 
@@ -312,12 +191,7 @@ class IceTest {
     @Test
     fun aWayThatIsNotFoundIsToldWithItsStream() {
         Udp { emptyList() }.use { silent ->
-            val answer = listOf(
-                "v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "c=IN IP4 127.0.0.1", "t=0 0", "a=ice-ufrag:farr",
-                "a=ice-pwd:farawayfarawayfaraway1234", "m=audio ${silent.port} RTP/AVP 0", "a=rtcp-mux", "a=sendrecv",
-                "a=candidate:1 1 UDP 2130706431 127.0.0.1 ${silent.port} typ host",
-            ).joinToString("\r\n", postfix = "\r\n")
-            SipServer(answer).use { sip ->
+            SipServer(answerWithIce(silent.port)).use { sip ->
                 withPhone(sip, ON, Servers()) { phone, events ->
                     Native.dial(phone, "1003", false)
                     assertEquals(STREAM_AUDIO, events.awaitChange(CHANGE_ICE_FAILED).iceStream)

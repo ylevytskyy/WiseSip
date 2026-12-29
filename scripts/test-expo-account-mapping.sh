@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The account mapping of the Expo module's iOS half (platforms/expo/wisesip-expo/ios/AccountMapping.swift), tested on macOS: a
-# throwaway Swift package over the Swift SDK takes that file and ios/Tests/AccountMappingTests.swift.
+# The mapping of accounts and calls in the Expo module's iOS half (platforms/expo/wisesip-expo/ios/{Account,Call}Mapping.swift),
+# tested on macOS: a throwaway Swift package over the Swift SDK takes those files, ios/Tests and the SDK's own fake Core.
 # Usage: scripts/test-expo-account-mapping.sh   (needs platforms/swift/WiseSipCore.xcframework: scripts/build-apple-xcframework.sh)
 # Exit: that of swift test.
 set -euo pipefail
@@ -10,8 +10,9 @@ IOS="$ROOT_DIR/platforms/expo/wisesip-expo/ios"
 # Kept between runs: the SDK is compiled once.
 PACKAGE="$ROOT_DIR/platforms/swift/.build/expo-account-mapping"
 mkdir -p "$PACKAGE/Sources/AccountMapping" "$PACKAGE/Tests/AccountMappingTests"
-cp "$IOS/AccountMapping.swift" "$PACKAGE/Sources/AccountMapping/"
-cp "$IOS/Tests/AccountMappingTests.swift" "$PACKAGE/Tests/AccountMappingTests/"
+cp "$IOS/AccountMapping.swift" "$IOS/CallMapping.swift" "$PACKAGE/Sources/AccountMapping/"
+cp "$IOS/Tests/AccountMappingTests.swift" "$IOS/Tests/CallMappingTests.swift" "$ROOT_DIR/platforms/swift/Tests/WiseSipTests/FakeCore.swift" \
+  "$PACKAGE/Tests/AccountMappingTests/"
 cat >"$PACKAGE/Package.swift" <<EOF
 // swift-tools-version: 6.0
 import PackageDescription

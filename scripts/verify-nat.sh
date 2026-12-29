@@ -39,6 +39,7 @@
 #                      with ICE and one without; the network translates SIP to the PBX and nothing else
 #     v6only-nat64     the same in a network with NAT64, without a STUN or TURN server. Then a video call with DTLS keys, which
 #                      goes on after 35 s on hold
+#     v6only-abi       a call to Asterisk from there by a program in C, on the C interface alone, with SIP over UDP
 #     relay-v6         a client with IPv4 only calls Asterisk, whose media works over IPv6 only: through the TURN server, from its
 #                      IPv6 address. Then through one that refuses to give an address of each family, with `--ice relay`
 #
@@ -52,10 +53,10 @@ source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
 source scripts/lib/families-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|v6only-abi|relay-v6>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|relay-v6) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|v6only-abi|relay-v6) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -79,7 +80,7 @@ if [[ -n "${WISESIP_NAT_CLI:-}" ]]; then
 else
   build_linux_cli >"$LOGS/build.log" 2>&1 || setup_error "the Linux build failed: $(tail -n 1 "$LOGS/build.log")"
 fi
-if [[ " $* " == *" relay-abi "* ]]; then
+if [[ " $* " == *"-abi "* ]]; then
   build_linux_c >"$LOGS/build-c.log" 2>&1 || setup_error "the build for C failed: $(tail -n 1 "$LOGS/build-c.log")"
 fi
 
@@ -856,6 +857,22 @@ stage_six_relay() {
   relay_released "$before"
 }
 
+# SIP over UDP needs a socket of IPv6 there, which the phone of the C interface has to find out by itself.
+stage_six_abi() {
+  local before name="$LOG_DIR/9001"
+  have_families inet6 inet
+  nat64_for all || setup_error "the gateway"
+  docker exec "$NAT-pbx" asterisk -rx 'pjsip set logger on' >/dev/null
+  before="$(pbx_lines)"
+  docker exec "$NAT-client" /work/target/release/relay-call call 9001 --user 1251 --password test1251 --domain "$PBX_NAME" --port 5070 \
+    --ice on --duration 8 --audio-source tone:440 --audio-sink "file:/work/$name.wav" >"$name.out" 2>&1 \
+    || fail "the call in C: $(tail -n 1 "$name.out")"
+  pbx_completed "$before"
+  tr -d '\r' <"$LOG_DIR/asterisk.log" | grep -A1 '^<--- Received SIP request .* from UDP:' | grep -q '^INVITE sip:9001@' \
+    || fail "Asterisk did not get the call over UDP"
+  heard "$name.wav" 440 "the echo in C" || fail "the program in C does not hear the echo"
+}
+
 # SIP goes over TCP: with an address of each family the INVITE is too long for one packet over UDP.
 stage_four_relay() {
   local before
@@ -961,6 +978,10 @@ for STAGE in "$@"; do
     v6only-nat64)
       rig six
       stage_six_nat64
+      echo "PASS $STAGE" ;;
+    v6only-abi)
+      rig six
+      stage_six_abi
       echo "PASS $STAGE" ;;
     relay-v6)
       rig four

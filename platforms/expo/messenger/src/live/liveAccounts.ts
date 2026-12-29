@@ -2,17 +2,17 @@
 // phone (`WiseSipPhone & WiseSipMessaging`: the native module on iOS and Android, the simulated phone on the web and in
 // Jest). It runs the phone's accounts, maps its events to `AppEvent` and sends the app's texts.
 import {
-  type Account, type AccountsOptions, type CallId, type CallInfo, type CallState, MessageFailure, type MessageEvent,
-  type MessageId, PhoneException, type PhoneEvent, type PhoneId, phoneIdOf, type Registration, type WiseSipMessaging,
-  type WiseSipPhone,
+  type Account, type AccountsOptions, type CallId, type CallInfo, type CallState, type IceServer, MessageFailure, type MessageEvent,
+  type MessageId, PhoneException, type PhoneEvent, type PhoneId, phoneIdOf, type Registration, type WiseSipIce,
+  type WiseSipMessaging, type WiseSipPhone,
 } from 'wisesip-expo/src/types';
 
 import type { AccountsControlling } from '../kit/accountService';
 import { type AppEvent, type CallHandleID, type CallPhase, type ChatBackend, SendError, type RegistrationState } from '../kit/appEvent';
 import { CallHandleMint } from '../kit/callHandles';
 
-/** The phone the adapters drive. */
-export type MessengerPhone = WiseSipPhone & WiseSipMessaging;
+/** The phone the adapters drive; the simulated one has no ICE. */
+export type MessengerPhone = WiseSipPhone & WiseSipMessaging & Partial<WiseSipIce>;
 
 interface Added {
   phone: PhoneId;
@@ -68,6 +68,13 @@ export class LiveAccounts implements AccountsControlling, ChatBackend {
       if (this.added.get(account.user) === entry) this.added.delete(account.user);
       throw error;
     }
+  }
+
+  async setIceServers(user: string, servers: IceServer[]): Promise<void> {
+    const entry = this.added.get(user);
+    if (!entry) throw new PhoneException('invalidArgument');
+    if (!this.phone.setIceServers) throw new PhoneException('unsupported');
+    await this.phone.setIceServers(entry.phone, servers);
   }
 
   async remove(user: string): Promise<void> {
@@ -283,6 +290,7 @@ export class LiveAccounts implements AccountsControlling, ChatBackend {
     return this.remember({
       id: callId, account: phone, direction: 'outgoing', remote: peer, sipCallId: '', state: 'calling', end: null,
       hasVideo: video, isOnHold: false, isRemoteOnHold: false, mode: 'idle',
+      audioPath: 'normal', videoPath: 'normal',
     }, user);
   }
 

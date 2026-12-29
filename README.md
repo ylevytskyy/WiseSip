@@ -16,7 +16,7 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 
 > **Status: pre-1.0.** Voice and video calls, several accounts and encrypted chat work today, tested against
 > Asterisk. Calls can be encrypted ([SRTP](docs/srtp.md), off by default). [NAT traversal](docs/nat.md) is under way: STUN,
-> ICE and TURN take calls through a router in the CLI (tested with Linux ones), not yet in the SDKs. The
+> ICE and TURN take calls through a router (tested with Linux ones), not yet in the SDKs for .NET and Python. The
 > SDKs are built from this checkout rather than installed from a registry. See the [roadmap](#roadmap).
 
 ## Why WiseSip
@@ -40,8 +40,8 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 - **Voice:** G.711, DTMF (RFC 4733 telephone events), mute, hold and resume, call statistics.
 - **Encrypted media:** SRTP for audio and video, with keys from SDES or DTLS, over TLS signalling; off, optional or
   required for each account ([details](docs/srtp.md)).
-- **NAT traversal, in progress:** our own STUN, ICE and TURN client (over UDP, TCP and TLS) for voice and video, in
-  the CLI only and off by default ([details](docs/nat.md)).
+- **NAT traversal, in progress:** our own STUN, ICE and TURN client (over UDP, TCP and TLS) for voice and video, off
+  by default, in the CLI and the C, Swift, Kotlin and Expo interfaces ([details](docs/nat.md)).
 - **Chat:** text over SIP MESSAGE, with optional end-to-end encryption (Olm), in the Swift, Kotlin and Expo SDKs
   ([ADR 0010](docs/adr/0010-sip-messaging-and-e2e.md)).
 - **Several accounts at once:** one `Phone` per account under an `Accounts` type, call waiting, and a Core audio

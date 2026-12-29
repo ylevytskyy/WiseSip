@@ -337,9 +337,11 @@ extension CoreEvent {
         return event
     }
 
-    static func call(_ change: CoreCallChange, _ info: CoreCallInfo) -> CoreEvent {
-        CoreEvent(
+    static func call(_ change: CoreCallChange, _ info: CoreCallInfo, stream: CoreStream? = nil) -> CoreEvent {
+        var event = CoreEvent(
             kind: .call, change: change, registration: CoreRegistration(state: .registered, expires: 300), call: info)
+        event.stream = stream
+        return event
     }
 
     static func registration(

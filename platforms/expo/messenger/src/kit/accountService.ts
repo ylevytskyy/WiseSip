@@ -3,7 +3,7 @@
 // state its new key cannot open (`newIdentity`), refuses an unreadable one (`stateUnreadable`, the file kept), and on a
 // failed save stops the account, deletes the file (or marks it stale) and reports `stateSaveFailed`. This service keeps
 // the app's half: profiles, passwords, statuses, notices, and the order of a removal.
-import type { Account, KeyExchange, MediaEncryption, Transport } from 'wisesip-expo/src/types';
+import type { Account, Ice, IceServer, KeyExchange, MediaEncryption, Transport } from 'wisesip-expo/src/types';
 
 import { formErrorText } from './accountForm';
 import type { AppEvent, RegistrationState } from './appEvent';
@@ -18,6 +18,8 @@ export interface AccountsControlling {
    * when the native side reports this account's `stateSaveFailed` message event (it has stopped the account already).
    */
   add(account: Account, namespace: string, stateSaveFailed: () => void): Promise<{ newIdentity: boolean }>;
+  /** `WiseSipIce.setIceServers`: replaces the ICE servers of the running account of `user`. */
+  setIceServers(user: string, servers: IceServer[]): Promise<void>;
   /** Stops the account of `user` and takes it out; an unknown user does nothing. */
   remove(user: string): Promise<void>;
   /** `WiseSipMessaging.forgetEndToEnd`: deletes the user's key and state. */
@@ -70,10 +72,15 @@ export interface AccountServiceOptions {
   failInterruptedSends?: () => void;
 }
 
+const sameServers = (a: readonly IceServer[], b: readonly IceServer[]): boolean =>
+  a.length === b.length && a.every((s, i) =>
+    s.kind === b[i].kind && s.host === b[i].host && s.port === b[i].port && s.user === b[i].user && s.password === b[i].password);
+
 const sameAccount = (a: Account, b: Account): boolean =>
   a.user === b.user && a.password === b.password && a.domain === b.domain && a.port === b.port &&
   a.transport === b.transport && a.outboundProxy === b.outboundProxy && a.caFile === b.caFile &&
-  a.mediaEncryption === b.mediaEncryption && a.keyExchange === b.keyExchange;
+  a.mediaEncryption === b.mediaEncryption && a.keyExchange === b.keyExchange && a.ice === b.ice &&
+  sameServers(a.iceServers ?? [], b.iceServers ?? []);
 
 /** The SDK's reason for a refused start: a `PhoneException`'s code, else the error's message. */
 function reasonOf(error: unknown): string {
@@ -92,9 +99,13 @@ export class AccountService {
   static readonly stateSaveFailed: AccountFailureReason = 'stateSaveFailed';
   static readonly noPassword: AccountFailureReason = 'noPassword';
 
-  /** The media encryption of every account this service starts from now on (absent: the SDK's own, off). Not in the profiles: the app has no screen for it. */
+  /** The media encryption and ICE of every account this service starts from now on (absent: the SDK's own, off). Not in the profiles: the app has no screen for them. */
   mediaEncryption?: MediaEncryption;
   keyExchange?: KeyExchange;
+  ice?: Ice;
+  iceServers?: IceServer[];
+  /** What each account's ICE servers are replaced with once it runs (absent: they stay). */
+  laterIceServers?: IceServer[];
 
   /** The account each user was last added with: what a later edit is compared with. */
   private running = new Map<string, Account>();
@@ -248,6 +259,8 @@ export class AccountService {
     };
     if (this.mediaEncryption !== undefined) account.mediaEncryption = this.mediaEncryption;
     if (this.keyExchange !== undefined) account.keyExchange = this.keyExchange;
+    if (this.ice !== undefined) account.ice = this.ice;
+    if (this.iceServers !== undefined) account.iceServers = this.iceServers;
     const caFiles = this.options.caFiles;
     if (profile.caFileName !== null && caFiles) account.caFile = caFiles.path(profile.caFileName);
     return account;
@@ -277,6 +290,7 @@ export class AccountService {
     if (newIdentity) this.notices.set(user, 'newIdentity');
     this.running.set(user, account);
     this.changed();
+    if (this.laterIceServers !== undefined) await this.accounts.setIceServers(user, this.laterIceServers);
   }
 
   /** A state save failed while `account` ran (a later restart of the same user is not touched). */

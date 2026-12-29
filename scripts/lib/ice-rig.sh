@@ -7,7 +7,7 @@
 PBX_IMAGE="${WISESIP_PBX_IMAGE:-wisesip-asterisk:latest}"
 
 # pbx_create <network> [<ca.crt, server.crt and server.key for SIP over TLS>] [both]: the PBX, not started yet. With `both` it
-# takes SIP over IPv6 too, and 1253 and 1281 to 1290 have media of both families.
+# takes SIP over IPv6 too, and 1253 and 1281 to 1290 have media of both families. PBX_OPTIONS: more options for its container.
 pbx_create() {
   local name conf
   conf="$(mktemp -d)"
@@ -35,7 +35,7 @@ pbx_create() {
     cat "$2/server.crt" "$2/server.key" >"$conf/tls/server.pem"
   fi
   printf '[general]\n[logfiles]\nconsole => notice,warning,error,debug,verbose\n' >"$conf/logger.conf"
-  docker create --name "$NAT-pbx" --network "$1" "$PBX_IMAGE" >/dev/null \
+  docker create --name "$NAT-pbx" --network "$1" ${PBX_OPTIONS[@]+"${PBX_OPTIONS[@]}"} "$PBX_IMAGE" >/dev/null \
     && docker cp -q "$conf/pjsip.conf" "$NAT-pbx:/etc/asterisk/" \
     && docker cp -q "$conf/logger.conf" "$NAT-pbx:/etc/asterisk/" || return 1
   [[ ! -d "$conf/tls" ]] || docker cp -q "$conf/tls" "$NAT-pbx:/etc/asterisk/" || return 1
