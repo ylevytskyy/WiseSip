@@ -26,10 +26,15 @@ static void add(const char *name, unsigned long long value) {
 static int by_name(const void *a, const void *b) { return strcmp(a, b); }
 
 int main(void) {
-  /* The declaration of ws_callbacks_close has the signature the Core exports. Only its type is
-   * used: the function itself is not linked into this program. */
+  /* The declarations of these have the signatures the Core exports. Only their types are used:
+   * the functions themselves are not linked into this program. */
   WsStatus (*callbacks_close)(uint32_t) = (__typeof__(ws_callbacks_close) *)0;
   (void)callbacks_close;
+  WsStatus (*set_ice_servers)(WsPhone *, const WsIceServer *const *, size_t) =
+      (__typeof__(ws_phone_set_ice_servers) *)0;
+  (void)set_ice_servers;
+  WsStatus (*network_changed)(WsPhone *) = (__typeof__(ws_phone_network_changed) *)0;
+  (void)network_changed;
   SIZE(WsRegistration);
   FIELD(WsRegistration, struct_size);
   FIELD(WsRegistration, state);
@@ -70,6 +75,8 @@ int main(void) {
   FIELD(WsEvent, message_reserved);
   FIELD(WsEvent, message_reason);
   FIELD(WsEvent, safety_number);
+  FIELD(WsEvent, ice_stream);
+  FIELD(WsEvent, ice_reserved);
   SIZE(WsCallbacks);
   FIELD(WsCallbacks, struct_size);
   FIELD(WsCallbacks, reserved);
@@ -96,6 +103,20 @@ int main(void) {
   FIELD(WsPhoneConfig, e2e_state_len);
   FIELD(WsPhoneConfig, media_encryption);
   FIELD(WsPhoneConfig, key_exchange);
+  FIELD(WsPhoneConfig, ice);
+  FIELD(WsPhoneConfig, ice_reserved);
+  FIELD(WsPhoneConfig, ice_servers);
+  FIELD(WsPhoneConfig, ice_server_count);
+  FIELD(WsPhoneConfig, network_changes);
+  FIELD(WsPhoneConfig, network_reserved);
+  SIZE(WsIceServer);
+  FIELD(WsIceServer, struct_size);
+  FIELD(WsIceServer, kind);
+  FIELD(WsIceServer, host);
+  FIELD(WsIceServer, port);
+  FIELD(WsIceServer, reserved);
+  FIELD(WsIceServer, username);
+  FIELD(WsIceServer, password);
   SIZE(WsBridgeConfig);
   FIELD(WsBridgeConfig, struct_size);
   FIELD(WsBridgeConfig, playback_rate);
@@ -154,6 +175,17 @@ int main(void) {
   CONSTANT(WS_MEDIA_ENCRYPTION_REQUIRED);
   CONSTANT(WS_KEY_EXCHANGE_SDES);
   CONSTANT(WS_KEY_EXCHANGE_DTLS);
+  CONSTANT(WS_NETWORK_CHANGES_OFF);
+  CONSTANT(WS_NETWORK_CHANGES_ON);
+  CONSTANT(WS_ICE_OFF);
+  CONSTANT(WS_ICE_ON);
+  CONSTANT(WS_ICE_RELAY_ONLY);
+  CONSTANT(WS_ICE_SERVER_STUN);
+  CONSTANT(WS_ICE_SERVER_TURN_UDP);
+  CONSTANT(WS_ICE_SERVER_TURN_TCP);
+  CONSTANT(WS_ICE_SERVER_TURN_TLS);
+  CONSTANT(WS_STREAM_AUDIO);
+  CONSTANT(WS_STREAM_VIDEO);
   CONSTANT(WS_REG_REGISTERING);
   CONSTANT(WS_REG_REGISTERED);
   CONSTANT(WS_REG_FAILED);
@@ -207,6 +239,9 @@ int main(void) {
   CONSTANT(WS_CHANGE_REMOTE_RESUMED);
   CONSTANT(WS_CHANGE_HOLD_FAILED);
   CONSTANT(WS_CHANGE_ENDED);
+  CONSTANT(WS_CHANGE_ICE_INTERRUPTED);
+  CONSTANT(WS_CHANGE_ICE_FAILED);
+  CONSTANT(WS_CHANGE_ICE_RESTORED);
   CONSTANT(WS_PIXEL_I420);
   CONSTANT(WS_PIXEL_NV12);
   CONSTANT(WS_PIXEL_NV21);

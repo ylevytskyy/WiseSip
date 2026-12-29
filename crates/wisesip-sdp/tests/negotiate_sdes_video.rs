@@ -39,6 +39,7 @@ fn audio(crypto: Option<InlineKey>) -> LocalAudio {
             optional: false,
             dtls: None,
         }),
+        ice: None,
     }
 }
 
@@ -46,6 +47,7 @@ fn video(crypto: Option<InlineKey>) -> LocalVideo {
     LocalVideo {
         port: 40002,
         crypto,
+        ice: None,
     }
 }
 

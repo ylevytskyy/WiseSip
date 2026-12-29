@@ -7,10 +7,11 @@
  * Core, never on the caller's: on_event one event at a time, in order; on_audio and on_video on
  * the audio and video threads of the running call. Inside a callback only these may be called:
  * ws_frame_*, ws_status_text, ws_abi_version, ws_phone_push_audio, ws_phone_push_video,
- * ws_bridge_push_audio, ws_phone_set_muted, ws_phone_set_camera_enabled, and the commands
- * ws_phone_dial and ws_call_* except ws_call_stats. ws_phone_stop, ws_bridge_stop, ws_call_stats,
- * ws_callbacks_close and the functions ws_e2e_* called inside a callback do nothing and return
- * WS_ERR_IN_CALLBACK.
+ * ws_bridge_push_audio, ws_phone_set_muted, ws_phone_set_camera_enabled,
+ * ws_phone_set_ice_servers, ws_phone_network_changed, and the commands ws_phone_dial and ws_call_*
+ * except ws_call_stats.
+ * ws_phone_stop, ws_bridge_stop, ws_call_stats, ws_callbacks_close and the functions ws_e2e_*
+ * called inside a callback do nothing and return WS_ERR_IN_CALLBACK.
  *
  * WHAT WAITS. ws_phone_stop waits for that phone's on_event, on_audio and on_video, and for an
  * on_mode that names that phone and is running; modes that are still to be told are dropped.
@@ -71,9 +72,10 @@
  *
  * WHICH ERROR. WS_ERR_INVALID_ARGUMENT: a NULL that must not be NULL, text that is not UTF-8,
  * a struct_size too small, a plane that is NULL or a stride that is too small for the format,
- * an input number ws_phone_set_inputs does not list. WS_ERR_UNSUPPORTED: a well-formed value
- * outside the listed ones: a transport, a sample rate, a channel count, a playback_rate, a pixel
- * format, a width, a height or a rotation.
+ * an input number ws_phone_set_inputs does not list, an ICE server without a host, user name or
+ * password that it needs. WS_ERR_UNSUPPORTED: a well-formed value outside the listed ones: a
+ * transport, a sample rate, a channel count, a playback_rate, a pixel format, a width, a height,
+ * a rotation, an ICE setting or a kind of ICE server.
  *
  * ORDER. The WS_CHANGE_CREATED event of a dialled call may be delivered before ws_phone_dial
  * has returned its id: an SDK makes its call object at whichever comes first and finds it by
@@ -162,6 +164,33 @@ enum {
   WS_KEY_EXCHANGE_DTLS = 1  /* by a DTLS handshake on the media path (RFC 5763) */
 };
 
+/* WsPhoneConfig.network_changes: whether the phone goes on when the device changes its network */
+enum {
+  WS_NETWORK_CHANGES_OFF = 0,
+  WS_NETWORK_CHANGES_ON = 1
+};
+
+/* WsPhoneConfig.ice: whether calls look for a way through routers (ICE, RFC 8445) */
+enum {
+  WS_ICE_OFF = 0,       /* media goes to the address in the far end's session description */
+  WS_ICE_ON = 1,        /* the best way that works: direct, through routers, else by a TURN server */
+  WS_ICE_RELAY_ONLY = 2 /* by a TURN server only: the session description and the media show the
+                           far end no address of the phone (SIP's own headers still have it).
+                           Without a relay there is no call */
+};
+
+/* WsIceServer.kind */
+enum {
+  WS_ICE_SERVER_STUN = 1,     /* tells the phone its public address, over UDP */
+  WS_ICE_SERVER_TURN_UDP = 2, /* relays media; reached over UDP. Without a WS_ICE_SERVER_STUN it
+                                 tells the public address too */
+  WS_ICE_SERVER_TURN_TCP = 3, /* relays media; reached over TCP, for networks that block UDP */
+  WS_ICE_SERVER_TURN_TLS = 4  /* the same over TLS; the server's certificate is verified */
+};
+
+/* WsEvent.ice_stream */
+enum { WS_STREAM_AUDIO = 1, WS_STREAM_VIDEO = 2 };
+
 /* WsRegistration.state */
 enum {
   WS_REG_REGISTERING = 1,
@@ -221,7 +250,16 @@ enum {
   WS_CHANGE_REMOTE_RESUMED = 7,
   WS_CHANGE_HOLD_FAILED = 8,    /* our hold or resume did not happen; sip_status: the refusal,
                                    0 when it was not sent because another change was in flight */
-  WS_CHANGE_ENDED = 9           /* state is WS_CALL_ENDED */
+  WS_CHANGE_ENDED = 9,          /* state is WS_CALL_ENDED */
+  /* The way of one stream of a call with ICE; ice_stream says which. The call stays as it is. */
+  WS_CHANGE_ICE_INTERRUPTED = 10, /* the far end has not answered on it for 15 s: what is sent may
+                                   be lost. After 30 s without an answer the phone stops sending
+                                   the stream for good; a call none of whose streams has a way then
+                                   ends with WS_END_MEDIA_TIMEOUT, also while it is held */
+  WS_CHANGE_ICE_FAILED = 11,    /* no way was found in 15 s. The phone looks for about 25 s more, but a
+                                   call in which nothing is heard ends with WS_END_MEDIA_TIMEOUT
+                                   30 s after the answer */
+  WS_CHANGE_ICE_RESTORED = 12   /* there is a way again after one of the two */
 };
 
 typedef struct {
@@ -277,6 +315,9 @@ typedef struct {
    * kind. */
   const char *safety_number;  /* E2E_TRUSTED, E2E_KEY_CHANGED: 60 digits in 12 groups of 5,
                                  separated by single spaces (71 characters) */
+  /* Appended for ICE. A caller whose WsEvent ends before a field does not see it. */
+  int32_t ice_stream;         /* WS_STREAM_* for WS_CHANGE_ICE_*, else 0 */
+  int32_t ice_reserved;       /* 0 */
 } WsEvent;
 
 /* WsEvent.kind of messages. A message changes neither the registration nor a call: registration
@@ -335,6 +376,19 @@ typedef struct {
   void (*on_video)(void *context, WsCallId call, const WsFrame *frame);
 } WsCallbacks;
 
+/* A STUN or TURN server (WsPhoneConfig.ice_servers, ws_phone_set_ice_servers). */
+typedef struct {
+  uint32_t struct_size;
+  int32_t kind;         /* WS_ICE_SERVER_* */
+  const char *host;     /* an address (IPv6 without brackets) or a name; no port, no "turn:" */
+  uint16_t port;        /* 0: 3478 (5349 for WS_ICE_SERVER_TURN_TLS) */
+  uint16_t reserved;    /* 0 */
+  /* TURN only, where both are needed; ignored for WS_ICE_SERVER_STUN. No event, no reason and no
+   * line that the Core logs has the password. */
+  const char *username;
+  const char *password;
+} WsIceServer;
+
 typedef struct {
   uint32_t struct_size;
   int32_t transport;      /* WS_TRANSPORT_* */
@@ -347,9 +401,11 @@ typedef struct {
   /* "host:port" or "host" (port 5060): every request is sent there instead of to `domain`,
    * which still names the user's address. NULL or "": none. */
   const char *outbound_proxy;
-  /* WS_TRANSPORT_TLS only: path of a PEM file with the certificate(s) of a CA to trust besides
-   * the operating system's roots (a private CA). NULL or "": the OS roots alone. A file that
-   * cannot be read or holds no certificate fails the registration, not ws_phone_start. */
+  /* For WS_TRANSPORT_TLS, and with ICE for WS_ICE_SERVER_TURN_TLS: path of a PEM file with the
+   * certificate(s) of a CA to trust besides the operating system's roots (a private CA). NULL or
+   * "": the OS roots alone. On iOS and Android those are not found, so a server is trusted by this
+   * file alone. A file that cannot be read or holds no certificate fails the registration of a phone
+   * that needs it, not ws_phone_start. */
   const char *ca_file;
   /* NULL: the phone's own audio, as before. Set: its audio goes through the Bridge,
    * ws_phone_push_audio answers WS_ERR_WRONG_STATE, the audio of ws_phone_set_inputs is ignored
@@ -385,6 +441,38 @@ typedef struct {
    * known value. */
   int32_t media_encryption;
   int32_t key_exchange;
+  /* ICE, chosen when the phone starts; a struct_size that ends before a field reads it as 0: Off,
+   * no servers. An unknown value makes ws_phone_start answer WS_ERR_UNSUPPORTED. ICE works over
+   * every transport and with every media_encryption. A far end without ICE is called as without
+   * it, but with the public address that a server told, if any.
+   * With WS_ICE_RELAY_ONLY a call that gets no relay ends with WS_END_MEDIA; the phone starts
+   * without a TURN server all the same, as ws_phone_set_ice_servers may bring one. A library older
+   * than this header does not know the field and calls without ICE, past the relay too: it does not
+   * export ws_phone_set_ice_servers either, so look for that first if the library may be older. */
+  int32_t ice;
+  int32_t ice_reserved; /* 0 */
+  /* ice_server_count pointers to the servers that the phone asks when a call begins, copied before
+   * ws_phone_start returns; NULL is allowed when the count is 0. At most one of them is a
+   * WS_ICE_SERVER_STUN. Of the TURN servers the first that gives a relay has the call: those over
+   * UDP are asked first, the others when none has answered over UDP within 0.2 s. A server that
+   * does not answer, or refuses the password, is left out, and no event says so.
+   * The list must be right with WS_ICE_OFF too, but has no effect then. WS_ERR_INVALID_ARGUMENT: a
+   * NULL pointer, a struct_size too small, a host that is neither an address nor a name, a TURN
+   * server without a user name or password. WS_ERR_UNSUPPORTED: an unknown kind, a second
+   * WS_ICE_SERVER_STUN, WS_ICE_SERVER_TURN_TLS in a library built without TLS. */
+  const WsIceServer *const *ice_servers;
+  size_t ice_server_count;
+  /* What the phone does when the device moves to another network (Wi-Fi to mobile data), chosen when
+   * it starts; a struct_size that ends before the field reads it as Off. An unknown value makes
+   * ws_phone_start answer WS_ERR_UNSUPPORTED. Off: a phone that loses its connection to the server
+   * stops (WS_REG_LOST, WS_EVENT_STOPPED). On: the app says with ws_phone_network_changed when there is
+   * another network, and the phone goes on from there. A phone that has registered and then loses its
+   * connection waits 30 s for that, and stops when it does not come; the library does not watch
+   * the networks of the device itself. It works with and without ICE. A library older than this
+   * header does not know the field and stops as with Off; it does not export
+   * ws_phone_network_changed either. */
+  int32_t network_changes; /* WS_NETWORK_CHANGES_* */
+  int32_t network_reserved; /* 0 */
 } WsPhoneConfig;
 
 /* WsPicture.format */
@@ -440,7 +528,7 @@ const char *ws_status_text(WsStatus status);
  * WS_REG_REGISTERED or WS_REG_FAILED follows. On WS_OK *out is the phone; otherwise *out is
  * NULL. The inputs start as the feeds (audio 0, video 0 of ws_phone_set_inputs). Until the
  * registration has succeeded, ws_phone_dial answers WS_ERR_NOT_REGISTERED and every ws_call_*
- * answers WS_ERR_NO_SUCH_CALL; the switches and inputs set meanwhile are kept. */
+ * answers WS_ERR_NO_SUCH_CALL; the switches, inputs and ICE servers set meanwhile are kept. */
 WsStatus ws_phone_start(const WsPhoneConfig *config, const WsCallbacks *callbacks,
                         WsPhone **out);
 
@@ -465,7 +553,33 @@ WsStatus ws_phone_set_camera_enabled(WsPhone *phone, bool enabled);
  * 2 silence. video: 0 the feed (ws_phone_push_video), 1 the synthetic camera. */
 WsStatus ws_phone_set_inputs(WsPhone *phone, int32_t audio, int32_t video);
 
-/* WHAT IS SENT of what this function, ws_phone_push_video and ws_bridge_push_audio are given:
+/* Replace the phone's ICE servers, all of them (the passwords of TURN servers often expire): the
+ * list and its errors are those of WsPhoneConfig.ice_servers, and an error changes nothing. Calls
+ * that begin from now on ask the new servers; a call that has begun keeps what it got from the old
+ * ones. count 0 leaves the phone without a server. It is copied before the function returns, which
+ * waits for nothing. With WS_ICE_OFF it has no effect. WS_ERR_STOPPED once the phone has stopped.
+ * A phone that started with a ca_file that cannot be read or holds no certificate, and needed none
+ * then, takes a WS_ICE_SERVER_TURN_TLS here but never uses it.
+ * It needs a library of the release of this header. ws_abi_version is 2 with and without it, so
+ * it cannot tell: an older library does not export it. */
+WsStatus ws_phone_set_ice_servers(WsPhone *phone, const WsIceServer *const *servers, size_t count);
+
+/* The device is on another network now, and can reach the server from it: call it when the new network
+ * is there, not when the old one goes. The phone connects anew, also when its old connection still
+ * seems to work, and tries for 30 s. It registers again, which is told as another
+ * WS_EVENT_REGISTRATION with WS_REG_REGISTERED, and takes back the address it had before. An answered
+ * call goes on as the same call: the phone tells the far end its new address, with new ICE if it has
+ * ICE, and nothing is heard until the far end has agreed. A call that nothing repairs ends with
+ * WS_END_MEDIA_TIMEOUT. A call that has not been answered yet ends. Until the phone is connected
+ * again, ws_phone_dial gives a call that ends at once with WS_END_NETWORK; a hold or resume
+ * waits, and a hang-up ends the call at once.
+ * It waits for nothing. Several calls in a row are one move, to the last network. A phone that
+ * is still connecting or registering does it afterwards. WS_ERR_WRONG_STATE for a phone with
+ * WS_NETWORK_CHANGES_OFF, WS_ERR_STOPPED once the phone has stopped.
+ * It needs a library of the release of this header, as ws_phone_set_ice_servers does. */
+WsStatus ws_phone_network_changed(WsPhone *phone);
+
+/* WHAT IS SENT of what ws_phone_push_audio, ws_phone_push_video and ws_bridge_push_audio are given:
  * what counts is when the function is called, not when the sound or picture was captured. Old
  * sound that is pushed late is sent, so do not push a backlog. A push that is dropped may still
  * return WS_OK. A call sends nothing that was pushed before its media started. Pictures, and a

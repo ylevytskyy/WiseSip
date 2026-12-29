@@ -2045,6 +2045,7 @@ dependencies = [
  "wisesip-dtls",
  "wisesip-e2e-vodozemac",
  "wisesip-h264",
+ "wisesip-ice",
  "wisesip-srtp-rustcrypto",
  "wisesip-testproxy",
  "wisesip-tls-rustls",
@@ -2070,6 +2071,7 @@ dependencies = [
  "wisesip-crypto",
  "wisesip-dtls",
  "wisesip-e2e-vodozemac",
+ "wisesip-ice",
  "wisesip-sip",
  "wisesip-srtp-rustcrypto",
  "wisesip-tls-rustls",
@@ -2080,10 +2082,12 @@ name = "wisesip-core"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "tokio",
  "tracing",
  "wisesip-audio",
  "wisesip-crypto",
+ "wisesip-ice",
  "wisesip-rtp",
  "wisesip-sdp",
  "wisesip-sip",
@@ -2142,6 +2146,14 @@ dependencies = [
 name = "wisesip-h264"
 version = "0.0.0"
 dependencies = [
+ "wisesip-crypto",
+]
+
+[[package]]
+name = "wisesip-ice"
+version = "0.0.0"
+dependencies = [
+ "proptest",
  "wisesip-crypto",
 ]
 

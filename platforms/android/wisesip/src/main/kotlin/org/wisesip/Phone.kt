@@ -24,6 +24,7 @@ import org.wisesip.internal.CallSnapshot
 import org.wisesip.internal.CoreBridge
 import org.wisesip.internal.CoreEvent
 import org.wisesip.internal.NativeCoreBridge
+import org.wisesip.internal.PathChange
 import org.wisesip.media.CameraDriver
 import org.wisesip.media.MediaController
 import org.wisesip.media.PictureSink
@@ -310,6 +311,16 @@ class Phone internal constructor(
     }
 
     /**
+     * Replaces the ICE servers, all of them (the passwords of TURN servers often expire). Calls that begin from now on ask
+     * the new ones; a call that has begun keeps what it got from the old ones. An empty list leaves the phone without a
+     * server. [account] stays as the phone was started, and so does what the app has saved of it. No effect with
+     * [Ice.Off]. Throws [PhoneException]: [PhoneError.InvalidArgument] for a host that is neither an address nor a name, a
+     * port that is none, and a TURN server without a user or password; [PhoneError.Unsupported] for a second
+     * [IceServer.Kind.Stun]; [PhoneError.Stopped] after a stop. An error changes nothing.
+     */
+    fun setIceServers(servers: List<IceServer>) = core.setIceServers(servers)
+
+    /**
      * Sends a message (a SIP MESSAGE) of [body] to [to] ("1003" or a sip: URI) and returns when the far end has taken it.
      * Works during a call. Throws [PhoneException] when the Core refuses it at once ([PhoneError.InvalidArgument] for an
      * empty or too long body, a [contentType] that is not `type/subtype`, or a NUL in [to] or [contentType];
@@ -477,7 +488,7 @@ class Phone internal constructor(
                     synchronized(lock) { byId[event.call.id] }?.let { observer?.callEnding(it) }
                 }
                 beforeMedia(event.call)
-                val applied = synchronized(lock) { apply(event.call) }
+                val applied = synchronized(lock) { apply(event.call, event.path) }
                 observer?.requested(this, applied.audio, applied.camera)
                 observer?.call(applied.call, applied.created)
             }
@@ -592,7 +603,7 @@ class Phone internal constructor(
     private class Applied(val call: Call, val created: Boolean, val audio: Boolean, val camera: Boolean)
 
     /** Under [lock]. */
-    private fun apply(snapshot: CallSnapshot): Applied {
+    private fun apply(snapshot: CallSnapshot, path: PathChange?): Applied {
         var call = byId[snapshot.id]
         val created = call == null
         if (call == null) {
@@ -605,7 +616,7 @@ class Phone internal constructor(
         }
         val hadAudio = call.usesDevices
         val hadVideo = hadAudio && call.hasVideo.value
-        call.update(snapshot)
+        call.update(snapshot, path)
         if (snapshot.state is CallState.Ended && live.remove(call)) {
             recentlyEnded += snapshot.id
             if (recentlyEnded.size > KEEP_ENDED) byId.remove(recentlyEnded.removeFirst())

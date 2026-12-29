@@ -75,7 +75,7 @@ describe('AutomationRunner', () => {
     expect(await runFor(r, 10_000)).toBe(true);
     const sent = r.lines.find((l) => l.startsWith('MESSENGER sent '))!;
     const id = sent.split(' ')[2];
-    expect(r.lines.filter((l) => !l.startsWith('MESSENGER video'))).toEqual([
+    expect(r.lines.filter((l) => !/^MESSENGER (video|audio stats)/.test(l))).toEqual([
       'MESSENGER started 1221',
       'MESSENGER registered 1221',
       'MESSENGER chats count=0',
@@ -97,6 +97,7 @@ describe('AutomationRunner', () => {
     const decoded = r.lines.filter((l) => l.startsWith('MESSENGER video decoded='));
     expect(decoded.length).toBeGreaterThanOrEqual(2);
     expect(Number(decoded[1].split('=')[1])).toBeGreaterThan(Number(decoded[0].split('=')[1]));
+    expect(r.lines.some((l) => /^MESSENGER audio stats rtp-sent=\d+ rtp-received=\d+$/.test(l))).toBe(true);
     expect(r.lines.some((l) => /^MESSENGER video stats rtp-sent=\d+ rtp-received=\d+ encoded=\d+ core-decoded=\d+$/.test(l))).toBe(true);
     const ended = r.lines.indexOf('MESSENGER call ended video=1');
     expect(r.lines.slice(ended).some((l) => l.startsWith('MESSENGER video'))).toBe(false);

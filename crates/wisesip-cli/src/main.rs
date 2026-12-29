@@ -6,22 +6,26 @@ mod message;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::{
-    net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
     str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::mpsc;
 use wisesip_core::{
     Account, AudioSinkSpec, AudioSourceSpec, CallError, CallOptions, CallProgress, CallReport,
-    Client, DEFAULT_ANSWER_TIMEOUT, DEFAULT_MEDIA_TIMEOUT, Driver, EndReason, ListenError,
-    ListenOptions, ListenProgress, Refusal, RegisterError, SessionTimerConfig, TcpTransport,
-    Transport, UdpTransport, VideoOptions, VideoSource,
+    Client, DEFAULT_ANSWER_TIMEOUT, DEFAULT_MEDIA_TIMEOUT, Driver, EndReason, Ice, IcePair,
+    ListenError, ListenOptions, ListenProgress, Refusal, RegisterError, SessionTimerConfig,
+    TcpTransport, TlsProvider, Transport, TurnServer, UdpTransport, VideoOptions, VideoSource,
+    stun::{DEFAULT_STUN_PORT, Timing, public_address_from},
 };
 
 /// The smallest session interval RFC 4028 allows on the wire.
 const MIN_SE: u32 = 90;
+
+/// RFC 8656 section 3.1, for a name that says nothing else.
+const DEFAULT_TURN_TLS_PORT: u16 = 5349;
 
 /// The most seconds a time flag takes: a day. A larger number would overflow the clock.
 const MAX_SECONDS: u64 = 86_400;
@@ -34,6 +38,39 @@ fn seconds(s: &str) -> Result<u64, String> {
     } else {
         Err(format!("{seconds}: at most {MAX_SECONDS} seconds (a day)"))
     }
+}
+
+fn stun_server(s: &str) -> Result<(String, u16), String> {
+    server_or(s, DEFAULT_STUN_PORT)
+}
+
+fn turn_tls_server(s: &str) -> Result<(String, u16), String> {
+    server_or(s, DEFAULT_TURN_TLS_PORT)
+}
+
+/// `host`, `host:port`, an IPv6 address, or `[address]:port`.
+fn server_or(s: &str, default_port: u16) -> Result<(String, u16), String> {
+    let wrong = || format!("{s:?}: not host or host:port");
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (host, port) = rest.split_once(']').ok_or_else(wrong)?;
+        match port {
+            "" => (host, None),
+            _ => (host, Some(port.strip_prefix(':').ok_or_else(wrong)?)),
+        }
+    } else if s.matches(':').count() > 1 {
+        (s, None)
+    } else {
+        s.split_once(':')
+            .map_or((s, None), |(host, port)| (host, Some(port)))
+    };
+    let port = match port {
+        None => default_port,
+        Some(port) => port.parse().ok().filter(|p| *p != 0).ok_or_else(wrong)?,
+    };
+    if host.is_empty() {
+        return Err(wrong());
+    }
+    Ok((host.to_owned(), port))
 }
 
 #[derive(Parser)]
@@ -63,6 +100,13 @@ enum Command {
     },
     /// Register several accounts on one Bridge, answer every call and merge and split them on a timetable.
     Conference(conference::ConferenceArgs),
+    /// Ask a STUN server for the address this device has on the internet.
+    Stun {
+        /// The server as `host` or `host:port` (default port: 3478); an IPv6 address with a port
+        /// goes in brackets.
+        #[arg(value_parser = stun_server)]
+        server: (String, u16),
+    },
     /// Register an account with a SIP registrar.
     Register {
         #[arg(long)]
@@ -183,12 +227,76 @@ struct AccountArgs {
     port: Option<u16>,
     #[arg(long, value_enum, default_value_t = TransportArg::Udp)]
     transport: TransportArg,
-    /// PEM file of the certificate authority to trust for `--transport tls` (default: the
-    /// operating system's roots).
+    /// PEM file of the certificate authority to trust for `--transport tls` and `--turn-tls`
+    /// (default: the operating system's roots).
     #[arg(long)]
     ca_file: Option<PathBuf>,
     #[command(flatten)]
     encryption: encryption::EncryptionArgs,
+    /// Look for the way to the far end with ICE, for the audio and the video.
+    #[arg(long, value_enum, default_value_t)]
+    ice: IceArg,
+    /// STUN server to ask for this device's public address before a call, as `host` or
+    /// `host:port` (default port: 3478). Needs `--ice on`.
+    #[arg(long, value_parser = stun_server)]
+    stun: Option<(String, u16)>,
+    #[command(flatten)]
+    turn: TurnArgs,
+}
+
+#[derive(Args, Default)]
+#[command(group = ArgGroup::new("turn_server").args(["turn", "turn_tcp", "turn_tls"]).multiple(true))]
+struct TurnArgs {
+    /// TURN server that passes media on where nothing goes directly, over UDP, as `host` or
+    /// `host:port` (default port: 3478). Needs `--ice on` or `--ice relay`.
+    #[arg(long, value_parser = stun_server, requires_all = ["turn_user", "turn_password"])]
+    turn: Option<(String, u16)>,
+    /// The same over TCP, for networks that block UDP: asked when no answer comes over UDP.
+    #[arg(long, value_parser = stun_server, requires_all = ["turn_user", "turn_password"])]
+    turn_tcp: Option<(String, u16)>,
+    /// The same over TLS (default port: 5349). The certificate must be for this host, and from an
+    /// authority in `--ca-file` or among the operating system's roots.
+    #[arg(long, value_parser = turn_tls_server, requires_all = ["turn_user", "turn_password"])]
+    turn_tls: Option<(String, u16)>,
+    #[arg(long, requires = "turn_server")]
+    turn_user: Option<String>,
+    #[arg(long, requires = "turn_server")]
+    turn_password: Option<String>,
+}
+
+impl TurnArgs {
+    /// The first of the options that names a server.
+    fn option(&self) -> Option<&'static str> {
+        let options = [
+            (&self.turn, "--turn"),
+            (&self.turn_tcp, "--turn-tcp"),
+            (&self.turn_tls, "--turn-tls"),
+        ];
+        let mut given = options.into_iter().filter(|(server, _)| server.is_some());
+        given.next().map(|(_, option)| option)
+    }
+
+    fn servers(self) -> Vec<TurnServer> {
+        let (Some(username), Some(password)) = (self.turn_user, self.turn_password) else {
+            return Vec::new();
+        };
+        let servers = [
+            (self.turn, Transport::Udp),
+            (self.turn_tcp, Transport::Tcp),
+            (self.turn_tls, Transport::Tls),
+        ];
+        let given = servers.into_iter().filter_map(|(server, transport)| {
+            let (host, port) = server?;
+            Some(TurnServer {
+                host,
+                port,
+                transport,
+                username: username.clone(),
+                password: password.clone(),
+            })
+        });
+        given.collect()
+    }
 }
 
 #[derive(Args)]
@@ -360,11 +468,24 @@ impl VideoArgs {
     }
 }
 
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum IceArg {
+    #[default]
+    Off,
+    On,
+    /// All media through the TURN server, whose address is the only one that the far end is told.
+    Relay,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum TransportArg {
     Udp,
     Tcp,
     Tls,
+}
+
+fn ice_line(pair: IcePair) -> String {
+    format!("ICE local={} remote={}", pair.local, pair.remote)
 }
 
 /// The port to connect to: the one asked for, else the transport's own (5060, 5061 for TLS).
@@ -376,7 +497,6 @@ fn port_for(port: Option<u16>, transport: TransportArg) -> u16 {
 }
 
 /// How long the TCP connect and TLS handshake may take before the CLI gives up.
-#[cfg(feature = "tls")]
 const TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::main(flavor = "current_thread")]
@@ -390,6 +510,18 @@ async fn main() -> ExitCode {
             to_ms,
             window_ms,
         } => tones(&file, &hz, from_ms, to_ms, window_ms),
+        Command::Stun {
+            server: (host, port),
+        } => match public_address_from(&host, port, Timing::default()).await {
+            Ok(address) => {
+                println!("public address {address}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Conference(args) => conference::run(args).await,
         Command::Message(args) => message::send(args).await,
         Command::Chat(args) => chat(args).await,
@@ -409,6 +541,9 @@ async fn main() -> ExitCode {
                 transport,
                 ca_file,
                 encryption: Default::default(),
+                ice: Default::default(),
+                stun: None,
+                turn: Default::default(),
             };
             register(account).await
         }
@@ -562,9 +697,28 @@ async fn chat(_args: ChatArgs) -> ExitCode {
 }
 
 async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
+    let wrong = match (args.ice, args.turn.option()) {
+        (IceArg::Off, Some(turn)) => Some(format!("{turn} needs --ice on or --ice relay")),
+        (IceArg::Off | IceArg::Relay, _) if args.stun.is_some() => {
+            Some("--stun needs --ice on".to_string())
+        }
+        (IceArg::Relay, None) => {
+            Some("--ice relay needs --turn, --turn-tcp or --turn-tls".to_string())
+        }
+        _ => None,
+    };
+    if let Some(wrong) = wrong {
+        eprintln!("{wrong}");
+        return Err(ExitCode::from(2));
+    }
     let setup = |what: &str, e: std::io::Error| {
         eprintln!("{what}: {e}");
         ExitCode::from(2)
+    };
+    let ca_file = args.ca_file.as_deref();
+    let turn_tls = match args.turn.turn_tls {
+        Some(_) => Some(tls_provider(ca_file).map_err(|e| setup("cannot use --turn-tls", e))?),
+        None => None,
     };
     let transport = match args.transport {
         TransportArg::Udp => Transport::Udp,
@@ -581,8 +735,8 @@ async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
     };
     let driver = match transport {
         Transport::Udp => {
-            let bind: SocketAddr = ([0, 0, 0, 0], 0).into();
-            let socket = UdpTransport::bind(bind)
+            let (host, port) = account.server();
+            let socket = UdpTransport::bind_toward(&host, port)
                 .await
                 .map_err(|e| setup("cannot bind UDP socket", e))?;
             Driver::start(socket)
@@ -596,46 +750,62 @@ async fn connect(args: AccountArgs) -> Result<(Client, Account), ExitCode> {
         }
         Transport::Tls => {
             let (host, port) = account.server();
-            let connection = connect_tls(&host, port, args.ca_file.as_deref())
+            let connection = connect_tls(&host, port, ca_file)
                 .await
                 .map_err(|e| setup("cannot connect over TLS", e))?;
             Driver::start_tls(connection)
         }
     };
-    let client = args.encryption.apply(Client::new(driver)).map_err(|why| {
+    let ice = match args.ice {
+        IceArg::Off => Ice::Off,
+        IceArg::On => Ice::On,
+        IceArg::Relay => Ice::RelayOnly,
+    };
+    let mut client = Client::new(driver).with_ice(ice);
+    if let Some((host, port)) = args.stun {
+        client = client.with_stun_server(host, port);
+    }
+    if let Some(provider) = turn_tls {
+        client = client.with_turn_tls(provider);
+    }
+    for server in args.turn.servers() {
+        client = client.with_turn_server(server);
+    }
+    let client = args.encryption.apply(client).map_err(|why| {
         eprintln!("{why}");
         ExitCode::from(2)
     })?;
     Ok((client, account))
 }
 
+/// What makes TLS connections, trusting `ca_file` or else the system roots.
+#[cfg(feature = "tls")]
+fn tls_provider(ca_file: Option<&Path>) -> std::io::Result<Arc<dyn TlsProvider>> {
+    Ok(Arc::new(match ca_file {
+        Some(path) => wisesip_tls_rustls::RustlsProvider::with_ca_file(path),
+        None => wisesip_tls_rustls::RustlsProvider::system(),
+    }?))
+}
+
+#[cfg(not(feature = "tls"))]
+fn tls_provider(_ca_file: Option<&Path>) -> std::io::Result<Arc<dyn TlsProvider>> {
+    Err(std::io::Error::other("no TLS provider in this build"))
+}
+
 /// A TLS connection to the registrar, trusting `ca_file` or else the system roots. The connect
 /// and handshake together get [`TLS_CONNECT_TIMEOUT`], so a stalled server cannot hang the CLI.
-#[cfg(feature = "tls")]
 async fn connect_tls(
     host: &str,
     port: u16,
     ca_file: Option<&Path>,
 ) -> std::io::Result<wisesip_core::TlsTransport> {
-    let provider = match ca_file {
-        Some(path) => wisesip_tls_rustls::RustlsProvider::with_ca_file(path),
-        None => wisesip_tls_rustls::RustlsProvider::system(),
-    }?;
+    let provider = tls_provider(ca_file)?;
     tokio::time::timeout(
         TLS_CONNECT_TIMEOUT,
-        wisesip_core::TlsTransport::connect_host(host, port, &provider),
+        wisesip_core::TlsTransport::connect_host(host, port, &*provider),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out after 10 s"))?
-}
-
-#[cfg(not(feature = "tls"))]
-async fn connect_tls(
-    _host: &str,
-    _port: u16,
-    _ca_file: Option<&Path>,
-) -> std::io::Result<wisesip_core::TlsTransport> {
-    Err(std::io::Error::other("no TLS provider in this build"))
 }
 
 fn print_register_error(e: &RegisterError) {
@@ -690,6 +860,10 @@ async fn call(
                     println!("ANSWERED codec={}", format.name());
                     println!("{}", call_answered_line(unix_ms()));
                 }
+                CallProgress::IceConnected(pair) => println!("{}", ice_line(pair)),
+                CallProgress::IceInterrupted(stream) => println!("ICE interrupted stream={stream}"),
+                CallProgress::IceFailed(stream) => println!("ICE failed stream={stream}"),
+                CallProgress::IceRestored(stream) => println!("ICE restored stream={stream}"),
                 CallProgress::RemoteHold => println!("REMOTE-HOLD"),
                 CallProgress::RemoteResume => println!("REMOTE-RESUME"),
                 CallProgress::Held => println!("HELD"),
@@ -709,6 +883,7 @@ async fn call(
     let result = client
         .call_with_video(account, options, video, progress)
         .await;
+    client.settled().await;
     let hold_failed = printer.await.unwrap_or(false);
     match result {
         Ok(report) => {
@@ -762,6 +937,10 @@ fn call_failed(error: CallError) -> ExitCode {
         }
         CallError::Media(e) => {
             println!("FAILED media: {e}");
+            ExitCode::FAILURE
+        }
+        CallError::Relay(why) => {
+            println!("FAILED relay: {why}");
             ExitCode::FAILURE
         }
         CallError::InvalidCall(why) => {
@@ -858,6 +1037,12 @@ async fn listen(options: ListenOptions, account: AccountArgs, video: VideoOption
                     println!("INCOMING from={}", one_line(&from))
                 }
                 ListenProgress::Answered { format } => println!("ANSWERED codec={}", format.name()),
+                ListenProgress::IceConnected(pair) => println!("{}", ice_line(pair)),
+                ListenProgress::IceInterrupted(stream) => {
+                    println!("ICE interrupted stream={stream}")
+                }
+                ListenProgress::IceFailed(stream) => println!("ICE failed stream={stream}"),
+                ListenProgress::IceRestored(stream) => println!("ICE restored stream={stream}"),
                 ListenProgress::RemoteHold => println!("REMOTE-HOLD"),
                 ListenProgress::RemoteResume => println!("REMOTE-RESUME"),
                 ListenProgress::Held => println!("HELD"),
@@ -886,6 +1071,7 @@ async fn listen(options: ListenOptions, account: AccountArgs, video: VideoOption
     let result = client
         .listen_with_video(account, options, video, stop_signal(), progress)
         .await;
+    client.settled().await;
     let unwanted = printer.await.unwrap_or(false);
     match result {
         Ok(()) if unwanted => ExitCode::FAILURE,
@@ -963,6 +1149,7 @@ mod tests {
             Command::Call { video, .. } | Command::Listen { video, .. } => video.options(),
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {
@@ -985,6 +1172,25 @@ mod tests {
                 port, transport, ..
             } => port_for(port, transport),
             _ => panic!("not register"),
+        }
+    }
+
+    #[test]
+    fn a_stun_server_is_a_host_with_or_without_a_port() {
+        for (given, host, port) in [
+            ("stun.example.org", "stun.example.org", 3478),
+            ("stun.example.org:5000", "stun.example.org", 5000),
+            ("192.0.2.1", "192.0.2.1", 3478),
+            ("192.0.2.1:5000", "192.0.2.1", 5000),
+            ("2001:db8::1", "2001:db8::1", 3478),
+            ("[2001:db8::1]", "2001:db8::1", 3478),
+            ("[2001:db8::1]:5000", "2001:db8::1", 5000),
+        ] {
+            assert_eq!(
+                super::stun_server(given),
+                Ok((host.to_owned(), port)),
+                "{given}"
+            );
         }
     }
 
@@ -1102,6 +1308,7 @@ mod tests {
             }
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {
@@ -1277,6 +1484,7 @@ mod tests {
             }
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {
@@ -1422,6 +1630,7 @@ mod tests {
             }
             Command::Register { .. }
             | Command::Tones { .. }
+            | Command::Stun { .. }
             | Command::Conference(_)
             | Command::Message(_)
             | Command::Chat(_) => {

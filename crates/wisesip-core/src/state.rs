@@ -1,7 +1,10 @@
 //! The call model: what a phone's registration and calls are at any moment, the end of a call,
 //! and the checks a command passes before it reaches the phone's task. Pure: no I/O, no clock.
 
-use crate::call::{CallReport, EndReason};
+use crate::{
+    call::{CallReport, EndReason},
+    ice::IceStream,
+};
 
 /// A call's id: unique within one phone, starts at 1, never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -186,6 +189,23 @@ pub enum PhoneEvent {
         call: CallId,
         status: Option<u16>,
     },
+    /// The far end of this stream has not answered ICE for 15 s: what is said may be lost. Without
+    /// an answer the phone stops sending it after 30 s, and the call ends when no stream has had a
+    /// way for the media timeout.
+    IceInterrupted {
+        call: CallId,
+        stream: IceStream,
+    },
+    /// ICE has looked for a way for this stream for 15 s in vain. It goes on for some time.
+    IceFailed {
+        call: CallId,
+        stream: IceStream,
+    },
+    /// There is a way for this stream again, or after all.
+    IceRestored {
+        call: CallId,
+        stream: IceStream,
+    },
     Ended {
         call: CallId,
         end: CallEnd,
@@ -321,7 +341,10 @@ impl PhoneState {
             PhoneEvent::Resumed { call } => self.set_flag(*call, |c| c.held = false),
             PhoneEvent::RemoteHold { call } => self.set_flag(*call, |c| c.remote_held = true),
             PhoneEvent::RemoteResume { call } => self.set_flag(*call, |c| c.remote_held = false),
-            PhoneEvent::HoldFailed { .. } => {}
+            PhoneEvent::HoldFailed { .. }
+            | PhoneEvent::IceInterrupted { .. }
+            | PhoneEvent::IceFailed { .. }
+            | PhoneEvent::IceRestored { .. } => {}
             PhoneEvent::Ended { call, .. } => self.calls.retain(|c| c.id != *call),
             // A message changes neither the registration nor a call.
             PhoneEvent::MessageReceived { .. }

@@ -20,6 +20,7 @@ use wisesip_sip::{
     digest::{Credentials, DigestChallenge, authorize, has_control_char},
     envelope,
     pager::{MediaType, check_incoming, message_request},
+    uri_host,
 };
 
 /// The media types a phone accepts unless it is told otherwise: `text/plain`.
@@ -376,7 +377,7 @@ fn target_uri(target: &str, domain: &str) -> String {
     } else if target.contains('@') {
         format!("sip:{target}")
     } else {
-        format!("sip:{target}@{domain}")
+        format!("sip:{target}@{}", uri_host(domain))
     }
 }
 
@@ -420,7 +421,11 @@ impl Client {
         let to_uri = target_uri(target, &account.domain);
         let from = Address {
             display_name: None,
-            uri: Uri::new(format!("sip:{}@{}", account.user, account.domain)),
+            uri: Uri::new(format!(
+                "sip:{}@{}",
+                account.user,
+                uri_host(&account.domain)
+            )),
             params: Vec::new(),
         };
         let ids = Ids::new();
@@ -510,6 +515,7 @@ mod tests {
             target_uri("1202@127.0.0.1", "127.0.0.1"),
             "sip:1202@127.0.0.1"
         );
+        assert_eq!(target_uri("1202", "2001:db8::1"), "sip:1202@[2001:db8::1]");
         assert_eq!(target_uri("sip:a@b", "pbx.example"), "sip:a@b");
         assert_eq!(target_uri("sips:a@b", "pbx.example"), "sips:a@b");
     }

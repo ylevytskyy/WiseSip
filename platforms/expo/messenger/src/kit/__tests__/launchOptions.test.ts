@@ -31,7 +31,8 @@ describe('LaunchOptions', () => {
     const options = parse(
       q({
         'data-dir': '/tmp/run-1', account: '1211:test1211@127.0.0.1:5071', transport: 'tls', 'ca-file': '/tmp/ca.pem',
-        'media-encryption': 'required', 'key-exchange': 'dtls', synthetic: '1', appearance: 'dark', lang: 'uk',
+        'media-encryption': 'required', 'key-exchange': 'dtls', ice: 'relayOnly', turn: 'anna:turn-word@192.0.2.7:3479',
+        'turn-later': 'bob:later-word@192.0.2.8:3480', synthetic: '1', appearance: 'dark', lang: 'uk',
       }),
     );
     expect(options.dataDir).toBe('/tmp/run-1');
@@ -41,6 +42,10 @@ describe('LaunchOptions', () => {
     expect(options.account?.port).toBe(5071);
     expect(options.transport).toBe('tls');
     expect([options.mediaEncryption, options.keyExchange]).toEqual(['required', 'dtls']);
+    expect(options.ice).toBe('relayOnly');
+    expect([options.turn?.user, options.turn?.password, options.turn?.host, options.turn?.port]).toEqual(['anna', 'turn-word', '192.0.2.7', 3479]);
+    const later = options.turnLater;
+    expect([later?.user, later?.password, later?.host, later?.port]).toEqual(['bob', 'later-word', '192.0.2.8', 3480]);
     expect(options.caFile).toBe('/tmp/ca.pem');
     expect(options.synthetic).toBe(true);
     expect(options.appearance).toBe('dark');
@@ -51,6 +56,9 @@ describe('LaunchOptions', () => {
     expect(parse('')).toEqual(defaultLaunchOptions());
     expect(isEmpty(parse('?'))).toBe(true);
     expect(isEmpty(parse('?synthetic'))).toBe(false);
+    expect(isEmpty(parse('?ice=on'))).toBe(false);
+    expect(isEmpty(parse(q({ turn: 'anna:pw@192.0.2.7:3478' })))).toBe(false);
+    expect(isEmpty(parse(q({ 'turn-later': 'anna:pw@192.0.2.7:3478' })))).toBe(false);
     expect(isEmpty(parse('wisesip-messenger://launch'))).toBe(true);
   });
 
@@ -61,7 +69,8 @@ describe('LaunchOptions', () => {
   });
 
   it.each([
-    ['media-encryption', 'on'], ['key-exchange', 'zrtp'],
+    ['media-encryption', 'on'], ['key-exchange', 'zrtp'], ['ice', 'relay-only'], ['turn', 'anna@192.0.2.7:3478'],
+    ['turn-later', 'anna@192.0.2.7:3478'],
     ['transport', 'ws'], ['appearance', 'sepia'], ['lang', 'fr'], ['account', 'nopassword@host:1'], ['account', 'u:p@host:0'],
     ['account', 'u:p@host:70000'], ['account', 'u:p@host'], ['account', 'u:@host:5071'], ['synthetic', 'maybe'],
     ['ca-pem', 'not base64!'],
@@ -102,7 +111,7 @@ describe('LaunchOptions', () => {
     const cases = [
       '?account=u%3ASECRETpw%40host', '?account=u%3ASECRETpw%40host%3A0', '?account=u%3ASECRETpw%40host%3A1&bogus', '?SECRETpw',
       '?account=u%3ASECRETpw%40host%3A1&script=SECRETpw', '?data-dir&account=u%3ASECRETpw%40h%3A1', '?SECRETpw=SECRETpw',
-      '?account=u%3ASECRETpw%40host%3A1&transport=SECRETpw',
+      '?account=u%3ASECRETpw%40host%3A1&transport=SECRETpw', '?turn=u%3ASECRETpw%40host', '?turn=u%3ASECRETpw%40host%3A1&bogus',
     ];
     for (const query of cases) {
       const error = rejection(query);

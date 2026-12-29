@@ -1,6 +1,10 @@
 //! Transports: a bound UDP socket, or a byte stream (TCP) cut into messages. Timers live above.
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::{TcpStream, UdpSocket},
@@ -14,6 +18,9 @@ const MAX_BODY: usize = 1024 * 1024;
 pub(crate) const MAX_MESSAGE: usize = 64 * 1024 + MAX_BODY;
 /// A far end that takes longer than this to accept one message has stopped reading.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a UDP socket waits for the server's name before it is bound for IPv4: long enough for the
+/// system's resolver to ask twice, and less than the 10 s that a phone gives its connection.
+const BIND_LOOKUP: Duration = Duration::from_secs(8);
 
 /// A bound UDP socket. UDP is unreliable, so transactions run with retransmission timers.
 #[derive(Debug)]
@@ -26,6 +33,27 @@ impl UdpTransport {
         Ok(UdpTransport {
             socket: UdpSocket::bind(addr).await?,
         })
+    }
+
+    /// Bind a free port for the server at `host`: on IPv6 only when we have no way to an address of
+    /// IPv4. A name that is not found, or not in [`BIND_LOOKUP`], is left to whoever sends there.
+    pub async fn bind_toward(host: &str, port: u16) -> io::Result<Self> {
+        Self::bind_within(host, port, BIND_LOOKUP).await
+    }
+
+    async fn bind_within(host: &str, port: u16, lookup: Duration) -> io::Result<Self> {
+        let found = tokio::time::timeout(lookup, crate::lookup::lookup(host, port)).await;
+        let found = found.ok().and_then(Result::ok).unwrap_or_default();
+        // To connect a UDP socket sends nothing, and fails without a way.
+        let leads_to = |any: SocketAddr, server: SocketAddr| {
+            any.is_ipv4() == server.is_ipv4()
+                && std::net::UdpSocket::bind(any).is_ok_and(|socket| socket.connect(server).is_ok())
+        };
+        let ipv4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let ipv6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+        let mut each = [ipv4, ipv6].into_iter();
+        let found = each.find(|any| found.iter().any(|server| leads_to(*any, *server)));
+        Self::bind(found.unwrap_or(ipv4)).await
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -262,6 +290,36 @@ mod tests {
             "127.0.0.1:5060".parse().unwrap(),
             "127.0.0.1:5061".parse().unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_udp_socket_is_of_ipv6_only_for_a_server_without_ipv4() {
+        let _serial = crate::lookup::hooks::SERIAL.lock().await;
+        // `localhost` has both families, or IPv4 only; the last name has no address.
+        for (host, ipv6) in [
+            ("127.0.0.1", false),
+            ("::1", true),
+            ("localhost", false),
+            ("no-such-host.invalid", false),
+        ] {
+            if ipv6 && std::net::UdpSocket::bind("[::1]:0").is_err() {
+                eprintln!("no IPv6 on this machine");
+                continue;
+            }
+            let bound = UdpTransport::bind_toward(host, 5060).await.unwrap();
+            assert_eq!(bound.local_addr().unwrap().is_ipv6(), ipv6, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_never_found_does_not_keep_a_udp_socket_waiting() {
+        let _serial = crate::lookup::hooks::SERIAL.lock().await;
+        let lookup = crate::lookup::hooks::hung("hangs.bind.test");
+        let bound = UdpTransport::bind_within("hangs.bind.test", 5060, Duration::from_millis(100));
+        let bound = tokio::time::timeout(Duration::from_secs(5), bound).await;
+        let bound = bound.expect("it waits for the lookup").unwrap();
+        assert!(bound.local_addr().unwrap().is_ipv4());
+        assert_eq!(lookup.0[0].asked(), 1, "not the Core's own lookup");
     }
 
     async fn next(t: &impl Datagrams) -> io::Result<Vec<u8>> {

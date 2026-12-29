@@ -328,3 +328,18 @@ async fn a_request_that_was_answered_gets_nothing_more_when_it_is_dropped() {
     drop(tx);
     assert_eq!(asker.finals().await, [("taken".to_string(), 200)]);
 }
+
+/// Behind a NAT the address in our Via is not where the answer has to go (RFC 3581).
+#[tokio::test]
+async fn a_request_asks_for_its_answer_where_it_came_from() {
+    let responder = responder(0, false).await;
+    let driver = Driver::start(UdpTransport::bind(LOOPBACK.parse().unwrap()).await.unwrap());
+    let sent = driver.send_request(register(), responder.addr);
+    sent.await.unwrap();
+    let request = responder.received.lock().await.remove(0);
+    let SipMessage::Request(request) = parse(&request).unwrap() else {
+        panic!("not a request");
+    };
+    let via = request.headers.via().unwrap().remove(0);
+    assert!(via.params.contains(&("rport".into(), None)), "{via:?}");
+}

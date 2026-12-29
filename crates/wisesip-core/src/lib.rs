@@ -10,19 +10,28 @@ pub mod control;
 pub mod driver;
 pub mod dtls;
 pub mod e2e;
+mod follow;
 mod gate;
+mod gather;
 mod hold;
+pub mod ice;
+mod line;
 pub mod listen;
 pub mod live;
 mod lookup;
 pub mod media;
+mod moving;
+mod network;
 pub mod pager;
+mod path;
 pub mod peer;
 pub mod phone;
 pub mod safety;
 pub mod secure;
+mod socket;
 pub mod srtp;
 pub mod state;
+pub mod stun;
 pub mod tls;
 pub mod transport;
 pub mod video;
@@ -40,6 +49,8 @@ pub use e2e::{
     E2E_KEY_TIMEOUT, E2E_PENDING_MAX, E2E_TEXT_MAX, E2E_TEXT_MAX_UDP, E2E_WIRE_MAX, E2eEngine,
     E2eError, E2eEvent, E2eMessageId, E2eOutput, KEYS_CONTENT_TYPE, OLM_CONTENT_TYPE, WireId,
 };
+pub use gather::{IceServers, TurnServer};
+pub use ice::{Ice, IcePair, IceStream};
 pub use listen::{
     ControlProgress, ListenError, ListenExit, ListenOptions, ListenProgress, Refusal,
 };
@@ -48,6 +59,8 @@ pub use media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, DEFAULT_MEDIA_TIMEOUT,
     MediaEnd, MediaHandle, MediaSession,
 };
+#[doc(hidden)]
+pub use network::{Family, Network};
 pub use pager::{MessageAccepted, MessageError, default_message_types};
 pub use peer::normalise_peer;
 pub use phone::{AudioInput, Phone, PhoneConfig, PhoneHandle, PhoneMedia, VideoInput};

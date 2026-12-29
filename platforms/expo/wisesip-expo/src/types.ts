@@ -31,9 +31,35 @@ export type MediaEncryption = 'off' | 'optional' | 'required';
 
 /**
  * How the keys of encrypted media are agreed: `sdes` in the call's signalling (the servers it passes can read them), `dtls` by a
- * handshake between the two ends of the media. There is no ICE, so Asterisk does not reach a `dtls` phone behind NAT.
+ * handshake between the two ends of the media. Asterisk reaches a `dtls` phone behind NAT only with `Account.ice`.
  */
 export type KeyExchange = 'sdes' | 'dtls';
+
+/**
+ * Whether calls look for a way through routers (ICE): `off` media goes to the address in the far end's call description; `on` the
+ * best way that works, direct, through routers, else by a TURN server (a far end without ICE is called as with `off`, but with the
+ * public address that a server told, if any); `relayOnly` by a TURN server only: the call description and the media show the far
+ * end no address of the phone (SIP's own headers still have it), and without a relay the call ends with `media`.
+ */
+export type Ice = 'off' | 'on' | 'relayOnly';
+
+/**
+ * `stun` tells the phone its public address, over UDP. The others relay media and are reached over UDP, over TCP (for networks that
+ * block UDP) or over TLS (the certificate is verified, which needs `Account.caFile`).
+ */
+export type IceServerKind = 'stun' | 'turnUdp' | 'turnTcp' | 'turnTls';
+
+/** Swift `Phone.ICEServer`, Kotlin `IceServer`. */
+export interface IceServer {
+  kind: IceServerKind;
+  /** An address (IPv6 without brackets) or a name; no port, no "turn:". */
+  host: string;
+  /** Absent or 0: 3478, or 5349 for `turnTls`. */
+  port?: number;
+  /** TURN only, where both `user` and `password` are needed. No event and no error has the password. */
+  user?: string;
+  password?: string;
+}
 
 /** Swift `Phone.Account`, Kotlin `Account`. */
 export interface Account {
@@ -43,12 +69,24 @@ export interface Account {
   port: number;
   transport: Transport;
   outboundProxy: string | null;
-  /** Path of a PEM file of the CA that signed the server's certificate (`tls` only); absent: the system roots. */
+  /**
+   * Path of a PEM file with the certificates of the CAs to trust, for `tls` and for a `turnTls` server. The system's own roots are not
+   * found on iOS and Android, so without it no server is trusted, not even one with a public certificate.
+   */
   caFile?: string;
   /** Absent: `off`. A value that is not known is refused with `invalidArgument`. */
   mediaEncryption?: MediaEncryption;
   /** Absent: `sdes`. It counts only when `mediaEncryption` is not `off`. */
   keyExchange?: KeyExchange;
+  /** Absent: `off`. It works over every transport and with every encryption. */
+  ice?: Ice;
+  /**
+   * The servers the phone asks when a call begins; no effect with `off`. At most one is a `stun`. Of the TURN servers the first
+   * that gives a relay has the call; those over UDP are asked first. `setIceServers` replaces them while the phone runs. A setting,
+   * a kind or a port that is not known, a bad host and a TURN server without a user or password are refused with
+   * `invalidArgument`, a second `stun` with `unsupported`.
+   */
+  iceServers?: IceServer[];
 }
 
 /** `user@domain`: the identity of an account. */
@@ -160,6 +198,14 @@ export type Direction = 'outgoing' | 'incoming';
 /** Swift `Accounts.Mode`: what the Bridge does with the audio of a call. */
 export type Mode = 'idle' | 'held' | 'private' | 'merged';
 
+/**
+ * The way of a call's audio or video, for an account with ICE. `normal`: nothing is known to be wrong. `interrupted`: the far end has
+ * not answered for 15 s, what is sent may be lost; after 30 s the phone stops sending the stream, and a call none of whose streams has
+ * a way ends with `mediaTimeout`. `failed`: no way was found in 15 s; the phone looks for about 25 s more, but a call in which nothing
+ * is heard ends with `mediaTimeout` 30 s after the answer.
+ */
+export type MediaPath = 'normal' | 'interrupted' | 'failed';
+
 /** The state of one call at one moment (Swift `Call`, Kotlin `Call`). */
 export interface CallInfo {
   id: CallId;
@@ -176,6 +222,10 @@ export interface CallInfo {
   isOnHold: boolean;
   isRemoteOnHold: boolean;
   mode: Mode;
+  /** `normal` again when there is a way after an interruption or a failure. */
+  audioPath: MediaPath;
+  /** The same for the pictures, which have a way of their own. */
+  videoPath: MediaPath;
 }
 
 /** Swift `CallStats`, Kotlin `CallStats`. */
@@ -261,6 +311,19 @@ export interface WiseSipPhone {
 
   /** Events from now on, in order, one at a time. Returns the way to stop listening. */
   subscribe(listener: PhoneListener): () => void;
+}
+
+/**
+ * What only a phone with ICE needs, beside `WiseSipPhone` (the sample's own `WiseSipPhone` and its simulated phone do not have it;
+ * the module's exported object implements both).
+ */
+export interface WiseSipIce {
+  /**
+   * Swift `Phone.setICEServers(_:)`: replaces the ICE servers of a running phone, all of them (the passwords of TURN servers often
+   * expire). Calls that begin from now on ask the new ones; a call that has begun keeps what it got from the old ones. `list` still
+   * gives the account as it was added. No effect with `ice` `off`. Rejects as `add` does for a bad list, which changes nothing.
+   */
+  setIceServers(phone: PhoneId, servers: IceServer[]): Promise<void>;
 }
 
 /**

@@ -270,7 +270,7 @@ pub(crate) fn offer_setup(media: &mut Media) {
 }
 
 /// The attributes `name` of `media`; those of the whole session if the line has none of its own.
-fn attributes_for<'a>(
+pub(crate) fn attributes_for<'a>(
     session: &'a SessionDescription,
     media: &'a Media,
     name: &'a str,

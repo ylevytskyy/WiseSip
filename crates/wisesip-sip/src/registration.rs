@@ -9,6 +9,7 @@ use crate::{
     digest::{
         Credentials, DigestChallenge, DigestError, authorize, authorize_ha1_raw, has_control_char,
     },
+    uri_host,
 };
 use bytes::Bytes;
 use std::time::{Duration, Instant};
@@ -63,6 +64,10 @@ pub struct Registration {
     refresh_at: Option<Instant>,
     /// Answer challenges from this HA1 instead of `cfg.password`.
     ha1: Option<Ha1>,
+    /// Where the registrar saw the last request that it granted come from.
+    seen: Option<String>,
+    /// Addresses of the time before a move, to be taken back with the next registration.
+    left: Vec<String>,
 }
 
 /// An HA1 that stays out of debug output.
@@ -95,6 +100,8 @@ impl Registration {
             unregistering: false,
             refresh_at: None,
             ha1: None,
+            seen: None,
+            left: Vec::new(),
         })
     }
 
@@ -108,6 +115,29 @@ impl Registration {
     /// Start a REGISTER cycle (first registration, or a refresh by hand).
     pub fn register(&mut self, _now: Instant) -> Request {
         self.begin(self.cfg.expires, false)
+    }
+
+    /// Be at `contact_host` from the next request on, and take back the address there was: the one
+    /// that was given, and the one that the registrar saw, which may be what it kept (behind a NAT).
+    /// Until it does so, calls may go there.
+    pub fn move_to(&mut self, contact_host: String) -> Result<(), RegistrationError> {
+        if has_control_char(&contact_host) {
+            return Err(RegistrationError::ControlCharacter("contact_host"));
+        }
+        let old = std::mem::replace(&mut self.cfg.contact_host, contact_host);
+        let parameters = old.split_once(';').map_or("", |(_, all)| all);
+        let seen = self.seen.take().map(|seen| match parameters {
+            "" => seen,
+            _ => format!("{seen};{parameters}"),
+        });
+        for left in [Some(old), seen].into_iter().flatten() {
+            if !self.left.contains(&left) {
+                self.left.push(left);
+            }
+        }
+        let here = &self.cfg.contact_host;
+        self.left.retain(|left| left != here);
+        Ok(())
     }
 
     /// Build the unregister (`Expires: 0`) and cancel any pending refresh.
@@ -145,6 +175,8 @@ impl Registration {
                 }
                 let after = (Duration::from_secs(u64::from(expires)) * 9 / 10).max(MIN_REFRESH);
                 self.refresh_at = Some(now + after);
+                self.left.clear();
+                self.seen = seen_at(resp);
                 RegistrationEvent::Registered { expires }
             }
             401 | 407 if !self.authenticated => match self.answer(resp) {
@@ -160,7 +192,7 @@ impl Registration {
     }
 
     fn aor(&self) -> String {
-        format!("sip:{}@{}", self.cfg.user, self.cfg.domain)
+        format!("sip:{}@{}", self.cfg.user, uri_host(&self.cfg.domain))
     }
 
     fn begin(&mut self, expires: u32, unregistering: bool) -> Request {
@@ -183,11 +215,17 @@ impl Registration {
             "Contact",
             format!("<sip:{}@{}>", self.cfg.user, self.cfg.contact_host),
         );
+        for left in &self.left {
+            h.push(
+                "Contact",
+                format!("<sip:{}@{left}>;expires=0", self.cfg.user),
+            );
+        }
         h.push("Expires", expires.to_string());
         h.push("Content-Length", "0");
         Request {
             method: Method::Register,
-            uri: Uri::new(format!("sip:{}", self.cfg.domain)),
+            uri: Uri::new(format!("sip:{}", uri_host(&self.cfg.domain))),
             headers: h,
             body: Bytes::new(),
         }
@@ -258,6 +296,20 @@ fn failed(resp: &Response) -> RegistrationEvent {
         status: resp.status,
         reason: resp.reason.clone(),
     }
+}
+
+/// Where the request that `resp` answers was seen to come from (RFC 3581), when that is said.
+fn seen_at(resp: &Response) -> Option<String> {
+    let vias = resp.headers.via().ok()?;
+    let ours = vias.first()?;
+    let parameter = |wanted: &str| {
+        let mut all = ours.params.iter();
+        let found = all.find(|(name, _)| name.eq_ignore_ascii_case(wanted))?;
+        found.1.as_deref().map(str::trim)
+    };
+    let port: u16 = parameter("rport")?.parse().ok()?;
+    let ip = parameter("received")?.trim_matches(['[', ']']);
+    Some(std::net::SocketAddr::new(ip.parse().ok()?, port).to_string())
 }
 
 /// The lifetime the registrar granted: the `expires` parameter of our Contact (or, when the

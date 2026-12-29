@@ -34,6 +34,7 @@ enum CoreEventKind: Sendable, Hashable {
 /// What a call event reports. `nil` in a `CoreEvent` for the other kinds.
 enum CoreCallChange: Sendable, Hashable {
     case created, ringing, answered, held, resumed, remoteHeld, remoteResumed, holdFailed, ended
+    case iceInterrupted, iceFailed, iceRestored
     case unknown(Int32)
 
     init(raw: Int32) {
@@ -47,6 +48,24 @@ enum CoreCallChange: Sendable, Hashable {
         case Int32(WS_CHANGE_REMOTE_RESUMED): self = .remoteResumed
         case Int32(WS_CHANGE_HOLD_FAILED): self = .holdFailed
         case Int32(WS_CHANGE_ENDED): self = .ended
+        case Int32(WS_CHANGE_ICE_INTERRUPTED): self = .iceInterrupted
+        case Int32(WS_CHANGE_ICE_FAILED): self = .iceFailed
+        case Int32(WS_CHANGE_ICE_RESTORED): self = .iceRestored
+        default: self = .unknown(raw)
+        }
+    }
+}
+
+/// Which stream of a call an ICE change is about.
+enum CoreStream: Sendable, Hashable {
+    case audio, video
+    case unknown(Int32)
+
+    init?(raw: Int32) {
+        switch raw {
+        case 0: return nil
+        case Int32(WS_STREAM_AUDIO): self = .audio
+        case Int32(WS_STREAM_VIDEO): self = .video
         default: self = .unknown(raw)
         }
     }
@@ -193,6 +212,8 @@ struct CoreEvent: Sendable, Equatable {
     var kind: CoreEventKind
     /// `nil` unless `kind` is `.call`.
     var change: CoreCallChange?
+    /// The stream an ICE change is about; `nil` for the other changes.
+    var stream: CoreStream?
     /// The registration as it was when the event happened.
     var registration: CoreRegistration
     /// The call as it was; `nil` unless `kind` is `.call`.
@@ -220,6 +241,7 @@ struct CoreEvent: Sendable, Equatable {
     init(_ raw: WsEvent) {
         kind = CoreEventKind(raw: raw.kind)
         change = kind == .call ? CoreCallChange(raw: raw.change) : nil
+        stream = CoreStream(raw: raw.ice_stream)
         registration = raw.registration.map { CoreRegistration($0.pointee) }
             ?? CoreRegistration(state: .unknown(0))
         call = raw.call.map { CoreCallInfo($0.pointee) }

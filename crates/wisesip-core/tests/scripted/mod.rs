@@ -2,13 +2,17 @@
 //! client. The real ones are tested in their own crates.
 #![allow(dead_code)]
 
+pub mod far;
+pub mod log;
+pub mod relay;
+
 use bytes::Bytes;
 use std::{
     cell::RefCell,
     collections::HashSet,
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -23,10 +27,10 @@ use tokio::{
 };
 use wisesip_core::{
     Account, AudioSinkSpec, AudioSourceSpec, CallOptions, Client, Driver, DtlsError, DtlsHandshake,
-    DtlsKeys, DtlsProvider, DtlsRole, DtlsStep, Fingerprint, KeyExchange, ListenOptions,
-    ListenProgress, MediaEncryption, MediaEncryptionError, SrtpError, SrtpKeys, SrtpProvider,
-    SrtpSession, SrtpSuite, TlsError, TlsProvider, TlsStream, TlsTransport, Transport,
-    VideoOptions, VideoSource,
+    DtlsKeys, DtlsProvider, DtlsRole, DtlsStep, Family, Fingerprint, KeyExchange, ListenOptions,
+    ListenProgress, MediaEncryption, MediaEncryptionError, Network, SrtpError, SrtpKeys,
+    SrtpProvider, SrtpSession, SrtpSuite, TlsError, TlsProvider, TlsStream, TlsTransport,
+    Transport, VideoOptions, VideoSource,
 };
 use wisesip_sip::{
     Headers, Method, Request, Response, SipMessage, Uri, framing::StreamFramer, parse,
@@ -37,6 +41,72 @@ pub const PEER_KEY: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+";
 thread_local! {
     /// What goes on while the client, on this thread, seals a packet.
     pub static MEANWHILE: RefCell<Box<dyn FnMut()>> = RefCell::new(Box::new(|| ()));
+}
+
+/// How the media of a call gets to the far end that answers it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Way {
+    /// The phone has nothing else.
+    Ipv4,
+    /// The phone has both, and SIP goes over IPv4, but nothing answers media there.
+    Ipv6,
+    /// The other way around.
+    Ipv4BesideIpv6,
+    /// The phone has only IPv6, and its network a NAT64. On the loopback interface that is done by a
+    /// socket that takes IPv4 too, with the prefix that the system has for it.
+    Nat64,
+    /// The phone has only IPv4, and the media of the far end only IPv6: a relay is between them.
+    Ipv4ToIpv6,
+}
+
+const IPV4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const IPV6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+impl Way {
+    /// Where SIP goes.
+    pub fn sip(self) -> IpAddr {
+        match self {
+            Way::Ipv4 | Way::Ipv6 | Way::Ipv4ToIpv6 => IPV4,
+            Way::Ipv4BesideIpv6 | Way::Nat64 => IPV6,
+        }
+    }
+
+    /// Where the descriptions of the server say that it is.
+    pub fn described(self) -> IpAddr {
+        match self {
+            Way::Ipv4 | Way::Ipv6 | Way::Nat64 => IPV4,
+            Way::Ipv4BesideIpv6 | Way::Ipv4ToIpv6 => IPV6,
+        }
+    }
+
+    /// Where the far end is that answers.
+    pub fn works(self) -> IpAddr {
+        match self {
+            Way::Ipv4 | Way::Ipv4BesideIpv6 | Way::Nat64 => IPV4,
+            Way::Ipv6 | Way::Ipv4ToIpv6 => IPV6,
+        }
+    }
+
+    pub fn network(self) -> Network {
+        match self {
+            Way::Ipv4 | Way::Ipv4ToIpv6 => Network {
+                without: Some(Family::V6),
+                ..Network::default()
+            },
+            Way::Ipv6 | Way::Ipv4BesideIpv6 => Network::default(),
+            Way::Nat64 => only_ipv6(Duration::ZERO, &["::ffff:192.0.0.170"]),
+        }
+    }
+}
+
+/// The network of a phone that has no IPv4, where the DNS has these addresses for `ipv4only.arpa`
+/// after `time`.
+pub fn only_ipv6(time: Duration, ipv4_only: &[&str]) -> Network {
+    let known = ipv4_only.iter().map(|ip| ip.parse().unwrap()).collect();
+    Network {
+        without: Some(Family::V4),
+        ipv4_only: Some((time, known)),
+    }
 }
 
 pub struct Passthrough;
@@ -264,12 +334,14 @@ pub async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Optio
 
 /// The call and its far end, both to their end.
 pub async fn both<A, B>(call: impl Future<Output = A>, far: impl Future<Output = B>) -> (A, B) {
+    let (call, far) = (Box::pin(call), Box::pin(far));
     to_its_end(async { tokio::join!(call, far) }).await
 }
 
 /// What `call` gives at its end, which must come.
 pub async fn to_its_end<T>(call: impl Future<Output = T>) -> T {
-    let ended = within(Duration::from_secs(20), call).await;
+    // On the heap: a debug build would copy a whole call to the thread's small stack each time.
+    let ended = within(Duration::from_secs(20), Box::pin(call)).await;
     ended.expect("the call has no end")
 }
 
@@ -344,6 +416,10 @@ pub type Answer = Box<dyn FnMut(&str) -> (u16, Vec<String>) + Send>;
 /// The server's side: it registers anyone, answers an INVITE with `answer`, and sends an INVITE
 /// with `offer` once a client has registered.
 pub struct Server {
+    /// Where it takes SIP.
+    at: IpAddr,
+    /// Of its clients.
+    pub network: Network,
     pub port: u16,
     pub seen: Arc<Mutex<Vec<SipMessage>>>,
     /// The client's INVITE of this number, and those after it, get no answer as long as this stands.
@@ -360,10 +436,20 @@ pub struct Server {
 }
 
 pub fn description(port: u16, media: &[&str]) -> String {
-    let mut text =
-        String::from("v=0\r\no=- 5 5 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n");
+    description_at(IPV4, port, media)
+}
+
+/// `PORT` in the lines is `port`, and `HOST` is `address`.
+pub fn description_at(address: IpAddr, port: u16, media: &[&str]) -> String {
+    let host = address.to_string();
+    let address = match address {
+        IpAddr::V4(ip) => format!("IP4 {ip}"),
+        IpAddr::V6(ip) => format!("IP6 {ip}"),
+    };
+    let mut text = format!("v=0\r\no=- 5 5 IN {address}\r\ns=-\r\nc=IN {address}\r\nt=0 0\r\n");
     for line in media {
-        text.push_str(&line.replace("PORT", &port.to_string()));
+        let line = line.replace("PORT", &port.to_string());
+        text.push_str(&line.replace("HOST", &host));
         text.push_str("\r\n");
     }
     text
@@ -371,10 +457,14 @@ pub fn description(port: u16, media: &[&str]) -> String {
 
 /// Two sockets of the far end for one stream, the second on the port above the first.
 pub async fn pair() -> (UdpSocket, UdpSocket) {
+    pair_at(IPV4).await
+}
+
+pub async fn pair_at(address: IpAddr) -> (UdpSocket, UdpSocket) {
     loop {
-        let rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rtp = UdpSocket::bind((address, 0)).await.unwrap();
         let port = rtp.local_addr().unwrap().port();
-        if let Ok(rtcp) = UdpSocket::bind(("127.0.0.1", port.wrapping_add(1))).await {
+        if let Ok(rtcp) = UdpSocket::bind((address, port.wrapping_add(1))).await {
             return (rtp, rtcp);
         }
     }
@@ -386,11 +476,17 @@ pub async fn server(answer: Option<&[&str]>, offer: Option<&[&str]>) -> Server {
     server_that(answer, offer).await
 }
 
-pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> Server {
-    let (media, reports) = pair().await;
+pub async fn server_that(answer: Option<Answer>, offer: Option<&[&str]>) -> Server {
+    server_on(Way::Ipv4, answer, offer).await
+}
+
+/// One whose clients have this way.
+pub async fn server_on(way: Way, mut answer: Option<Answer>, offer: Option<&[&str]>) -> Server {
+    let (at, media_at) = (way.sip(), way.described());
+    let (media, reports) = pair_at(media_at).await;
     let media_port = media.local_addr().unwrap().port();
-    let offer = offer.map(|lines| description(media_port, lines));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let offer = offer.map(|lines| description_at(media_at, media_port, lines));
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
@@ -431,12 +527,12 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
                         }
                         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
                         let answer = match status {
-                            200 => description(media_port, &lines),
+                            200 => description_at(media_at, media_port, &lines),
                             _ => String::new(),
                         };
                         ok.headers.push(
                             "Contact",
-                            format!("<sip:1003@127.0.0.1:{port};transport=tls>"),
+                            format!("<sip:1003@localhost:{port};transport=tls>"),
                         );
                         // The client refreshes the session, if it asked for a timer.
                         if let Some(interval) = request.headers.get("Session-Expires") {
@@ -475,6 +571,8 @@ pub async fn server_that(mut answer: Option<Answer>, offer: Option<&[&str]>) -> 
         }
     });
     Server {
+        at,
+        network: way.network(),
         port,
         seen,
         thinks,
@@ -503,7 +601,7 @@ pub fn request(port: u16, method: Method, cseq: u32, to: &str, body: &str) -> Ve
     h.push("Max-Forwards", "70");
     h.push(
         "Contact",
-        format!("<sip:1003@127.0.0.1:{port};transport=tls>"),
+        format!("<sip:1003@localhost:{port};transport=tls>"),
     );
     h.push("Content-Type", "application/sdp");
     h.push("Content-Length", body.len().to_string());
@@ -522,7 +620,8 @@ impl Server {
             outbound_proxy: None,
             user: "1001".into(),
             password: "pw".into(),
-            domain: "127.0.0.1".into(),
+            // Of either family.
+            domain: "localhost".into(),
             port: self.port,
             transport: Transport::Tls,
         }
@@ -533,14 +632,20 @@ impl Server {
     }
 
     pub async fn client_with(&self, encryption: MediaEncryption) -> (Client, Arc<FakeSrtp>) {
-        let transport = TlsTransport::connect_host("127.0.0.1", self.port, &Passthrough)
-            .await
-            .unwrap();
         let srtp = Arc::new(FakeSrtp::default());
-        let client = Client::new(Driver::start_tls(transport))
+        let client = self.plain_client().await;
+        let client = client
             .with_media_encryption(encryption, KeyExchange::Sdes, srtp.clone(), None)
             .unwrap();
         (client, srtp)
+    }
+
+    /// A client that does not encrypt.
+    pub async fn plain_client(&self) -> Client {
+        let transport = TlsTransport::connect_host(&self.at.to_string(), self.port, &Passthrough)
+            .await
+            .unwrap();
+        Client::new(Driver::start_tls(transport)).with_network(self.network.clone())
     }
 
     /// A client that can do DTLS, and offers keys by `offers`.
@@ -549,12 +654,10 @@ impl Server {
         encryption: MediaEncryption,
         offers: KeyExchange,
     ) -> (Client, Arc<FakeSrtp>) {
-        let transport = TlsTransport::connect_host("127.0.0.1", self.port, &Passthrough)
-            .await
-            .unwrap();
         let srtp = Arc::new(FakeSrtp::default());
         let dtls = Arc::new(FakeDtls::default());
-        let client = Client::new(Driver::start_tls(transport))
+        let client = self.plain_client().await;
+        let client = client
             .with_media_encryption(encryption, offers, srtp.clone(), Some(dtls))
             .unwrap();
         (client, srtp)
@@ -683,7 +786,11 @@ pub async fn listen_with<T>(
     progress: mpsc::UnboundedSender<ListenProgress>,
     script: impl Future<Output = T>,
 ) -> T {
-    let options = ListenOptions {
+    listen_by(listen_options(), server, client, progress, script).await
+}
+
+pub fn listen_options() -> ListenOptions {
+    ListenOptions {
         auto_answer: true,
         answer_after: Duration::ZERO,
         reject: None,
@@ -697,14 +804,24 @@ pub async fn listen_with<T>(
         hold_at: None,
         hold_for: Duration::ZERO,
         session_expires: None,
-    };
-    let listening = client.listen_with_video(
+    }
+}
+
+/// [`listen_with`], by other options than the usual.
+pub async fn listen_by<T>(
+    options: ListenOptions,
+    server: &Server,
+    client: Client,
+    progress: mpsc::UnboundedSender<ListenProgress>,
+    script: impl Future<Output = T>,
+) -> T {
+    let listening = Box::pin(client.listen_with_video(
         server.account(),
         options,
         camera(),
         std::future::pending(),
         progress,
-    );
+    ));
     tokio::select! {
         ended = listening => panic!("stopped listening: {ended:?}"),
         done = script => done,
@@ -756,4 +873,23 @@ pub fn audio_packet(seq: u16, n: Option<u8>) -> Vec<u8> {
 pub fn port_of(description: &str, kind: &str) -> u16 {
     let (_, line) = description.split_once(&format!("m={kind} ")).unwrap();
     line.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// Offer `lines` in the call that `ok` began, and give the answer.
+pub async fn offer_again(server: &Server, ok: &Response, cseq: u32, lines: &[String]) -> String {
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let offer = description(server.media.local_addr().unwrap().port(), &lines)
+        .replace("o=- 5 5", &format!("o=- 5 {}", 5 + cseq));
+    let to = ok.headers.get("To").unwrap();
+    server
+        .send
+        .send(request(server.port, Method::Invite, cseq, to, &offer))
+        .unwrap();
+    let answer = server.final_response_to(cseq).await;
+    assert_eq!(answer.status, 200);
+    server
+        .send
+        .send(request(server.port, Method::Ack, cseq, to, ""))
+        .unwrap();
+    String::from_utf8(answer.body.to_vec()).unwrap()
 }

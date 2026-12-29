@@ -115,6 +115,13 @@ public struct LaunchOptions: Equatable, Sendable {
     /// `--media-encryption off|optional|required` and `--key-exchange sdes|dtls`: for every account of this run, not stored.
     public var mediaEncryption: Phone.MediaEncryption?
     public var keyExchange: Phone.KeyExchange?
+    /// `--ice off|on|relayOnly` and `--turn user:password@host:port`, a TURN server over UDP: for every account of this run, not stored.
+    public var ice: Phone.ICE?
+    public var turn: Account?
+    /// The TURN server as the SDK takes it.
+    public var iceServers: [Phone.ICEServer] {
+        turn.map { [Phone.ICEServer(.turnUDP, host: $0.host, port: $0.port, user: $0.user, password: $0.password)] } ?? []
+    }
     public var synthetic = false
     /// `--seed`: fill an empty store with the sample chats and calls (`DemoSeed`).
     public var seed = false
@@ -166,6 +173,12 @@ public struct LaunchOptions: Equatable, Sendable {
                     throw LaunchOptionsError.badValue(option: option)
                 }
                 options.keyExchange = keys
+            case "--ice":
+                guard let ice = Phone.ICE(rawValue: try value(for: option)) else { throw LaunchOptionsError.badValue(option: option) }
+                options.ice = ice
+            case "--turn":
+                guard let turn = Account(try value(for: option)) else { throw LaunchOptionsError.badValue(option: option) }
+                options.turn = turn
             case "--synthetic": options.synthetic = true
             case "--seed": options.seed = true
             case "--shots-dir": options.shotsDir = try value(for: option)

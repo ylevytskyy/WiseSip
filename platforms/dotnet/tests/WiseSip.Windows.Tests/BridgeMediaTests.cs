@@ -80,12 +80,22 @@ public sealed class BridgeMediaTests
 
     private static async Task Until(Func<bool> condition, string what)
     {
+        if (!await InTime(condition)) throw new Xunit.Sdk.XunitException($"timed out after {Patience.TotalSeconds:0} s waiting for: {what}");
+    }
+
+    /// <summary>
+    /// Whether it comes true. It holds no thread of the pool meanwhile: on a machine with few processors what is waited for may need
+    /// that thread, and a new one takes the pool about a second.
+    /// </summary>
+    private static async Task<bool> InTime(Func<bool> condition)
+    {
         var limit = System.Diagnostics.Stopwatch.StartNew();
         while (!condition())
         {
-            if (limit.Elapsed > Patience) throw new Xunit.Sdk.XunitException($"timed out after {Patience.TotalSeconds:0} s waiting for: {what}");
+            if (limit.Elapsed > Patience) return false;
             await Task.Delay(10);
         }
+        return true;
     }
 
     private static void Activate(FakeCore core, ulong id) =>
@@ -240,6 +250,8 @@ public sealed class BridgeMediaTests
         public void SetMuted(bool muted) => Inner.SetMuted(muted);
         public void SetCameraEnabled(bool enabled) => Inner.SetCameraEnabled(enabled);
         public void SetInputs(int audio, int video) => Inner.SetInputs(audio, video);
+        public void SetIceServers(IReadOnlyList<IceServer> servers) => Inner.SetIceServers(servers);
+        public void NetworkChanged() => Inner.NetworkChanged();
         public Task StopAsync() => Inner.StopAsync();
         public void PushAudio(ReadOnlySpan<short> samples, int sampleRate, int channels)
         {
@@ -790,7 +802,7 @@ public sealed class BridgeMediaTests
         {
             rig.Bob.Inner.SendCall(CoreChange.Answered, Live(id));
             rig.Bob.Inner.SendCall(CoreChange.Ended, Over(id));
-            Assert.True(await Task.Run(() => SpinWait.SpinUntil(() => bob.Calls.Any(c => c.Id == id && c.State == CallState.Ended), TimeSpan.FromSeconds(1))), $"call {id} is over");
+            await Until(() => bob.Calls.Any(c => c.Id == id && c.State == CallState.Ended), $"call {id} is over"); // the device still hangs
         }
         await Task.Delay(100);
         release.Release();
@@ -1567,9 +1579,10 @@ public sealed class BridgeMediaTests
         await Task.Delay(100); // the stalled one's start waits
 
         rig.Bob.Inner.SendCall(CoreChange.Ended, Over(1));
-        bool over = await Task.Run(() => SpinWait.SpinUntil(() => bob.Calls.Single().State == CallState.Ended && rig.Audio.Stops + rig.Camera.Stops == 3, TimeSpan.FromSeconds(1)));
+        // Long limits: only this test ends the stall, afterwards, so what waits for it is never in time.
+        bool over = await InTime(() => bob.Calls.Single().State == CallState.Ended && rig.Audio.Stops + rig.Camera.Stops == 3);
         Task stop = rig.Accounts.StopAsync();
-        bool stopped = await Task.WhenAny(stop, Task.Delay(TimeSpan.FromSeconds(1))) == stop;
+        bool stopped = await Task.WhenAny(stop, Task.Delay(Patience)) == stop;
         stall.Release();
         await item.WaitAsync(Patience);
         await stop.WaitAsync(Patience);

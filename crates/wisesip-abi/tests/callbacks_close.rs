@@ -150,6 +150,12 @@ fn start(user: &str, port: u16, bridge: *mut WsBridge, with_media: bool) -> Side
         e2e_state_len: 0,
         media_encryption: 0,
         key_exchange: 0,
+        ice: 0,
+        ice_reserved: 0,
+        ice_servers: std::ptr::null(),
+        ice_server_count: 0,
+        network_changes: 0,
+        network_reserved: 0,
     };
     let callbacks = WsCallbacks {
         struct_size: size_of::<WsCallbacks>() as u32,

@@ -5,7 +5,10 @@
 
 use crate::client::sleep_until;
 use crate::driver::{Driver, ServerTx, TxError};
+use crate::ice::{Moved, Restart, Turn, renewed};
 use crate::media::{FarEnd, Mark, MediaHandle};
+use crate::moving::NewPlace;
+use crate::path::Standing;
 use crate::srtp::{AUDIO_LOST_AFTER, Srtp, StreamKeys, VIDEO_LOST_AFTER};
 use crate::video::{VideoHandle, VideoReport};
 use std::{
@@ -15,11 +18,12 @@ use std::{
     task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
-    AgreedKeys, CallNegotiated, Direction, InlineKey, LocalAudio, LocalVideo, SessionDescription,
-    accept_call_answer, answer_call_limited, as_offer, has_unusable_video_keys, reoffer,
+    AgreedKeys, CallNegotiated, Direction, IceChosen, IceDescription, InlineKey, LocalAudio,
+    LocalVideo, MediaKind, SessionDescription, accept_call_answer, answer_call_limited, as_offer,
+    has_unusable_video_keys, move_to, reoffer, say_chosen, set_version, without_ice,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage,
@@ -29,6 +33,8 @@ use wisesip_sip::{
 /// How long a hold or resume that cannot go out yet (a re-INVITE of the far end is unfinished)
 /// waits before it looks again.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
+/// How long a session refresh waits that is due while the far end does not know where we are.
+const REFRESH_LATER: Duration = Duration::from_secs(1);
 
 /// Whether `direction`, ours, lets us send.
 pub(crate) fn sends(direction: Direction) -> bool {
@@ -115,13 +121,36 @@ enum Sent {
     Own(Step),
     /// A session refresh (RFC 4028): the last description again, nothing changed.
     Refresh,
+    /// We are in another network.
+    Move,
+}
+
+/// Where we are, for the far end.
+enum Whereabouts {
+    /// Where it was told last.
+    Told,
+    /// Nowhere: no connection leads to it.
+    Away,
+    /// In another network, where the streams have no sockets yet.
+    Arrived,
+    /// There, and it is to be told at this time.
+    At(Box<NewPlace>, tokio::time::Instant),
+}
+
+/// What stays of our side of a call in another network, and where the far end receives each stream
+/// that has no ICE.
+pub(crate) struct Stays {
+    pub(crate) audio: LocalAudio,
+    pub(crate) video: Option<LocalVideo>,
+    pub(crate) far: [Option<SocketAddr>; 2],
 }
 
 /// Our re-INVITE that has no final response yet.
 struct Inflight {
     sent: Sent,
-    /// What we offered.
+    /// What we offered, and the same with all candidates.
     offer: SessionDescription,
+    whole: SessionDescription,
     /// When it counts as unanswered: 64*T1 after it went out. A provisional response stops the
     /// transaction's own timer (RFC 3261 section 17.1.1.2), so this one is ours.
     unanswered_at: tokio::time::Instant,
@@ -287,12 +316,56 @@ fn key_change(old: Option<&AgreedKeys>, new: Option<&AgreedKeys>) -> KeyChange {
     }
 }
 
+/// Where the far end receives a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    At(SocketAddr),
+    /// Where ICE says, for this user name of the far end; the address in its description may change
+    /// to that of the chosen pair.
+    Ice(String),
+}
+
 /// Where the far end receives audio and video, as `agreed` has it.
-fn remotes_of(agreed: &CallNegotiated) -> (SocketAddr, Option<SocketAddr>) {
-    (
-        agreed.audio.remote,
-        agreed.video.as_ref().map(|video| video.remote),
-    )
+fn places_of(agreed: &CallNegotiated) -> [Option<Place>; 2] {
+    let [audio, video] = ice_of(agreed).map(|ufrag| ufrag.map(Place::Ice));
+    let video_at = agreed.video.as_ref().map(|video| video.remote);
+    [
+        audio.or(Some(Place::At(agreed.audio.remote))),
+        video.or(video_at.map(Place::At)),
+    ]
+}
+
+/// What a description of ours says of the pairs that ICE chose for the audio and the video; `None`
+/// for a stream that names all its candidates, or has none.
+type Pairs = [Option<IceChosen>; 2];
+
+/// ICE does not begin again.
+const NONE: [Option<Turn>; 2] = [None, None];
+
+fn pairs_of(media: &MediaHandle, video: Option<&VideoHandle>) -> Pairs {
+    let of = |standing: &watch::Receiver<Standing>| standing.borrow().chosen.clone();
+    [
+        of(&media.standing),
+        video.and_then(|video| of(&video.standing)),
+    ]
+}
+
+fn say_pairs(description: &mut SessionDescription, pairs: &Pairs) {
+    for (kind, chose) in [MediaKind::Audio, MediaKind::Video].into_iter().zip(pairs) {
+        if let Some(chose) = chose {
+            say_chosen(description, kind, chose);
+        }
+    }
+}
+
+/// The far end's ICE user name, new with every start of ICE.
+fn ice_of(agreed: &CallNegotiated) -> [Option<String>; 2] {
+    let ufrag = |ice: Option<&IceDescription>| ice.map(|ice| ice.ufrag.clone());
+    let video = agreed.video.as_ref();
+    [
+        ufrag(agreed.audio.ice.as_ref()),
+        ufrag(video.and_then(|video| video.ice.as_ref())),
+    ]
 }
 
 /// The state a call needs to answer the far end's re-INVITEs and to send its own.
@@ -301,6 +374,9 @@ pub(crate) struct Reoffers {
     local_video: Option<LocalVideo>,
     /// The last description we sent, offer or answer.
     last_sent: SessionDescription,
+    /// The same with all candidates, where `last_sent` names the pairs of ICE only: the next one is
+    /// made of this, since ICE may be over by then.
+    whole: SessionDescription,
     /// Whether `last_sent` is a seed that differs from what went on the wire under its
     /// version (the caller's offer, cut down to what the answer took).
     unsent: bool,
@@ -308,12 +384,16 @@ pub(crate) struct Reoffers {
     sending: bool,
     /// Where the far end receives audio and video, after the last re-offer: a re-INVITE that
     /// leaves these and our directions as they were is a session refresh.
-    remotes: (SocketAddr, Option<SocketAddr>),
+    places: [Option<Place>; 2],
     /// Where new keys of ours come from; `None` when we do not encrypt.
     srtp: Option<Srtp>,
     /// The keys the audio and the video run on. Once there are keys the call stays encrypted.
     crypto: Option<AgreedKeys>,
     video_crypto: Option<AgreedKeys>,
+    /// The ICE user name of the far end while the audio, or the video, goes where ICE says.
+    ice: [Option<String>; 2],
+    /// The far end has taken the video out of the call.
+    video_removed: bool,
     /// Session refreshes of ours that were answered with a 2xx.
     refreshes_sent: u32,
     /// Re-INVITEs of the far end that changed nothing.
@@ -322,6 +402,7 @@ pub(crate) struct Reoffers {
     refresh_after: Option<Instant>,
     remote: RemoteHolds,
     own: OwnHolds,
+    whereabouts: Whereabouts,
     /// The counters at the last resume, ours or the far end's.
     resumed: Option<Mark>,
 }
@@ -341,13 +422,16 @@ impl Reoffers {
         Reoffers {
             local,
             local_video,
+            whole: first.clone(),
             last_sent: first,
             unsent: false,
             sending: sends(agreed.audio.direction),
-            remotes: remotes_of(agreed),
+            places: places_of(agreed),
             srtp: None,
             crypto: agreed.audio.crypto.clone(),
             video_crypto: agreed.video.as_ref().and_then(|v| v.crypto.clone()),
+            ice: ice_of(agreed),
+            video_removed: false,
             refreshes_sent: 0,
             refreshes_received: 0,
             refresh_after: None,
@@ -366,8 +450,53 @@ impl Reoffers {
                 ms: 0,
                 rtp_sent: 0,
             },
+            whereabouts: Whereabouts::Told,
             resumed: None,
         }
+    }
+
+    /// Nothing reaches the far end, and no answer comes any more. What we wanted of it waits, and is
+    /// asked for once it knows where we are.
+    pub(crate) fn lost(&mut self, media: &MediaHandle, video: Option<&VideoHandle>) {
+        self.whereabouts = Whereabouts::Away;
+        self.own.responses = None;
+        self.own.acknowledged = Acknowledged::default();
+        let wanted = self.own.wanted.take();
+        let Some(Sent::Own(step)) = self.own.inflight.take().map(|sent| sent.sent) else {
+            return;
+        };
+        if step == Step::Hold {
+            media.holding(false);
+            video.inspect(|video| video.holding(false));
+        }
+        // Else it is still what comes next: only its answer would have taken it from there.
+        if wanted.is_some_and(|wanted| wanted != step) {
+            self.drop_next();
+        }
+    }
+
+    /// There is a connection in another network. What the streams' new sockets are for.
+    pub(crate) fn arrived(&mut self, media: &MediaHandle, video: Option<&VideoHandle>) -> Stays {
+        self.lost(media, video);
+        self.whereabouts = Whereabouts::Arrived;
+        Stays {
+            audio: self.local.clone(),
+            video: self.local_video.clone(),
+            far: self.described(),
+        }
+    }
+
+    /// Tell the far end that we are at `place`.
+    pub(crate) fn go_to(&mut self, place: NewPlace) {
+        self.whereabouts = Whereabouts::At(Box::new(place), tokio::time::Instant::now());
+    }
+
+    /// Where the far end receives the streams that have no ICE.
+    fn described(&self) -> [Option<SocketAddr>; 2] {
+        [0, 1].map(|of| match &self.places[of] {
+            Some(Place::At(remote)) => Some(*remote),
+            _ => None,
+        })
     }
 
     /// Take new keys of ours from `srtp`, when the far end changes its own.
@@ -398,21 +527,22 @@ impl Reoffers {
 
     /// Ask for our hold or our resume now. Ignored, with `false`, while a re-INVITE of ours is
     /// in flight and when the call is already in that state. The re-INVITE goes out at the next
-    /// look at [`due`](Reoffers::due).
+    /// look at [`due`](Reoffers::due), and so after the one that tells of a new network.
     pub(crate) fn request(&mut self, step: Step) -> bool {
-        self.own.inflight.is_none() && self.ask(step)
+        let waits = matches!(&self.own.inflight, Some(i) if i.sent != Sent::Move);
+        !waits && self.ask(step)
     }
 
     /// The state a Bridge wants now: held, or not. The latest one wins. It is never refused:
-    /// - While a session refresh of ours is in flight the re-INVITE waits, and goes out as soon
-    ///   as the refresh has ended, answered or refused. (One never answered ends the call.)
+    /// - While a session refresh of ours is in flight, or what tells of a new network, the
+    ///   re-INVITE waits, and goes out as soon as that has ended, answered or refused. (One never answered ends the call.)
     /// - One that waits, for that or for its time (`not_before`, or after a 491), is replaced;
     ///   when the call is in the state already, it is dropped and nothing is sent.
     /// - A hold or resume of ours that has gone out is not taken back. What comes of it is told,
     ///   and the Bridge looks again; but it is not sent again after a 491 if it is not wanted.
     pub(crate) fn follow(&mut self, hold: bool, not_before: Option<Instant>) {
         let step = if hold { Step::Hold } else { Step::Resume };
-        if matches!(&self.own.inflight, Some(i) if i.sent != Sent::Refresh) {
+        if matches!(&self.own.inflight, Some(i) if matches!(i.sent, Sent::Own(_))) {
             self.own.wanted = Some(step);
         } else if self.own.held_since.is_some() == hold {
             self.drop_next();
@@ -455,10 +585,45 @@ impl Reoffers {
 
     /// When the next re-INVITE of ours is due, if there is one and none is in flight.
     pub(crate) fn due(&self) -> Option<tokio::time::Instant> {
-        self.own
-            .next
-            .filter(|_| self.own.inflight.is_none())
-            .map(|(_, at)| at)
+        if self.own.inflight.is_some() {
+            return None;
+        }
+        match &self.whereabouts {
+            Whereabouts::Told => self.own.next.map(|(_, at)| at),
+            Whereabouts::Away | Whereabouts::Arrived => None,
+            // First of all: nothing is heard before it.
+            Whereabouts::At(_, at) => Some(*at),
+        }
+    }
+
+    /// Send the re-INVITE that says where we are now.
+    fn start_move(&mut self, call: &mut Call, driver: &Driver, peer: SocketAddr) {
+        let far = self.described().map(|at| at.map(|at| at.ip()));
+        let Whereabouts::At(place, at) = &mut self.whereabouts else {
+            return;
+        };
+        let direction = match self.own.held_since {
+            Some(_) => Direction::SendOnly,
+            None => Direction::SendRecv,
+        };
+        let mut offer = reoffer(&self.whole, direction, None);
+        let video = place.video.as_ref().map(|(_, local)| local);
+        move_to(&mut offer, &place.audio.1, video, far);
+        let request = match call.may_reinvite() {
+            true => call.reinvite(offer.to_bytes().into()).ok(),
+            false => None,
+        };
+        let Some(request) = request else {
+            *at = tokio::time::Instant::now() + RETRY_EVERY;
+            return;
+        };
+        self.own.responses = Some(driver.send_invite(request, peer));
+        self.own.inflight = Some(Inflight {
+            sent: Sent::Move,
+            whole: offer.clone(),
+            offer,
+            unanswered_at: unanswered_at(driver),
+        });
     }
 
     /// Send our next re-INVITE to `peer` if `call` allows one now, else look again soon.
@@ -470,6 +635,9 @@ impl Reoffers {
         media: &MediaHandle,
         video: Option<&VideoHandle>,
     ) {
+        if matches!(self.whereabouts, Whereabouts::At(..)) {
+            return self.start_move(call, driver, peer);
+        }
         let Some((step, _)) = self.own.next else {
             return;
         };
@@ -477,7 +645,9 @@ impl Reoffers {
             Step::Hold => Direction::SendOnly,
             Step::Resume => Direction::SendRecv,
         };
-        let offer = reoffer(&self.last_sent, direction, None);
+        let whole = reoffer(&self.whole, direction, None);
+        let mut offer = whole.clone();
+        say_pairs(&mut offer, &pairs_of(media, video));
         let request = if call.may_reinvite() {
             call.reinvite(offer.to_bytes().into()).ok()
         } else {
@@ -494,6 +664,7 @@ impl Reoffers {
                 self.own.inflight = Some(Inflight {
                     sent: Sent::Own(step),
                     offer,
+                    whole,
                     unanswered_at: unanswered_at(driver),
                 });
             }
@@ -511,14 +682,18 @@ impl Reoffers {
     /// The body of a session refresh: the last description again, byte for byte. A seed that
     /// has not been on the wire goes out with the version above its own, as the description
     /// it replaces went out under that one. So does an answer that named our DTLS role, which an
-    /// offer does not.
-    fn refresh_body(&self) -> SessionDescription {
-        let mut body = self.last_sent.clone();
-        as_offer(&mut body);
+    /// offer does not, and the first description that names the `pairs` of ICE.
+    /// The second is the same with all candidates.
+    fn refresh_body(&self, pairs: &Pairs) -> (SessionDescription, SessionDescription) {
+        let mut whole = self.whole.clone();
+        as_offer(&mut whole);
+        let mut body = whole.clone();
+        say_pairs(&mut body, pairs);
         if self.unsent || body != self.last_sent {
             body.origin.session_version = body.origin.session_version.saturating_add(1);
         }
-        body
+        whole.origin = body.origin.clone();
+        (body, whole)
     }
 
     /// Send a session refresh to `peer` if `call` says one is due at `now` (RFC 4028 section 7.4):
@@ -530,11 +705,17 @@ impl Reoffers {
         driver: &Driver,
         peer: SocketAddr,
         now: Instant,
+        media: &MediaHandle,
+        video: Option<&VideoHandle>,
     ) {
         if self.refresh_after.is_some_and(|after| now < after) || !call.session_refresh_due(now) {
             return;
         }
-        let body = self.refresh_body();
+        if !matches!(self.whereabouts, Whereabouts::Told) {
+            self.refresh_after = Some(now + REFRESH_LATER);
+            return;
+        }
+        let (body, whole) = self.refresh_body(&pairs_of(media, video));
         let Ok(request) = call.reinvite(body.to_bytes().into()) else {
             return;
         };
@@ -543,6 +724,7 @@ impl Reoffers {
         self.own.inflight = Some(Inflight {
             sent: Sent::Refresh,
             offer: body,
+            whole,
             unanswered_at: unanswered_at(driver),
         });
     }
@@ -603,6 +785,10 @@ impl Reoffers {
                 return Own::Nothing;
             }
         };
+        if matches!(&update, Err(e) if driver.is_between(e)) {
+            self.lost(media, video);
+            return Own::Nothing;
+        }
         let event = match update {
             Ok(response) => call.handle_reinvite_response_at(&response, random(), at),
             Err(_) => call.reinvite_timed_out(),
@@ -629,6 +815,12 @@ impl Reoffers {
                         self.refresh_after = Some(at + wait);
                         Own::Nothing
                     }
+                    Some(Sent::Move) => {
+                        if let Whereabouts::At(_, again) = &mut self.whereabouts {
+                            *again = tokio::time::Instant::now() + wait;
+                        }
+                        Own::Nothing
+                    }
                     // The opposite has been asked for meanwhile, which is the state there is.
                     Some(Sent::Own(step)) if self.own.wanted.is_some_and(|w| w != step) => {
                         self.drop_next();
@@ -644,17 +836,17 @@ impl Reoffers {
                 }
             }
             ReinviteEvent::Rejected { status, .. } => {
-                let refresh = self
-                    .own
-                    .inflight
-                    .take()
-                    .is_some_and(|i| i.sent == Sent::Refresh);
-                // A refused refresh leaves our hold and resume as they were; the call tries
-                // the refresh again later.
-                if refresh {
-                    Own::Nothing
-                } else {
-                    self.give_up(status)
+                match self.own.inflight.take().map(|sent| sent.sent) {
+                    // A refused refresh leaves our hold and resume as they were; the call tries
+                    // the refresh again later.
+                    Some(Sent::Refresh) => Own::Nothing,
+                    // The call ends when it has been silent for too long.
+                    Some(Sent::Move) => {
+                        tracing::warn!("the far end refuses to go on in the new network: {status}");
+                        self.whereabouts = Whereabouts::Told;
+                        Own::Nothing
+                    }
+                    _ => self.give_up(status),
                 }
             }
             ReinviteEvent::Ended { status, bye } => {
@@ -662,7 +854,7 @@ impl Reoffers {
                     .own
                     .inflight
                     .take()
-                    .is_some_and(|i| i.sent == Sent::Refresh);
+                    .is_some_and(|i| !matches!(i.sent, Sent::Own(_)));
                 self.own.next = None;
                 Own::Ended {
                     status,
@@ -686,19 +878,36 @@ impl Reoffers {
                     .and_then(|answer| accept_call_answer(&sent.offer, &answer).ok())
                     // An encrypted call stays one: a plain answer is as good as none.
                     .filter(|new| self.crypto.is_none() || new.audio.crypto.is_some());
-                if sent.sent != Sent::Refresh {
+                if matches!(sent.sent, Sent::Own(_)) {
                     self.own.glared = false;
                 }
                 let own = match sent.sent {
                     Sent::Refresh => {
-                        self.direct(agreed.as_ref(), false, media, video).await;
+                        self.direct(agreed.as_ref(), false, NONE, media, video)
+                            .await;
                         self.refreshes_sent += 1;
+                        Own::Nothing
+                    }
+                    Sent::Move => {
+                        let told = Whereabouts::Told;
+                        let turns = match std::mem::replace(&mut self.whereabouts, told) {
+                            Whereabouts::At(place, _) if agreed.is_some() => {
+                                self.settle_at(*place, agreed.as_ref())
+                            }
+                            _ => {
+                                tracing::warn!("no answer that says how to go on");
+                                NONE
+                            }
+                        };
+                        self.direct(agreed.as_ref(), false, turns, media, video)
+                            .await;
                         Own::Nothing
                     }
                     Sent::Own(Step::Hold) => {
                         // Holding from here on: no stream sends, whatever the answer says.
                         self.own.held_since = Some((at, 0));
-                        let mark = self.direct(agreed.as_ref(), false, media, video).await;
+                        let agreed = agreed.as_ref();
+                        let mark = self.direct(agreed, false, NONE, media, video).await;
                         self.own.held_since = Some((at, mark.sent));
                         self.own.count += 1;
                         // Asked for on command, the hold has no resume of its own.
@@ -712,7 +921,8 @@ impl Reoffers {
                     }
                     Sent::Own(Step::Resume) => {
                         let held_since = self.own.held_since.take();
-                        let mark = self.direct(agreed.as_ref(), false, media, video).await;
+                        let agreed = agreed.as_ref();
+                        let mark = self.direct(agreed, false, NONE, media, video).await;
                         if let Some((since, sent_then)) = held_since {
                             self.own.ms += at.duration_since(since).as_millis() as u64;
                             self.own.rtp_sent += mark.sent.saturating_sub(sent_then);
@@ -723,14 +933,44 @@ impl Reoffers {
                         Own::Resumed
                     }
                 };
-                self.last_sent = sent.offer;
+                (self.last_sent, self.whole) = (sent.offer, sent.whole);
                 self.unsent = false;
                 if let Some(agreed) = &agreed {
-                    self.remotes = remotes_of(agreed);
+                    self.places = places_of(agreed);
                 }
                 own
             }
         }
+    }
+
+    /// We receive at `place` from now on, as the far end has `agreed`: what that is for the streams.
+    fn settle_at(&mut self, place: NewPlace, agreed: Option<&CallNegotiated>) -> [Option<Turn>; 2] {
+        let (audio, local) = place.audio;
+        let (video, local_video) = place.video.unzip();
+        self.local = local;
+        self.local_video = local_video;
+        let video_agreed = agreed.and_then(|agreed| agreed.video.as_ref());
+        let theirs = [
+            agreed.and_then(|agreed| agreed.audio.ice.clone()),
+            video_agreed.and_then(|video| video.ice.clone()),
+        ];
+        // A video that the far end has declined keeps the name by which it may come back.
+        for (had, theirs) in self.ice.iter_mut().zip(&theirs) {
+            *had = theirs.as_ref().map(|ice| ice.ufrag.clone()).or(had.take());
+        }
+        let [sound, pictures] = theirs;
+        let turn = |media, theirs, over| {
+            Turn::Moved(Box::new(Moved {
+                media,
+                theirs,
+                over,
+            }))
+        };
+        let gone = video_agreed.is_none();
+        [
+            Some(turn(audio, sound, false)),
+            video.map(|video| turn(video, pictures, gone)),
+        ]
     }
 
     /// Our hold or resume has failed for good: the session stays as it was.
@@ -743,11 +983,13 @@ impl Reoffers {
     /// holding, to the address it names. Without a description we could read, the streams keep
     /// their addresses and what the far end allowed before. Returns the counters (RTP sent,
     /// received and decoded) at the moment the changes took effect. `unacknowledged` says that this
-    /// is by an answer of ours, which has yet to go out.
+    /// is by an answer of ours, which has yet to go out. `turns` says what becomes of the ICE of each
+    /// stream.
     async fn direct(
         &mut self,
         agreed: Option<&CallNegotiated>,
         unacknowledged: bool,
+        [turn, new_video_turn]: [Option<Turn>; 2],
         media: &MediaHandle,
         video: Option<&VideoHandle>,
     ) -> Mark {
@@ -760,12 +1002,28 @@ impl Reoffers {
             None => (self.sending, self.sending),
         };
         let video_agreed = agreed.and_then(|agreed| agreed.video.as_ref());
+        let mut video_turn = None;
         if let Some(agreed) = agreed {
             self.sending = audio_sends || video_sends;
             self.crypto = agreed.audio.crypto.clone();
-            // Video that is declined keeps its keys: it may come back with them.
+            if agreed.audio.ice.is_none() {
+                self.ice[0] = None;
+            }
+            let back = std::mem::replace(&mut self.video_removed, video_agreed.is_none());
+            // Video that is declined keeps its keys: it may come back with them. Its ICE begins as for
+            // a new stream then, with the names that the descriptions have.
+            video_turn = match (video_agreed, new_video_turn) {
+                (_, Some(Turn::Moved(moved))) => Some(Turn::Moved(moved)),
+                (None, _) => Some(Turn::Over),
+                (_, Some(turn)) => Some(turn),
+                (Some(video), None) if back => self.video_anew(video.ice.as_ref()),
+                _ => None,
+            };
             if let Some(video) = video_agreed {
                 self.video_crypto = video.crypto.clone();
+                if video.ice.is_none() {
+                    self.ice[1] = None;
+                }
             }
         }
         // Each stream first, so that none sends a packet after the 2xx or the 200 goes out.
@@ -775,6 +1033,7 @@ impl Reoffers {
                 agreed.map(|agreed| FarEnd {
                     remote: agreed.audio.remote,
                     rtcp_mux: agreed.audio.rtcp_mux,
+                    ice: agreed.audio.ice.is_some(),
                 }),
                 agreed.and_then(|agreed| {
                     stream_keys(
@@ -785,6 +1044,7 @@ impl Reoffers {
                         unacknowledged,
                     )
                 }),
+                turn,
             )
             .await
             .unwrap_or_default();
@@ -795,6 +1055,7 @@ impl Reoffers {
                     video_agreed.map(|v| FarEnd {
                         remote: v.remote,
                         rtcp_mux: v.rtcp_mux,
+                        ice: v.ice.is_some(),
                     }),
                     video_agreed.and_then(|v| {
                         stream_keys(
@@ -806,6 +1067,7 @@ impl Reoffers {
                         )
                     }),
                     self.crypto.is_some(),
+                    video_turn,
                 )
                 .await
                 .unwrap_or_default(),
@@ -816,6 +1078,14 @@ impl Reoffers {
             received: audio.received,
             decoded: pictures.decoded,
         }
+    }
+
+    /// ICE for the video that the far end has brought back, with what it says of it now.
+    fn video_anew(&mut self, theirs: Option<&IceDescription>) -> Option<Turn> {
+        let (theirs, had) = (theirs?.clone(), self.ice[1].as_mut()?);
+        let ours = self.local_video.as_ref()?.ice.clone()?;
+        *had = theirs.ufrag.clone();
+        Some(Turn::Again(Box::new(Restart { ours, theirs })))
     }
 
     /// Answer a request from the far end during the call, on `tx`. An INVITE with an offer is
@@ -871,10 +1141,21 @@ impl Reoffers {
         let agreed = wisesip_sdp::parse(offer)
             .ok()
             .and_then(|offer| self.agree(&offer, ours));
-        let Some((mut answer, negotiated)) = agreed else {
+        let Some((mut answer, negotiated, restarts)) = agreed else {
             let refusal = call.refuse_reinvite(488, "Not Acceptable Here").ok()?;
             return Some((refusal, None));
         };
+        let mut pairs = pairs_of(media, video);
+        for (pair, restart) in pairs.iter_mut().zip(&restarts) {
+            // An answer does not say where we send to.
+            *pair = pair.take().filter(|_| restart.is_none());
+            if let Some(pair) = pair {
+                pair.remote = None;
+            }
+        }
+        let mut whole = answer.clone();
+        say_pairs(&mut answer, &pairs);
+        set_version(&mut answer, Some(&self.last_sent));
         // `last_sent` was never on the wire as it stands: whatever we send now differs from
         // what went out under its version.
         if self.unsent && answer.origin.session_version == self.last_sent.origin.session_version {
@@ -884,7 +1165,10 @@ impl Reoffers {
             .answer_reinvite_with(answer.to_bytes().into(), &[], Instant::now())
             .ok()?;
         let was_sending = self.sending;
-        let mark = self.direct(Some(&negotiated), true, media, video).await;
+        let agreed = Some(&negotiated);
+        let again = |restart| Turn::Again(Box::new(restart));
+        let turns = restarts.map(|restart| restart.map(again));
+        let mark = self.direct(agreed, true, turns, media, video).await;
         let change = match (was_sending, self.sending) {
             (true, false) => {
                 self.remote.count += 1;
@@ -900,12 +1184,13 @@ impl Reoffers {
             _ => None,
         };
         // A re-INVITE that moves nothing and holds or resumes nothing keeps the session alive.
-        let remotes = remotes_of(&negotiated);
-        if change.is_none() && remotes == self.remotes {
+        let places = places_of(&negotiated);
+        if change.is_none() && places == self.places {
             self.refreshes_received += 1;
         }
-        self.remotes = remotes;
-        self.last_sent = answer;
+        self.places = places;
+        whole.origin = answer.origin.clone();
+        (self.last_sent, self.whole) = (answer, whole);
         self.unsent = false;
         Some((ok, change))
     }
@@ -915,11 +1200,15 @@ impl Reoffers {
     /// An encrypted call stays encrypted, whatever was wanted of it at first. When the far end
     /// has a new key for a stream, so have we: its media may be handled elsewhere now, where
     /// nobody knows how many packets our old key has seen (RFC 4568 section 7.1.4).
+    ///
+    /// A stream whose ICE the far end begins again gets a new user name and password of ours too, and
+    /// is told of with the answer.
+    #[allow(clippy::type_complexity)]
     fn agree(
         &mut self,
         offer: &SessionDescription,
         direction: Direction,
-    ) -> Option<(SessionDescription, CallNegotiated)> {
+    ) -> Option<(SessionDescription, CallNegotiated, [Option<Restart>; 2])> {
         let mut local = self.local.clone();
         let mut local_video = self.local_video.clone();
         if let Some(key) = &mut local.crypto {
@@ -934,10 +1223,38 @@ impl Reoffers {
                 }
             }
         }
-        let answer = |local: &LocalAudio, video: Option<&LocalVideo>| {
+        let answer = |offer, local: &LocalAudio, video: Option<&LocalVideo>| {
             answer_call_limited(offer, local, video, direction, Some(&self.last_sent)).ok()
         };
-        let mut agreed = answer(&local, local_video.as_ref())?;
+        let plain;
+        let mut taken = offer;
+        let mut agreed = answer(taken, &local, local_video.as_ref())?;
+        // ICE that begins only now is answered without: the stream then goes to the address in the
+        // description.
+        let theirs = ice_of(&agreed.1);
+        let begins = |of: usize| theirs[of].is_some() && self.ice[of].is_none();
+        let again =
+            [0, 1].map(|of| theirs[of] != self.ice[of] && theirs[of].is_some() && !begins(of));
+        if begins(0) || begins(1) {
+            plain = without_ice(offer, |line| {
+                !begins(usize::from(line.kind == MediaKind::Video))
+            });
+            taken = &plain;
+        }
+        let ours = [
+            local.ice.as_mut(),
+            local_video.as_mut().and_then(|video| video.ice.as_mut()),
+        ];
+        for ours in ours
+            .into_iter()
+            .zip(again)
+            .filter_map(|(ice, again)| ice.filter(|_| again))
+        {
+            *ours = renewed(ours).ok()?;
+        }
+        if begins(0) || begins(1) || again != [false; 2] {
+            agreed = answer(taken, &local, local_video.as_ref())?;
+        }
         let new = &agreed.1;
         // Video that is declined for keys of a kind we do not take is refused, not dropped.
         if new.video.is_none()
@@ -964,13 +1281,29 @@ impl Reoffers {
                     *key? = self.new_key()?;
                 }
             }
-            agreed = answer(&local, local_video.as_ref())?;
+            agreed = answer(taken, &local, local_video.as_ref())?;
             if let (Some(ours), Some(new)) = (&mut self.local.crypto, local.crypto) {
                 ours.key = new.key;
             }
-            self.local_video = local_video;
         }
-        Some(agreed)
+        // From here on there is no refusal.
+        let (answer, new) = agreed;
+        let of_video = |video: &LocalVideo| video.ice.clone();
+        let ours = [local.ice.clone(), local_video.as_ref().and_then(of_video)];
+        let video = new.video.as_ref().and_then(|video| video.ice.clone());
+        let theirs = [new.audio.ice.clone(), video];
+        let mut restarts = [None, None];
+        for (of, (ours, theirs)) in ours.into_iter().zip(theirs).enumerate() {
+            if again[of]
+                && let (Some(ours), Some(theirs)) = (ours, theirs)
+            {
+                self.ice[of] = Some(theirs.ufrag.clone());
+                restarts[of] = Some(Restart { ours, theirs });
+            }
+        }
+        self.local.ice = local.ice;
+        self.local_video = local_video;
+        Some((answer, new, restarts))
     }
 
     fn new_key(&self) -> Option<InlineKey> {
@@ -1015,7 +1348,9 @@ impl Reoffers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wisesip_sdp::{AudioFormat, Negotiated, audio_offer};
+    use wisesip_sdp::{AudioFormat, IceCandidate, IceKind, Negotiated, audio_offer, call_offer};
+
+    const NONE_CHOSEN: Pairs = [None, None];
 
     fn reoffers(seed: SessionDescription) -> Reoffers {
         let local = LocalAudio {
@@ -1024,6 +1359,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         };
         let agreed = CallNegotiated {
             audio: Negotiated {
@@ -1034,6 +1370,7 @@ mod tests {
                 event_payload_type: None,
                 crypto: None,
                 rtcp_mux: false,
+                ice: None,
             },
             video: None,
         };
@@ -1079,10 +1416,12 @@ mod tests {
                     video_active: true,
                 }),
             }),
+            ice: None,
         };
         let video = LocalVideo {
             port: 4002,
             crypto: Some(key(2)),
+            ice: None,
         };
         let roles = |agreed: &CallNegotiated| {
             let video = agreed.video.as_ref().unwrap();
@@ -1101,7 +1440,7 @@ mod tests {
             assert_eq!(roles(&agreed), ours);
             let (local, video) = (local.clone(), Some(video.clone()));
             let mut call = Reoffers::new(local, video, answer, &agreed, None, Duration::ZERO);
-            let (_, agreed) = call.agree(&offer(["actpass"; 2]), direction).unwrap();
+            let (_, agreed, _) = call.agree(&offer(["actpass"; 2]), direction).unwrap();
             assert_eq!(roles(&agreed), ours);
         }
     }
@@ -1136,27 +1475,33 @@ mod tests {
         ok.headers.push("Contact", "<sip:1003@127.0.0.1:5080>");
         let answered = call.handle_response_at(&ok, Instant::now());
         assert!(matches!(answered, CallEvent::Answered { .. }));
-        let bye = format!(
-            "BYE sip:1001@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP {};branch=z9hG4bKbye\r\n\
-             From: {}\r\nTo: {}\r\nCall-ID: c1\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n",
-            far.local_addr().unwrap(),
-            ok.headers.get("To").unwrap(),
-            invite.headers.get("From").unwrap(),
-        );
-        // Again every T1 until it has come, as a client does: a datagram can be lost.
+        let bye = |n: u32| {
+            format!(
+                "BYE sip:1001@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP {};branch=z9hG4bKbye{n}\r\n\
+                 From: {}\r\nTo: {}\r\nCall-ID: c1\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n",
+                far.local_addr().unwrap(),
+                ok.headers.get("To").unwrap(),
+                invite.headers.get("From").unwrap(),
+            )
+        };
+        // Another one every T1 until it has come: a datagram can be lost, and the driver refuses one
+        // that it reads before it knows who listens.
         let taken = async {
-            loop {
-                far.send(bye.as_bytes()).await.unwrap();
+            for n in 0.. {
+                far.send(bye(n).as_bytes()).await.unwrap();
                 let come = tokio::time::timeout(Duration::from_millis(500), incoming.recv());
                 if let Ok(come) = come.await {
                     return come;
                 }
             }
+            None
         };
         let taken = tokio::time::timeout(Duration::from_secs(10), taken).await;
         let Ok(Some(Incoming::Request { request, tx, .. })) = taken else {
             panic!("no request");
         };
+        let mut buf = [0u8; 2048];
+        while far.try_recv(&mut buf).is_ok() {} // the refusals
         // It sends nothing, so it waits for no gate.
         let negotiated = Negotiated {
             format: AudioFormat::Pcmu,
@@ -1166,6 +1511,7 @@ mod tests {
             event_payload_type: None,
             crypto: None,
             rtcp_mux: false,
+            ice: None,
         };
         let gate = SendGate::default();
         let media = MediaSession::bind(loopback.ip()).await.unwrap();
@@ -1177,6 +1523,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         }));
         let (held, is_held) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -1196,7 +1543,6 @@ mod tests {
         let stray = tokio::net::UdpSocket::bind(loopback).await.unwrap();
         let far_addr = far.local_addr().unwrap();
         stray.send_to(b"stray", far_addr).await.unwrap();
-        let mut buf = [0u8; 2048];
         let early = tokio::time::timeout(Duration::from_millis(300), far.recv(&mut buf));
         assert!(early.await.is_err(), "answered too early");
         drop(release);
@@ -1215,11 +1561,76 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         });
         let mut reoffers = reoffers(original.clone());
         reoffers.seeded_from(&original);
-        assert_eq!(reoffers.refresh_body(), original);
-        assert_eq!(reoffers.refresh_body().to_bytes(), original.to_bytes());
+        assert_eq!(reoffers.refresh_body(&NONE_CHOSEN).0, original);
+        assert_eq!(
+            reoffers.refresh_body(&NONE_CHOSEN).0.to_bytes(),
+            original.to_bytes()
+        );
+    }
+
+    /// The first refresh after ICE has chosen says so, and is new; the next is the same again.
+    #[test]
+    fn the_refresh_that_first_names_the_pair_is_one_version_up_and_the_next_is_not() {
+        let at = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let host = |component, port| IceCandidate {
+            foundation: "1".to_string(),
+            component,
+            priority: 100,
+            address: at(port),
+            kind: IceKind::Host,
+            related: None,
+        };
+        let ours = |port| IceDescription {
+            ufrag: format!("ufrag{port}"),
+            password: "a password of more than 22".to_string(),
+            candidates: vec![host(1, port), host(2, port + 1)],
+            lite: false,
+        };
+        let audio = LocalAudio {
+            address: "127.0.0.1".parse().unwrap(),
+            port: 4000,
+            session_id: 7,
+            formats: vec![AudioFormat::Pcmu],
+            crypto: None,
+            ice: Some(ours(4000)),
+        };
+        let video = LocalVideo {
+            port: 4002,
+            crypto: None,
+            ice: Some(ours(4002)),
+        };
+        let original = call_offer(&audio, &video);
+        let mut reoffers = reoffers(original.clone());
+        reoffers.seeded_from(&original);
+        let pairs = [(4000, 5000), (4002, 5002)].map(|(ours, far)| {
+            Some(IceChosen {
+                ours: vec![host(1, ours)],
+                remote: Some(vec![at(far)]),
+            })
+        });
+        let (first, whole) = reoffers.refresh_body(&pairs);
+        let text = String::from_utf8(first.to_bytes()).unwrap();
+        for far in [5000, 5002] {
+            let says = format!("a=remote-candidates:1 127.0.0.1 {far}\r\n");
+            assert!(text.contains(&says), "{text}");
+        }
+        assert_eq!(text.matches("a=candidate").count(), 2, "{text}");
+        assert_eq!(
+            first.origin.session_version,
+            original.origin.session_version + 1
+        );
+        (reoffers.last_sent, reoffers.whole) = (first.clone(), whole);
+        let (second, _) = reoffers.refresh_body(&pairs);
+        assert_eq!(second.to_bytes(), first.to_bytes());
+        // Without ICE the pair is no way any more.
+        let (third, _) = reoffers.refresh_body(&NONE_CHOSEN);
+        let mut plain = original.clone();
+        plain.origin.session_version += 2;
+        assert_eq!(third, plain);
     }
 
     #[test]
@@ -1230,12 +1641,13 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         });
         let mut seed = original.clone();
         seed.media[0].formats.retain(|f| f == "0");
         let mut reoffers = reoffers(seed.clone());
         reoffers.seeded_from(&original);
-        let body = reoffers.refresh_body();
+        let body = reoffers.refresh_body(&NONE_CHOSEN).0;
         assert_eq!(
             body.origin.session_version,
             original.origin.session_version + 1

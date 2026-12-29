@@ -16,9 +16,17 @@ linux_run() {  # <docker run option>... <image> <command>...: with the repositor
     -e HOME=/tmp -e RUSTUP_TOOLCHAIN=stable -e CARGO_TARGET_DIR=/work/target "$@"
 }
 
+# relay-call, the client of scripts/lib/relay-call.c on the library for C.
+build_linux_c() {
+  linux_run "$LINUX_IMAGE" sh -ec 'cargo build --quiet --locked --release -p wisesip-abi
+    cc -std=gnu11 -Wall -Wextra -Werror -I crates/wisesip-abi/include -o "target/release/relay-call.$1" scripts/lib/relay-call.c \
+      target/release/libwisesip.so -Wl,-rpath,/work/target/release
+    mv "target/release/relay-call.$1" target/release/relay-call' sh "$$"  # another run may be using it
+}
+
 build_linux_cli() {
   docker build --quiet --platform linux/arm64 -t "$LINUX_IMAGE" docker/verify-python >/dev/null \
     && docker run --rm --platform linux/arm64 -v "$LINUX_VOLUME:/v" "$LINUX_IMAGE" sh -c \
       'cd /v && mkdir -p target cargo-registry cargo-git && chmod a+rwx . target cargo-registry cargo-git' \
-    && linux_run "$LINUX_IMAGE" cargo build --quiet --locked --release -p wisesip-cli --bin wisesip
+    && linux_run "$LINUX_IMAGE" cargo build --quiet --locked --release -p wisesip-cli -p wisesip-testproxy --bin wisesip --bin wisesip-testproxy
 }

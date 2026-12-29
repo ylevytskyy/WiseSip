@@ -25,11 +25,13 @@ fn expected() -> Vec<String> {
             sip_status, reserved, remote, reason, report, sip_call_id }
         WsEvent { struct_size, kind, change, reserved, registration, call, message_id, from,
             display_name, content_type, body, body_len, date, message_status, message_reserved,
-            message_reason, safety_number }
+            message_reason, safety_number, ice_stream, ice_reserved }
         WsCallbacks { struct_size, reserved, context, on_event, on_audio, on_video }
         WsPhoneConfig { struct_size, transport, user, password, domain, port, reserved,
             playback_rate, outbound_proxy, ca_file, bridge, tone_hz, message_types, e2e_key, e2e_state,
-            e2e_state_len, media_encryption, key_exchange }
+            e2e_state_len, media_encryption, key_exchange, ice, ice_reserved, ice_servers,
+            ice_server_count, network_changes, network_reserved }
+        WsIceServer { struct_size, kind, host, port, reserved, username, password }
         WsBridgeConfig { struct_size, playback_rate, tone_hz }
         WsBridgeCallbacks { struct_size, reserved, context, on_audio, on_mode }
         WsPicture { struct_size, format, width, height, rotation, reserved, planes, strides }
@@ -46,6 +48,9 @@ fn expected() -> Vec<String> {
         WS_TRANSPORT_UDP, WS_TRANSPORT_TCP, WS_TRANSPORT_TLS,
         WS_MEDIA_ENCRYPTION_OFF, WS_MEDIA_ENCRYPTION_OPTIONAL, WS_MEDIA_ENCRYPTION_REQUIRED,
         WS_KEY_EXCHANGE_SDES, WS_KEY_EXCHANGE_DTLS,
+        WS_NETWORK_CHANGES_OFF, WS_NETWORK_CHANGES_ON, WS_ICE_OFF, WS_ICE_ON, WS_ICE_RELAY_ONLY,
+        WS_ICE_SERVER_STUN, WS_ICE_SERVER_TURN_UDP, WS_ICE_SERVER_TURN_TCP, WS_ICE_SERVER_TURN_TLS,
+        WS_STREAM_AUDIO, WS_STREAM_VIDEO,
         WS_REG_REGISTERING, WS_REG_REGISTERED, WS_REG_FAILED, WS_REG_LOST, WS_REG_STOPPED,
         WS_OUTGOING, WS_INCOMING,
         WS_CALL_CALLING, WS_CALL_RINGING, WS_CALL_INCOMING, WS_CALL_ACTIVE, WS_CALL_ENDED,
@@ -60,7 +65,8 @@ fn expected() -> Vec<String> {
         WS_EVENT_E2E_STATE_CHANGED,
         WS_CHANGE_CREATED, WS_CHANGE_RINGING, WS_CHANGE_ANSWERED, WS_CHANGE_HELD,
         WS_CHANGE_RESUMED, WS_CHANGE_REMOTE_HELD, WS_CHANGE_REMOTE_RESUMED,
-        WS_CHANGE_HOLD_FAILED, WS_CHANGE_ENDED,
+        WS_CHANGE_HOLD_FAILED, WS_CHANGE_ENDED, WS_CHANGE_ICE_INTERRUPTED, WS_CHANGE_ICE_FAILED,
+        WS_CHANGE_ICE_RESTORED,
         WS_PIXEL_I420, WS_PIXEL_NV12, WS_PIXEL_NV21, WS_PIXEL_BGRA, WS_PIXEL_RGBA,
     }
     out

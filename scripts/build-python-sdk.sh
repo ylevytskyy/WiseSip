@@ -16,5 +16,7 @@ esac
 target_dir="${CARGO_TARGET_DIR:-target}"
 native=platforms/python/src/wisesip/_native
 mkdir -p "$native"
-cp "$target_dir/release/$lib" "$native/$lib"
+# Not over the one that is there: macOS kills a process that loads a library whose file was written over.
+cp "$target_dir/release/$lib" "$native/$lib.new"
+mv -f "$native/$lib.new" "$native/$lib"
 echo "build-python-sdk: $native/$lib"

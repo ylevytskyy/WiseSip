@@ -73,6 +73,23 @@ describe('AccountService', () => {
     expect(r.fake.added.map((a) => [a.account.mediaEncryption, a.account.keyExchange])).toEqual([[undefined, undefined], ['required', 'dtls']]);
   });
 
+  it('starts an account with the ICE of the run, and again when the servers changed', async () => {
+    const r = rig();
+    const profile = newProfile('1211', '127.0.0.1');
+    await r.service.save(profile, 'pw');
+    const turn = (password: string) => [{ kind: 'turnUdp' as const, host: '192.0.2.7', port: 3478, user: 'anna', password }];
+    r.service.ice = 'relayOnly';
+    r.service.iceServers = turn('first');
+    await r.service.save(profile, 'pw', { editing: true });
+    r.service.iceServers = turn('first');
+    await r.service.save(profile, 'pw', { editing: true });
+    r.service.iceServers = turn('second');
+    await r.service.save(profile, 'pw', { editing: true });
+    expect(r.fake.added.map((a) => [a.account.ice, a.account.iceServers])).toEqual([
+      [undefined, undefined], ['relayOnly', turn('first')], ['relayOnly', turn('second')],
+    ]);
+  });
+
   // 1
   it('aNewProfileDefaultsToTLSOn5061WithRegistersOnAndItsPasswordGoesToTheSecretStoreOnly', async () => {
     const r = rig();

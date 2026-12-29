@@ -23,7 +23,9 @@ import org.wisesip.CallStats
 import org.wisesip.CallState
 import org.wisesip.Direction
 import org.wisesip.EndToEnd
+import org.wisesip.IceServer
 import org.wisesip.IncomingMessage
+import org.wisesip.MediaPath
 import org.wisesip.MessageEvent
 import org.wisesip.MessageId
 import org.wisesip.PhoneError
@@ -44,10 +46,14 @@ internal data class CallSnapshot(
     val sipCallId: String,
 )
 
+/** The audio (or else the video) of a call now goes the way [path]. */
+internal data class PathChange(val isAudio: Boolean, val path: MediaPath)
+
 /** What a phone reports, in the order the Core gave it. */
 internal sealed interface CoreEvent {
     data class RegistrationChanged(val registration: Registration) : CoreEvent
-    data class CallChanged(val call: CallSnapshot) : CoreEvent
+    /** [path]: what the Core said about the way of one of the call's streams; null for a change of another kind. */
+    data class CallChanged(val call: CallSnapshot, val path: PathChange? = null) : CoreEvent
 
     /**
      * The far end took the message [id] that [CoreBridge.sendMessage] gave; [status] is its 2xx. [encrypted]: the PBX
@@ -116,6 +122,9 @@ internal interface CoreBridge {
      */
     fun sendMessage(target: String, contentType: String, body: ByteArray): Long =
         throw PhoneException(PhoneError.Unsupported)
+
+    /** Replaces the ICE servers for the calls after it. A core without them refuses with [PhoneError.Unsupported]. */
+    fun setIceServers(servers: List<IceServer>): Unit = throw PhoneException(PhoneError.Unsupported)
 
     /**
      * The end-to-end commands; a core without them refuses with [PhoneError.Unsupported]. Each waits for the app's save
@@ -344,6 +353,30 @@ internal data class EncryptionCodes(val mediaEncryption: Int, val keyExchange: I
 
 internal val Account.encryptionCodes get() = EncryptionCodes(mediaEncryption.code, keyExchange.code)
 
+/** ICE servers as [Native] takes them: one element of each array for a server. */
+internal class IceArrays(servers: List<IceServer>) {
+    val kinds = IntArray(servers.size) { servers[it].kind.code }
+    val hosts = Array(servers.size) { servers[it].host }
+    val ports = IntArray(servers.size) { servers[it].port }
+    val users = Array(servers.size) { servers[it].user }
+    val passwords = Array(servers.size) { servers[it].password }
+}
+
+/** What an event of a call says about the way of a stream: [change] is a `WS_CHANGE_*`, [iceStream] a `WS_STREAM_*`. */
+internal fun pathChangeOf(change: Int, iceStream: Int): PathChange? {
+    val path = when (change) {
+        10 -> MediaPath.Interrupted
+        11 -> MediaPath.Failed
+        12 -> MediaPath.Normal
+        else -> return null
+    }
+    return when (iceStream) {
+        1 -> PathChange(isAudio = true, path)
+        2 -> PathChange(isAudio = false, path)
+        else -> null
+    }
+}
+
 /**
  * The real Core, through [Native].
  *
@@ -407,6 +440,7 @@ internal class NativeCoreBridge private constructor(
             answered: Boolean, end: Int, sipStatus: Int, remote: String, reason: String, report: String,
             sipCallId: String, messageId: Long, from: String, displayName: String?, contentType: String,
             body: ByteArray?, date: String?, messageStatus: Int, messageReason: String, safetyNumber: String?,
+            iceStream: Int,
         ) {
             val registration = registrationOf(regState, regStatus, regExpires, regReason)
             when (kind) {
@@ -451,6 +485,7 @@ internal class NativeCoreBridge private constructor(
                             CallSnapshot(
                                 callId, callDirection, callState, video, held, remoteHeld, answered, remote, sipCallId,
                             ),
+                            pathChangeOf(change, iceStream),
                         ),
                     )
                 }
@@ -509,6 +544,11 @@ internal class NativeCoreBridge private constructor(
         } catch (e: NativeException) {
             throw PhoneException(PhoneError.ofStatus(e.status))
         }
+    }
+
+    override fun setIceServers(servers: List<IceServer>) {
+        val all = IceArrays(servers)
+        withPhone { check(Native.setIceServers(it, all.kinds, all.hosts, all.ports, all.users, all.passwords)) }
     }
 
     override fun e2eSendText(to: String, text: String): Long = withPhone { phone ->
@@ -664,10 +704,13 @@ internal class NativeCoreBridge private constructor(
             val core = NativeCoreBridge(nativeStop, stopOn, endToEnd?.save)
             try {
                 val encryption = account.encryptionCodes
+                val servers = IceArrays(account.iceServers)
                 val phone = Native.phoneStart(
                     account.user, account.password, account.domain, account.port,
                     account.transport.code, playbackRate, account.outboundProxy, toneHz, bridge, messageTypes?.joinToString(","),
-                    account.caFile, endToEnd?.key, endToEnd?.state, encryption.mediaEncryption, encryption.keyExchange, core.listener,
+                    account.caFile, endToEnd?.key, endToEnd?.state, encryption.mediaEncryption, encryption.keyExchange,
+                    account.ice.code, servers.kinds, servers.hosts, servers.ports, servers.users, servers.passwords,
+                    0, core.listener,
                 )
                 core.handle.open(phone)
             } catch (e: NativeException) {

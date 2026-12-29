@@ -36,13 +36,15 @@
 - v1 platforms: all six together.
 - Web media: wasm Core for signalling, browser WebRTC for media (ADR 0003).
 - Dependencies: practical crates (tokio, serde, tracing) allowed; crypto and codecs pluggable; MVP runs on built-in plugins only (ADR 0004).
-- Crypto audit: v1 defaults to an audited third-party crypto plugin; our own crypto becomes the default only after its own audit (ADR 0002).
+- Crypto audit: v1 defaults to an audited third-party crypto plugin; our own crypto becomes the default only after its own audit (ADR 0002). What signs STUN and TURN messages is an exception (ADR 0012).
 - FFI: one C ABI (`wisesip-abi`) for every platform (ADR 0007).
 - Plugins: chosen at compile time, as Rust crates implementing Core traits (ADR 0004).
 - Team: the user leads, AI agents implement in test-first slices with independent review; no deadline, milestones ordered by risk.
 - Licence: AGPL-3.0 plus commercial; CLA for contributors; permissive dependencies only (ADR 0006).
 - MVP interop: video calls through the Docker Asterisk, WiseSip to WiseSip and WiseSip to SipSdk's `sip_cli` (baresip), each end decoding the other's video. FreeSWITCH and browser (JsSIP) interop wait for v1.
 
+- Media encryption: SRTP and DTLS-SRTP come only from plugins on third-party crypto (ADR 0011).
+- NAT traversal: our own ICE, STUN and TURN, off by default, with our own HMAC-SHA1 for their messages, never for media; the relay comes last (ADR 0012).
 - Several accounts: one Phone per account under an Accounts type, a Core Bridge for concurrent-call audio, calls merged only on request, video one-to-one (ADR 0008; spec `specs/multi-account/spec.md`).
 
 - .NET demo: Avalonia, replaces the Quickstart (ADR 0009; spec `specs/dotnet-demo/spec.md`).
@@ -50,4 +52,4 @@
 ## Open
 
 - Beyond Asterisk, FreeSWITCH and browsers, what else is in the v1 interop matrix?
-- What comes after the MVP, and in what order (TLS/SRTP, ICE, Opus, Platform SDKs)?
+- What comes after NAT traversal (a call that moves to another network is its last part: `docs/nat.md`), and in what order (Opus, call transfer, Web SDK)?

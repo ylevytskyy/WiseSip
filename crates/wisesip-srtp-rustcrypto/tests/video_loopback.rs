@@ -16,6 +16,7 @@ fn agreed(remote: SocketAddr, crypto: Option<NegotiatedCrypto>) -> VideoNegotiat
         packetization_mode: 1,
         crypto: crypto.map(AgreedKeys::Sdes),
         rtcp_mux: false,
+        ice: None,
     }
 }
 

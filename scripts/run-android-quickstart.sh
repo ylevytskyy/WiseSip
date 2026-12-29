@@ -2,7 +2,7 @@
 # Usage: scripts/run-android-quickstart.sh [name=value ...]
 # Builds the standalone quickstart app (platforms/android/sample), installs it on the attached device or emulator (every
 # runtime permission granted) and starts it with the given extras. The extras: user, password, server, port, synthetic
-# (true), auto_call (a number), auto_answer (true), no_telecom (true). Its log is: adb logcat -s WiseSipQuickstart.
+# (true), auto_call (a number), auto_answer (true), no_telecom (true), and the others named in its MainActivity.kt. Its log is: adb logcat -s WiseSipQuickstart.
 # A device that is not attached is not started here: scripts/android-emulator.sh does that.
 # Target: ANDROID_SERIAL when set (it must be attached); when unset, the one attached device only if it is an emulator
 # (emulator-*). Several devices, none, or a lone physical phone without ANDROID_SERIAL: exit 2 before anything is built.

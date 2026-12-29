@@ -1,7 +1,7 @@
 import { MessageFailure, PhoneException } from './types';
 import type {
-  Account, CallEnd, CallId, CallInfo, CallStats, MediaMode, MessageEvent, MessageId, Mode, PhoneError, PhoneErrorCode, PhoneId, PhoneListener,
-  Registration, WiseSipMessaging, WiseSipPhone,
+  Account, CallEnd, CallId, CallInfo, CallStats, IceServer, MediaMode, MediaPath, MessageEvent, MessageId, Mode, PhoneError, PhoneErrorCode,
+  PhoneId, PhoneListener, Registration, WiseSipIce, WiseSipMessaging, WiseSipPhone,
 } from './types';
 
 /** What the Swift module `WiseSipExpo` offers; the one event `onRegistrationChanged` is flat (Expo events are dictionaries). */
@@ -13,8 +13,13 @@ export interface NativeRegistrationChange {
   reason?: string;
 }
 
-/** A call as the Swift module reports it: `end` and `end.sipStatus` are absent (or null) when there are none. */
-export type NativeCallInfo = Omit<CallInfo, 'end'> & {
+/**
+ * A call as the Swift module reports it: `end` and `end.sipStatus` are absent (or null) when there are none; a module older than
+ * ICE has no paths.
+ */
+export type NativeCallInfo = Omit<CallInfo, 'end' | 'audioPath' | 'videoPath'> & {
+  audioPath?: MediaPath | null;
+  videoPath?: MediaPath | null;
   end?: { kind: CallEnd['kind']; sipStatus?: number | null; reason: string; report: string } | null;
 };
 
@@ -62,6 +67,11 @@ export interface NativeWiseSipMessaging {
   forgetEndToEnd(namespace: string, user: string): Promise<void>;
 }
 
+/** What a native module with ICE has; one without it would take an account's `ice` for nothing. */
+export interface NativeWiseSipIce {
+  setIceServers(phone: PhoneId, servers: IceServer[]): Promise<void>;
+}
+
 export interface NativeWiseSip {
   /** `microphoneToneHz` 0: none given (the module's own tone). */
   createAccounts(media: MediaMode, microphoneToneHz: number): Promise<void>;
@@ -98,7 +108,7 @@ function registrationOf(c: NativeRegistrationChange): Registration {
 
 function callInfoOf(c: NativeCallInfo): CallInfo {
   const end = c.end ? { kind: c.end.kind, sipStatus: c.end.sipStatus ?? null, reason: c.end.reason, report: c.end.report } : null;
-  return { ...c, end };
+  return { ...c, audioPath: c.audioPath ?? 'normal', videoPath: c.videoPath ?? 'normal', end };
 }
 
 const phoneErrors: ReadonlySet<string> = new Set<PhoneErrorCode>([
@@ -129,32 +139,46 @@ async function refused<T>(call: Promise<T>): Promise<T> {
 }
 
 /**
- * `native` may lack the messaging functions (a module older than this file): then each messaging command rejects
- * `PhoneException('unsupported')`.
+ * `native` may be a module older than this file. Without the messaging functions each messaging command rejects
+ * `PhoneException('unsupported')`; without ICE so do `setIceServers` and an account with `ice`: that module would drop the
+ * setting in silence, and a `relayOnly` phone would show its addresses.
  */
-export function createPhone(native: NativeWiseSip & Partial<NativeWiseSipMessaging>): WiseSipPhone & WiseSipMessaging {
-  const messaging = <K extends keyof NativeWiseSipMessaging>(name: K) =>
-    (...args: Parameters<NativeWiseSipMessaging[K]>): ReturnType<NativeWiseSipMessaging[K]> => {
+export function createPhone(
+  native: NativeWiseSip & Partial<NativeWiseSipMessaging & NativeWiseSipIce>,
+): WiseSipPhone & WiseSipMessaging & WiseSipIce {
+  type Later = NativeWiseSipMessaging & NativeWiseSipIce;
+  const later = <K extends keyof Later>(name: K) =>
+    (...args: Parameters<Later[K]>): ReturnType<Later[K]> => {
       const fn = native[name] as ((...a: unknown[]) => unknown) | undefined;
-      return (fn ? refused(fn.apply(native, args) as Promise<unknown>) : Promise.reject(new PhoneException('unsupported'))) as ReturnType<NativeWiseSipMessaging[K]>;
+      return (fn ? refused(fn.apply(native, args) as Promise<unknown>) : Promise.reject(new PhoneException('unsupported'))) as ReturnType<Later[K]>;
     };
+  const checkIce = ({ ice }: Account) => {
+    if (ice !== undefined && ice !== 'off' && !native.setIceServers) throw new PhoneException('unsupported');
+  };
   return {
-    addWithEndToEnd: messaging('addWithEndToEnd'),
+    addWithEndToEnd: async (account, namespace) => {
+      checkIce(account);
+      return later('addWithEndToEnd')(account, namespace);
+    },
     sendText: async (phone, to, text) => {
-      const sent = await messaging('sendText')(phone, to, text);
+      const sent = await later('sendText')(phone, to, text);
       if (typeof sent === 'string') return sent;
       const { reason, status } = sent.failure;
       throw new MessageFailure(reason, typeof status === 'number' ? status : undefined);
     },
-    acceptIdentity: messaging('acceptIdentity'),
-    rejectIdentity: messaging('rejectIdentity'),
-    safetyNumber: async (phone, peer) => (await messaging('safetyNumber')(phone, peer)) ?? null,
-    forgetEndToEnd: messaging('forgetEndToEnd'),
+    acceptIdentity: later('acceptIdentity'),
+    rejectIdentity: later('rejectIdentity'),
+    safetyNumber: async (phone, peer) => (await later('safetyNumber')(phone, peer)) ?? null,
+    forgetEndToEnd: later('forgetEndToEnd'),
+    setIceServers: later('setIceServers'),
     createAccounts: ({ media, microphoneToneHz }) => refused(native.createAccounts(media, microphoneToneHz ?? 0)),
     stop: () => refused(native.stop()),
     list: () => refused(native.list()),
     calls: async () => (await refused(native.calls())).map(callInfoOf),
-    add: (account) => refused(native.add(account)),
+    add: async (account) => {
+      checkIce(account);
+      return refused(native.add(account));
+    },
     remove: (phone) => refused(native.remove(phone)),
     startCall: (phone, target, video) => refused(native.startCall(phone, target, video)),
     answer: (call, video) => refused(native.answer(call, video)),

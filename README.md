@@ -15,8 +15,9 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 </div>
 
 > **Status: pre-1.0.** Voice and video calls, several accounts and encrypted chat work today, tested against
-> Asterisk. Calls can be encrypted ([SRTP](docs/srtp.md), off by default). There is no STUN, TURN or ICE yet, and the
-> SDKs are built from this checkout rather than installed from a registry. See the [roadmap](#roadmap).
+> Asterisk. Calls can be encrypted ([SRTP](docs/srtp.md)) and go through routers and relays ([ICE, STUN and TURN](docs/nat.md),
+> tested with Linux routers only); both are off by default. The SDKs are built from this checkout
+> rather than installed from a registry. See the [roadmap](#roadmap).
 
 ## Why WiseSip
 
@@ -39,6 +40,8 @@ behind a single C ABI with native SDKs for Swift, Kotlin, .NET, Python and Expo.
 - **Voice:** G.711, DTMF (RFC 4733 telephone events), mute, hold and resume, call statistics.
 - **Encrypted media:** SRTP for audio and video, with keys from SDES or DTLS, over TLS signalling; off, optional or
   required for each account ([details](docs/srtp.md)).
+- **NAT traversal:** our own STUN, ICE and TURN client (over UDP, TCP and TLS) for voice and video, over IPv4 and IPv6; off, on
+  or relay only for each account ([setup and limits](docs/nat.md)).
 - **Chat:** text over SIP MESSAGE, with optional end-to-end encryption (Olm), in the Swift, Kotlin and Expo SDKs
   ([ADR 0010](docs/adr/0010-sip-messaging-and-e2e.md)).
 - **Several accounts at once:** one `Phone` per account under an `Accounts` type, call waiting, and a Core audio
@@ -168,6 +171,8 @@ flowchart TB
         C1 --> C4[wisesip-rtp: RTP/RTCP, jitter buffer, DTMF]
         C1 --> C5[wisesip-h264 and wisesip-video]
         C1 --> C6[wisesip-audio: G.711, resampling]
+        C1 --> C8[wisesip-ice: STUN, ICE, TURN]
+        C9[wisesip-srtp-rustcrypto and wisesip-dtls: encrypted media] -->|plugins| C1
         C2 --> C7[wisesip-crypto and wisesip-tls-rustls]
     end
     Apps --> SDKs --> ABI --> Core
@@ -192,6 +197,7 @@ are in [conformance/](conformance/README.md) (its chat scenarios run on Swift an
 - [Upgrading](docs/upgrading.md)
 - [SIP over TLS](docs/tls.md)
 - [Encrypted media](docs/srtp.md): the settings, what they protect, limits, live checks
+- [Calls through NAT](docs/nat.md): how to set up STUN and TURN, what happens in a call, limits, live checks
 - [Demo apps](docs/macos-demo.md): the macOS demo, the .NET demo, the Expo sample on small screens
 - [Demo runbook](docs/demo-runbook.md): a live call between the macOS demo and the Expo sample
 - [Expo messenger](platforms/expo/messenger/README.md): end-to-end encrypted chats and calls on iOS, Android and the web
@@ -201,9 +207,9 @@ are in [conformance/](conformance/README.md) (its chat scenarios run on Swift an
 
 ## Roadmap
 
-Not in the Core yet, planned for v1:
+Planned for v1:
 
-- **NAT traversal:** STUN, TURN and ICE.
+- **NAT traversal:** calls on iOS and Android that go on when the phone moves to another network ([what works today](docs/nat.md)).
 - **More codecs:** Opus; VP8 and H.265 later; hardware codecs (VideoToolbox, MediaCodec, Media Foundation, VA-API).
 - **Call transfer:** blind and attended (REFER).
 - **More platforms:** a Web SDK (wasm Core for signalling, browser WebRTC for media, [ADR 0003](docs/adr/0003-web-uses-browser-webrtc.md)),

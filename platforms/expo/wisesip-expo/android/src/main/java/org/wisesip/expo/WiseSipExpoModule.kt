@@ -7,6 +7,16 @@ import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.records.Field
 import expo.modules.kotlin.records.Record
 
+class IceServerRecord : Record {
+    @Field var kind: String = ""
+    @Field var host: String = ""
+    @Field var port: Int = 0
+    @Field var user: String = ""
+    @Field var password: String = ""
+
+    fun server() = iceServerOf(kind, host, port, user, password)
+}
+
 class AccountRecord : Record {
     @Field var user: String = ""
     @Field var password: String = ""
@@ -17,8 +27,12 @@ class AccountRecord : Record {
     @Field var caFile: String? = null
     @Field var mediaEncryption: String = "off"
     @Field var keyExchange: String = "sdes"
+    @Field var ice: String = "off"
+    @Field var iceServers: List<IceServerRecord> = emptyList()
 
-    fun account() = accountOf(user, password, domain, port, transport, outboundProxy, caFile, mediaEncryption, keyExchange)
+    fun account() = accountOf(
+        user, password, domain, port, transport, outboundProxy, caFile, mediaEncryption, keyExchange, ice, iceServers.map { it.server() },
+    )
 }
 
 /** The Android twin of ios/WiseSipExpoModule.swift: the same functions, argument shapes, events and payloads, over the Kotlin `:wisesip`. */
@@ -88,6 +102,10 @@ class WiseSipExpoModule : Module() {
         AsyncFunction("setMuted") Coroutine { phone: String, muted: Boolean -> host.setMuted(phone, muted) }
 
         AsyncFunction("setCameraEnabled") Coroutine { phone: String, enabled: Boolean -> host.setCameraEnabled(phone, enabled) }
+
+        AsyncFunction("setIceServers") Coroutine { phone: String, servers: List<IceServerRecord> ->
+            host.setIceServers(phone, servers.map { it.server() })
+        }
 
         AsyncFunction("stats") Coroutine { call: String -> host.stats(call) }
 

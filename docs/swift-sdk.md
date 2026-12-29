@@ -156,10 +156,14 @@ func texting(key: Data, savedState: Data?, stateFile: URL) async throws {
 - **Cancelling** a `sendMessage` cancels only the wait; the message goes out.
 - **`messages` holds what is not read yet**, without a limit, until the phone stops: read it. Under an `Accounts` the
   messages are `Accounts.events` (`.message`), and `Accounts.sendMessage(from:to:…)` sends them.
-- **TLS:** `port` left out (nil) is 5061 for `.tls` and 5060 for `.udp` and `.tcp`; the stored `port` is always a number. A port you give is kept as it is (0 asks the Core for its default, 5061). `caFile` trusts a private CA.
+- **TLS:** `port` left out (nil) is 5061 for `.tls` and 5060 for `.udp` and `.tcp`; the stored `port` is always a number. A port you give is kept as it is (0 asks the Core for its default, 5061). `caFile` names the CAs to trust; [on iOS](tls.md#ios-and-android) TLS needs it for a public certificate too.
 - **Encrypted media:** `Account(…, transport: .tls, mediaEncryption: .required, keyExchange: .sdes)`. `.optional` encrypts when the far
   end can and is plain otherwise; `.off` is the default. Without `.tls` the registration fails with "media encryption needs SIP over
-  TLS". `.dtls` agrees the keys between the two ends; there is no ICE, so through Asterisk it does not work from behind NAT: use `.sdes`
-  there. The SDK does not say whether an `.optional` call is encrypted. `keyExchange` is for the calls you make: they ask for that one way
+  TLS". `.dtls` agrees the keys between the two ends; through Asterisk it works from behind NAT only with `ice`: use `.sdes`
+  without it. The SDK does not say whether an `.optional` call is encrypted. `keyExchange` is for the calls you make: they ask for that one way
   only, so an `.optional` call to a far end that knows only the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](srtp.md).
+- **Behind a router:** `Account(…, ice: .on, iceServers: [.init(.stun, host: …), .init(.turnUDP, host: …, user: …, password: …)])` lets a call
+  find a way through it, or go through a TURN server; `.relayOnly` always takes the server, and `.off` is the default. `phone.setICEServers(_:)`
+  replaces the servers while the phone runs, and `call.audioPath` and `call.videoPath` say when the way is lost. More in
+  [Calls through NAT](nat.md#from-swift-kotlin-and-expo).
 - Printing an `Account`, an `EndToEnd` or a message shows no password, key, state or body.

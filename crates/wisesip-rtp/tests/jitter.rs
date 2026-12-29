@@ -251,6 +251,11 @@ fn reset_empties_the_buffer() {
 /// Plays `ticks` ticks of a stream of one packet per 20 ms. `arrival(n)` is when packet n arrives, in microseconds from the
 /// start. Returns the number of the packet each tick played.
 fn play_long(ticks: u32, arrival: impl Fn(u64) -> u64) -> Vec<Option<u32>> {
+    play_marked(ticks, arrival, None)
+}
+
+/// The same with a marker on one packet.
+fn play_marked(ticks: u32, arrival: impl Fn(u64) -> u64, marked: Option<u32>) -> Vec<Option<u32>> {
     let t0 = Instant::now();
     let mut buffer = buffer();
     let mut arrivals: Vec<(u64, u32)> = (0..ticks).map(|n| (arrival(n.into()), n)).collect();
@@ -261,7 +266,8 @@ fn play_long(ticks: u32, arrival: impl Fn(u64) -> u64) -> Vec<Option<u32>> {
             let now = u64::from(tick) * 20_000;
             while let Some((at, n)) = pending.next_if(|(at, _)| *at <= now) {
                 let at = t0 + Duration::from_micros(at);
-                buffer.push(n as u16, n * 160, n.to_be_bytes().to_vec(), at);
+                let payload = n.to_be_bytes().to_vec();
+                buffer.push_marked(n as u16, n * 160, marked == Some(n), payload, at);
             }
             match buffer.pop(t0 + Duration::from_micros(now)) {
                 Playout::Frame(p) => Some(u32::from_be_bytes(p.try_into().unwrap())),
@@ -311,6 +317,197 @@ fn a_burst_after_one_stall_does_not_add_to_the_delay() {
         }
     });
     assert_eq!(played[200..], (197..497).map(Some).collect::<Vec<_>>());
+}
+
+/// When packet n arrives, in microseconds, over a connection that stands still from second 3 to second `until` and then
+/// brings what has waited, a packet every `apart` microseconds, with the new ones behind it.
+fn after_a_stall(until: u64, apart: u64) -> impl Fn(u64) -> u64 {
+    move |n| match n * 20_000 {
+        at @ 0..3_000_000 => at,
+        at => at.max(until * 1_000_000 + (n - 150) * apart),
+    }
+}
+
+#[test]
+fn a_stall_of_some_seconds_does_not_add_to_the_delay() {
+    // A stream loses nothing: all that was said in the stall comes after it, at once or five times as fast as it was said.
+    // Asterisk marks the first packet that it passes on after a pause.
+    for marked in [None, Some(150)] {
+        for (until, apart, steady) in [
+            (4, 0, 28),
+            (6, 0, 28),
+            (30, 0, 28),
+            (4, 4_000, 53),
+            (6, 4_000, 78),
+        ] {
+            let played = play_marked(2000, after_a_stall(until, apart), marked);
+            let (after, steady) = (until as usize * 50, until as usize * 50 + steady);
+            let wanted: Vec<_> = (steady as u32 - 3..1997).map(Some).collect();
+            assert!(
+                played[steady..] == wanted && silent(&played[after + 12..]) == 0,
+                "marked {marked:?}, until {until} s, {apart} us apart: {:?}",
+                &played[after..steady + 40]
+            );
+        }
+    }
+}
+
+#[test]
+fn what_waited_in_a_stall_and_comes_slowly_is_played_and_its_delay_goes_away() {
+    // Hardly faster than it was said: to throw it away until it has caught up would be a silence of 12 s.
+    for marked in [None, Some(150)] {
+        let played = play_marked(4000, after_a_stall(6, 16_000), marked);
+        let heard = played[300..].iter().position(Option::is_some).unwrap();
+        assert!(heard <= 20, "after {heard} ticks");
+        assert_eq!(played[3999], Some(3996), "the delay stays, {marked:?}");
+    }
+}
+
+#[test]
+fn a_marked_packet_after_a_short_stall_does_not_add_to_the_delay() {
+    for until in [3_200_000, 3_500_000, 3_900_000] {
+        let stalled = |n: u64| {
+            let at = n * 20_000;
+            if n >= 150 { at.max(until) } else { at }
+        };
+        let played = play_marked(1000, stalled, Some(150));
+        let steady = until as usize / 20_000 + 100;
+        let wanted: Vec<_> = (steady as u32 - 3..997).map(Some).collect();
+        assert!(
+            played[steady..] == wanted,
+            "until {until} us: {:?}",
+            &played[steady..steady + 5]
+        );
+    }
+}
+
+#[test]
+fn what_happens_while_playout_catches_up_does_not_add_to_the_delay() {
+    // From 3 s to 6 s nothing comes, and then what has waited, a packet every millisecond.
+    let burst = |n: u64| (n * 20_000).max(6_000_000 + n.saturating_sub(150) * 1_000);
+    let after = |n: u64| if n < 150 { n * 20_000 } else { burst(n) };
+    // One of them comes 65 ms later.
+    let overtaken = |n: u64| after(n) + if n == 210 { 65_000 } else { 0 };
+    let played = play_marked(1000, overtaken, None);
+    let wanted: Vec<_> = (397..997).map(Some).collect();
+    assert!(played[400..] == wanted, "{:?}", &played[400..405]);
+    // Among them the sender begins to talk after a pause of half a second.
+    let t0 = Instant::now();
+    let mut buffer = buffer();
+    let mut waiting = (0..1000u32).peekable();
+    let mut played = Vec::new();
+    for tick in 0..1000u64 {
+        while let Some(n) = waiting.next_if(|n| after((*n).into()) <= tick * 20_000) {
+            let at = t0 + Duration::from_micros(after(n.into()));
+            let said = n + if n >= 265 { 25 } else { 0 };
+            let payload = n.to_be_bytes().to_vec();
+            buffer.push_marked(n as u16, said * 160, n == 265, payload, at);
+        }
+        played.push(
+            match buffer.pop(t0 + Duration::from_micros(tick * 20_000)) {
+                Playout::Frame(p) => Some(u32::from_be_bytes(p.try_into().unwrap())),
+                _ => None,
+            },
+        );
+    }
+    assert!(played[400..] == wanted, "{:?}", &played[400..405]);
+}
+
+#[test]
+fn stalls_in_a_row_do_not_add_to_the_delay() {
+    // From and until, in milliseconds, and how fast what has waited comes after them.
+    let rows: [(&[(u64, u64)], u64); 5] = [
+        (&[(5_000, 6_300), (6_500, 7_400)], 1_000),
+        (&[(5_000, 8_000), (8_500, 10_000)], 8_000),
+        (&[(5_000, 7_768), (9_653, 13_879), (13_954, 14_796)], 11_097),
+        (&[(5_000, 6_485), (8_051, 11_325), (12_287, 13_283)], 10_152),
+        (&[(5_000, 5_347), (6_014, 7_774), (9_282, 13_051)], 8_046),
+    ];
+    for (stalls, apart) in rows {
+        let mut arrivals = Vec::new();
+        let mut before = 0;
+        for n in 0..3000 {
+            let waits = before >= 5_000_000;
+            let mut at = (n * 20_000).max(before + if waits { apart } else { 0 });
+            for (from, until) in stalls {
+                if (from * 1000..until * 1000).contains(&at) {
+                    at = until * 1000;
+                }
+            }
+            arrivals.push(at);
+            before = at;
+        }
+        // The last packet that waited.
+        let last = (0..3000).rfind(|n| arrivals[*n] > *n as u64 * 20_000);
+        let in_time = arrivals[last.unwrap()] as usize / 20_000 + 100;
+        let played = play_long(3000, |n| arrivals[n as usize]);
+        let wanted: Vec<_> = (in_time as u32 - 3..2997).map(Some).collect();
+        assert!(
+            played[in_time..] == wanted,
+            "{stalls:?}: from tick {in_time} on {:?}",
+            &played[in_time..in_time + 5]
+        );
+    }
+}
+
+#[test]
+fn a_buffer_that_is_not_played_does_not_grow_without_end() {
+    let t0 = Instant::now();
+    let mut buffer = buffer();
+    for n in 0..10_000u32 {
+        let packet = n.to_be_bytes().to_vec();
+        buffer.push(n as u16, n * 160, packet, t0 + FRAME * n);
+    }
+    let Playout::Frame(first) = buffer.pop(t0 + FRAME * 10_003) else {
+        panic!("silent");
+    };
+    // At most a minute waits.
+    let first = u32::from_be_bytes(first.try_into().unwrap());
+    assert!(first >= 7_000, "{first}");
+}
+
+#[test]
+fn a_network_that_sends_in_bursts_after_a_stall_is_heard() {
+    // A stall of 1.5 s at 20 s. From there on packets come in bursts, and need more delay than the depth.
+    for every in [120_000, 160_000, 200_000, 400_000] {
+        for marked in [None, Some(1000)] {
+            let burst = |n: u64| (n * 20_000 / every + 1) * every;
+            let arrival = |n: u64| match n {
+                0..1000 => n * 20_000,
+                1000..3000 => burst(n).max(21_500_000),
+                _ => n * 20_000,
+            };
+            let played = play_marked(6000, arrival, marked);
+            let heard = 1150 - silent(&played[1150..2300]);
+            assert!(
+                heard >= 1140,
+                "every {every} us, {marked:?}: {heard} of 1150"
+            );
+            // Once they come as before, so does the sound.
+            assert_eq!(played[5999], Some(5996), "every {every} us, {marked:?}");
+        }
+    }
+}
+
+#[test]
+fn a_sender_whose_timestamps_stood_still_is_heard_again_soon() {
+    // It is silent from 3 s to 6 s, and its timestamps go on from where they were. With a marker nothing is lost.
+    for (marked, heard, first) in [(false, 315, 162), (true, 303, 150)] {
+        let t0 = Instant::now();
+        let mut buffer = buffer();
+        let mut played = Vec::new();
+        for tick in 0..600u32 {
+            let now = t0 + FRAME * tick;
+            if !(150..300).contains(&tick) {
+                let n = if tick < 150 { tick } else { tick - 150 };
+                let marker = marked && n == 150;
+                buffer.push_marked(n as u16, n * 160, marker, payload(n as u16), now);
+            }
+            played.push(buffer.pop(now));
+        }
+        let wanted: Vec<_> = (first..447).map(|n| Playout::Frame(payload(n))).collect();
+        assert_eq!(played[heard..], wanted, "marked: {marked}");
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import WiseSip
 @testable import MessengerKit
 
 @Suite struct LaunchOptionsTests {
@@ -16,10 +17,13 @@ import Testing
         let options = try parse([
             "--data-dir", "/tmp/run-1", "--account", "1211:test1211@127.0.0.1:5071", "--transport", "tls",
             "--ca-file", "/tmp/ca.pem", "--synthetic", "--appearance", "dark", "--lang", "uk",
-            "--media-encryption", "required", "--key-exchange", "dtls",
+            "--media-encryption", "required", "--key-exchange", "dtls", "--ice", "relayOnly", "--turn", "anna:turn-word@192.0.2.7:3479",
         ])
         #expect(options.mediaEncryption == .required)
         #expect(options.keyExchange == .dtls)
+        #expect(options.ice == .relayOnly)
+        #expect(options.turn == LaunchOptions.Account(user: "anna", password: "turn-word", host: "192.0.2.7", port: 3479))
+        #expect(options.iceServers == [Phone.ICEServer(.turnUDP, host: "192.0.2.7", port: 3479, user: "anna", password: "turn-word")])
         #expect(options.dataDir == "/tmp/run-1")
         #expect(options.account == LaunchOptions.Account(user: "1211", password: "test1211", host: "127.0.0.1", port: 5071))
         #expect(options.transport == .tls)
@@ -32,6 +36,7 @@ import Testing
     @Test func noArgumentsGiveEmptyOptions() throws {
         #expect(try parse([]) == LaunchOptions())
         #expect(try parse([]).isEmpty)
+        #expect(try parse([]).iceServers.isEmpty)
         #expect(try parse(["--synthetic"]).isEmpty == false)
     }
 
@@ -42,7 +47,7 @@ import Testing
     }
 
     @Test(arguments: [
-        ["--media-encryption", "on"], ["--key-exchange", "zrtp"],
+        ["--media-encryption", "on"], ["--key-exchange", "zrtp"], ["--ice", "relay-only"], ["--turn", "anna@192.0.2.7:3478"],
         ["--transport", "ws"], ["--appearance", "sepia"], ["--lang", "fr"], ["--account", "nopassword@host:1"],
         ["--account", "u:p@host:0"], ["--account", "u:p@host:70000"], ["--account", "u:p@host"], ["--account", "u:@host:5071"],
     ]) func aBadValueIsRejected(_ arguments: [String]) {

@@ -140,8 +140,10 @@ public sealed unsafe class AbiTests
     [InlineData("ws_bridge_split_call")]
     [InlineData("ws_bridge_hold_call")]
     [InlineData("ws_bridge_merge_calls")]
+    [InlineData("ws_phone_set_ice_servers")] // a library without it would call without ICE, past the relay too
+    [InlineData("ws_phone_network_changed")]
     [InlineData(null)]
-    public void A_library_without_a_function_that_names_a_call_is_refused_when_the_accounts_or_a_phone_start(string? missing)
+    public void A_library_without_a_function_added_since_is_refused_when_the_accounts_or_a_phone_start(string? missing)
     {
         string built = new[] { "libwisesip_native.so", "wisesip_native.dll" }.Select(f => Path.Combine(AppContext.BaseDirectory, f)).First(File.Exists);
         string older = Path.Combine(Directory.CreateTempSubdirectory("wisesip-older").FullName, Path.GetFileName(built));

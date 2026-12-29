@@ -599,3 +599,28 @@ fn a_failure_with_another_cseq_is_not_ours() {
         assert!(f.call.reinvite_pending());
     }
 }
+
+#[test]
+fn after_a_move_a_reinvite_goes_out_at_once_with_the_new_contact() {
+    let new = "sip:1001@203.0.113.9:41000";
+    for side in SIDES {
+        let ctx = format!("{side:?}");
+        // One of ours was under way, whose answer cannot come any more.
+        let mut f = established(side);
+        let before = f.call.reinvite(Bytes::from_static(NEW_OFFER)).unwrap();
+        f.call.moved(Uri::new(new));
+        let again = f.call.reinvite(Bytes::from_static(NEW_OFFER)).unwrap();
+        assert_eq!(
+            again.headers.get("Contact"),
+            Some(format!("<{new}>").as_str()),
+            "{ctx}"
+        );
+        assert_eq!(again.headers.call_id(), Some(f.call_id), "{ctx}");
+        let seq = |request: &Request| request.headers.cseq().unwrap().seq;
+        assert!(seq(&again) > seq(&before), "{ctx}");
+        // What comes of the first one after all changes nothing.
+        let late = answer_to(&before, 200, "OK", Some(NEW_ANSWER));
+        let event = f.call.handle_reinvite_response(&late, 0);
+        assert!(matches!(event, ReinviteEvent::Ignored), "{ctx}: {event:?}");
+    }
+}

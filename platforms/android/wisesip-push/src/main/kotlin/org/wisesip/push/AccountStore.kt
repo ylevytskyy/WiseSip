@@ -9,8 +9,11 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import org.json.JSONArray
 import org.json.JSONObject
 import org.wisesip.Account
+import org.wisesip.Ice
+import org.wisesip.IceServer
 import org.wisesip.KeyExchange
 import org.wisesip.MediaEncryption
 import org.wisesip.Transport
@@ -31,12 +34,28 @@ internal data class StoredSignIn(val account: Account, val deviceId: String, val
         .put("outbound_proxy", account.outboundProxy ?: JSONObject.NULL)
         .put("media_encryption", account.mediaEncryption.name)
         .put("key_exchange", account.keyExchange.name)
+        .put("ice", account.ice.name)
+        .put("ice_servers", JSONArray(account.iceServers.map(::jsonOf)))
         .put("device_id", deviceId)
         .put("secret", secret)
         .toString()
 
     companion object {
-        /** A sign-in saved before the encryption settings existed has none of them: it is Off. An unknown one throws. */
+        private fun jsonOf(server: IceServer): JSONObject = JSONObject()
+            .put("kind", server.kind.name)
+            .put("host", server.host)
+            .put("port", server.port)
+            .put("user", server.user)
+            .put("password", server.password)
+
+        private fun serverOf(json: JSONObject) = IceServer(
+            IceServer.Kind.valueOf(json.getString("kind")), json.getString("host"), json.getInt("port"),
+            json.getString("user"), json.getString("password"),
+        )
+
+        private fun serversOf(json: JSONArray): List<IceServer> = List(json.length()) { serverOf(json.getJSONObject(it)) }
+
+        /** A sign-in saved before the settings of encryption or ICE existed has none of them: they are Off. An unknown one throws. */
         fun fromJson(text: String): StoredSignIn {
             val json = JSONObject(text)
             return StoredSignIn(
@@ -50,6 +69,8 @@ internal data class StoredSignIn(val account: Account, val deviceId: String, val
                     mediaEncryption =
                         if (json.has("media_encryption")) MediaEncryption.valueOf(json.getString("media_encryption")) else MediaEncryption.Off,
                     keyExchange = if (json.has("key_exchange")) KeyExchange.valueOf(json.getString("key_exchange")) else KeyExchange.Sdes,
+                    ice = if (json.has("ice")) Ice.valueOf(json.getString("ice")) else Ice.Off,
+                    iceServers = if (json.has("ice_servers")) serversOf(json.getJSONArray("ice_servers")) else emptyList(),
                 ),
                 json.getString("device_id"),
                 json.getString("secret"),

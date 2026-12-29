@@ -13,6 +13,7 @@ fn local() -> LocalAudio {
         session_id: 77,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
         crypto: None,
+        ice: None,
     }
 }
 
@@ -20,6 +21,7 @@ fn video() -> LocalVideo {
     LocalVideo {
         port: 40002,
         crypto: None,
+        ice: None,
     }
 }
 

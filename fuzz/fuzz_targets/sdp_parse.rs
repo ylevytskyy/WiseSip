@@ -2,8 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use wisesip_sdp::{
-    AudioFormat, LocalAudio, LocalVideo, accept_answer, accept_call_answer, answer_audio,
-    answer_call, audio_offer, call_offer, parse,
+    AudioFormat, IceCandidate, IceDescription, IceKind, LocalAudio, LocalVideo, accept_answer,
+    accept_call_answer, agreed_offer, answer_audio, answer_call, audio_offer, call_offer, parse,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -22,12 +22,34 @@ fuzz_target!(|data: &[u8]| {
         port: 4000,
         session_id: 1,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
+        crypto: None,
+        ice: Some(IceDescription {
+            ufrag: "ours".into(),
+            password: "a/password/of/ours/22+".into(),
+            candidates: vec![IceCandidate {
+                foundation: "1".into(),
+                component: 1,
+                priority: 1,
+                address: ([192, 0, 2, 1], 4000).into(),
+                kind: IceKind::Host,
+                related: None,
+            }],
+            lite: false,
+        }),
     };
     if let Ok((answer, _)) = answer_audio(&first, &local) {
         assert_eq!(answer.media.len(), first.media.len());
     }
-    let _ = accept_answer(&audio_offer(&local), &first);
-    let video = LocalVideo { port: 4002 };
+    let offer = audio_offer(&local);
+    let _ = accept_answer(&offer, &first);
+    if let Ok(agreed) = accept_call_answer(&offer, &first) {
+        let again = agreed_offer(&offer, &agreed);
+        assert_eq!(parse(&again.to_bytes()).unwrap(), again);
+    }
+    let video = LocalVideo {
+        port: 4002,
+        crypto: None,
+    };
     if let Ok((answer, _)) = answer_call(&first, &local, Some(&video)) {
         assert_eq!(answer.media.len(), first.media.len());
     }

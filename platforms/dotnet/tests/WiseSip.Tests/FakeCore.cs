@@ -72,8 +72,8 @@ internal sealed class FakeCore : ICoreBridge, IPhoneKey
     public void SendRegistration(Registration registration) =>
         Post(new CoreEvent(CoreEventKind.Registration, CoreChange.None, registration, null));
 
-    public void SendCall(CoreChange change, CallSnapshot call, Registration? registration = null) =>
-        Post(new CoreEvent(CoreEventKind.Call, change, registration ?? Registered, call));
+    public void SendCall(CoreChange change, CallSnapshot call, Registration? registration = null, CoreStream stream = CoreStream.None) =>
+        Post(new CoreEvent(CoreEventKind.Call, change, registration ?? Registered, call, stream));
 
     public static CallSnapshot Incoming(ulong id, string remote = "sip:2001@127.0.0.1") =>
         new(id, CallDirection.Incoming, CallState.Incoming, Video: true, Held: false, RemoteHeld: false, Answered: false, End: null, remote, $"call-id-{id}");
@@ -144,6 +144,10 @@ internal sealed class FakeCore : ICoreBridge, IPhoneKey
         Receive("inputs", $"{audio}:{video}");
         Inputs = (audio, video);
     }
+
+    public void SetIceServers(IReadOnlyList<IceServer> servers) => Receive("ice_servers", string.Join(",", servers.Select(s => s.Host)));
+
+    public void NetworkChanged() => Receive("network_changed", "");
 
     public Task StopAsync()
     {

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ._core import CallSnapshot, CoreLike
+from ._core import CallSnapshot, Change, CoreLike, Stream
 from .media import AudioStream, VideoFrame, VideoStream, WavRecorder
 from .types import (
     CallEnd,
@@ -19,6 +19,7 @@ from .types import (
     CallState,
     CallStats,
     Direction,
+    MediaPath,
     PhoneError,
     PhoneErrorCode,
 )
@@ -35,6 +36,13 @@ class Mode(enum.StrEnum):
     HELD = "held"
     PRIVATE = "private"
     MERGED = "merged"
+
+
+_PATH = {
+    Change.ICE_INTERRUPTED: MediaPath.INTERRUPTED,
+    Change.ICE_FAILED: MediaPath.FAILED,
+    Change.ICE_RESTORED: MediaPath.NORMAL,
+}
 
 
 class Call:
@@ -64,13 +72,23 @@ class Call:
         self.video = snapshot.video
         self.held = snapshot.held
         self.remote_held = snapshot.remote_held
+        # the way of each stream through the network; they say something only in a call with ICE
+        self.audio_path = MediaPath.NORMAL
+        self.video_path = MediaPath.NORMAL
         self._answered = False
         self._settled = asyncio.Event()  # answered or ended, whichever came first
         self._over = asyncio.Event()
         self._apply(snapshot)
 
-    def _apply(self, snapshot: CallSnapshot) -> None:
-        """Take what an event says the call is now."""
+    def _apply(
+        self, snapshot: CallSnapshot, change: Change | None = None, stream: Stream | None = None
+    ) -> None:
+        """Take what an event says the call is now. No snapshot has the ways of the streams: each
+        stays as it was until an ICE_* change names its stream."""
+        if change in _PATH and stream is Stream.AUDIO:
+            self.audio_path = _PATH[change]
+        if change in _PATH and stream is Stream.VIDEO:
+            self.video_path = _PATH[change]
         self.remote = snapshot.remote or self.remote
         self.sip_call_id = snapshot.sip_call_id or self.sip_call_id
         self.state = snapshot.state

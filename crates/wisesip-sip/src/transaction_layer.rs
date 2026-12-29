@@ -221,6 +221,15 @@ impl TransactionLayer {
         }
     }
 
+    /// Forget every transaction, and what was still to be sent and told: the transport under this
+    /// layer is another one now. The ids go on, so that an old one never names a new transaction.
+    pub fn forget(&mut self) {
+        self.clients.clear();
+        self.servers.clear();
+        self.outbox.clear();
+        self.events.clear();
+    }
+
     /// Start a client transaction for `request`, which must already carry its top Via with a
     /// unique branch. An INVITE gets an INVITE transaction; anything else but ACK a non-INVITE
     /// one.

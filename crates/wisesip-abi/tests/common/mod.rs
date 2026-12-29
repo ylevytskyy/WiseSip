@@ -120,7 +120,7 @@ pub unsafe extern "C" fn on_event(context: *mut c_void, event: *const WsEvent) {
     }
 }
 
-unsafe extern "C" fn count_audio(
+pub unsafe extern "C" fn count_audio(
     context: *mut c_void,
     _call: WsCallId,
     samples: *const i16,
@@ -219,6 +219,12 @@ impl Side {
             e2e_state_len: 0,
             media_encryption: config.media_encryption,
             key_exchange: config.key_exchange,
+            ice: 0,
+            ice_reserved: 0,
+            ice_servers: std::ptr::null(),
+            ice_server_count: 0,
+            network_changes: 0,
+            network_reserved: 0,
         };
         let callbacks = WsCallbacks {
             struct_size: size_of::<WsCallbacks>() as u32,
@@ -345,25 +351,7 @@ impl TcpRegistrar {
                     let request: Vec<u8> = pending.drain(..end + 4).collect();
                     let request = String::from_utf8_lossy(&request).into_owned();
                     log.lock().unwrap().push(request.clone());
-                    let mut answer = String::from("SIP/2.0 200 OK\r\n");
-                    for line in request.lines().skip(1) {
-                        let name = line.split(':').next().unwrap_or("").to_ascii_lowercase();
-                        match name.as_str() {
-                            "via" | "from" | "call-id" | "cseq" | "contact" => {
-                                answer.push_str(line);
-                                answer.push_str("\r\n");
-                            }
-                            "to" => {
-                                answer.push_str(line);
-                                if !line.contains("tag=") {
-                                    answer.push_str(";tag=registrar");
-                                }
-                                answer.push_str("\r\n");
-                            }
-                            _ => {}
-                        }
-                    }
-                    answer.push_str("Expires: 60\r\nContent-Length: 0\r\n\r\n");
+                    let answer = ok_to(&request);
                     if stream.write_all(answer.as_bytes()).is_err() {
                         return;
                     }
@@ -372,4 +360,33 @@ impl TcpRegistrar {
         });
         Some(TcpRegistrar { addr, received })
     }
+}
+
+/// The registrar's 200 to this REGISTER.
+fn ok_to(request: &str) -> String {
+    let mut answer = String::from("SIP/2.0 200 OK\r\n");
+    for line in request.lines().skip(1) {
+        let name = line.split(':').next().unwrap_or("").to_ascii_lowercase();
+        let tag = match name.as_str() {
+            "to" if !line.contains("tag=") => ";tag=registrar",
+            "via" | "from" | "call-id" | "cseq" | "contact" | "to" => "",
+            _ => continue,
+        };
+        answer.push_str(&format!("{line}{tag}\r\n"));
+    }
+    answer + "Expires: 60\r\nContent-Length: 0\r\n\r\n"
+}
+
+/// The same over UDP, for as long as the tests run: the address that it listens on, or `None` when the machine cannot.
+pub fn udp_registrar(bind: &str) -> Option<std::net::SocketAddr> {
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    let addr = socket.local_addr().ok()?;
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = socket.recv_from(&mut buf) {
+            let answer = ok_to(&String::from_utf8_lossy(&buf[..n]));
+            let _ = socket.send_to(answer.as_bytes(), from);
+        }
+    });
+    Some(addr)
 }

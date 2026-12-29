@@ -86,6 +86,18 @@ fn the_first_invite_carries_the_offer_and_addresses_the_target_at_the_domain() {
 }
 
 #[test]
+fn an_ipv6_domain_is_in_brackets() {
+    let config = CallConfig {
+        domain: "2001:db8::1".into(),
+        ..cfg()
+    };
+    let (_, invite) = Call::outgoing(config, Bytes::new()).unwrap();
+    assert_eq!(invite.uri.as_str(), "sip:1003@[2001:db8::1]");
+    let from = invite.headers.get("From").unwrap();
+    assert!(from.starts_with("<sip:1001@[2001:db8::1]>"), "{from}");
+}
+
+#[test]
 fn a_target_that_is_a_sip_uri_is_used_as_it_is() {
     let mut c = cfg();
     c.target = "sip:echo@other.example.org".into();

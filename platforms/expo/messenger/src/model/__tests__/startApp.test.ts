@@ -69,6 +69,38 @@ describe('startApp', () => {
     expect(add.mock.calls.map(([a]) => [a.user, a.mediaEncryption, a.keyExchange])).toEqual([['1221', 'required', 'dtls']]);
   });
 
+  it.each(['', '&script=wait=1'])('the ICE of the launch and its TURN server are those of the saved accounts too (%s)', async (more) => {
+    const r = rig(query(`?ice=relayOnly&turn=anna:turn-word@192.0.2.7:3479${more}`));
+    r.store.saveProfile(AccountService.newProfile('1221', 'sim.test'));
+    await r.secrets.setPassword('test1221', '1221');
+    const add = jest.spyOn(r.phone, 'addWithEndToEnd');
+    await r.start();
+    await pass(r.time, 1_000);
+    expect(add.mock.calls.map(([a]) => [a.user, a.ice, a.iceServers])).toEqual([
+      ['1221', 'relayOnly', [{ kind: 'turnUdp', host: '192.0.2.7', port: 3479, user: 'anna', password: 'turn-word' }]],
+    ]);
+  });
+
+  it.each(['', '&script=wait=1'])('the TURN server that comes later is given to the running accounts (%s)', async (more) => {
+    const r = rig(query(`?ice=relayOnly&turn-later=anna:turn-word@192.0.2.7:3479${more}`));
+    r.store.saveProfile(AccountService.newProfile('1221', 'sim.test'));
+    await r.secrets.setPassword('test1221', '1221');
+    const order: unknown[] = [];
+    const add = r.phone.addWithEndToEnd.bind(r.phone);
+    jest.spyOn(r.phone, 'addWithEndToEnd').mockImplementation(async (account, namespace) => {
+      const added = await add(account, namespace);
+      order.push(['added', account.ice, account.iceServers]);
+      return added;
+    });
+    Object.assign(r.phone, { setIceServers: async (...given: unknown[]) => void order.push(given) });
+    await r.start();
+    await pass(r.time, 1_000);
+    expect(order).toEqual([
+      ['added', 'relayOnly', undefined],
+      ['1221@sim.test', [{ kind: 'turnUdp', host: '192.0.2.7', port: 3479, user: 'anna', password: 'turn-word' }]],
+    ]);
+  });
+
   it('a plain launch starts the saved accounts and makes no runner', async () => {
     const r = rig();
     r.store.saveProfile(AccountService.newProfile('1221', 'sim.test'));

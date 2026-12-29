@@ -29,6 +29,7 @@ from .types import (
     CallState,
     CallStats,
     Direction,
+    IceServer,
     PhoneError,
     PhoneErrorCode,
     Registration,
@@ -54,6 +55,16 @@ class Change(enum.StrEnum):
     REMOTE_RESUMED = "remote_resumed"
     HOLD_FAILED = "hold_failed"
     ENDED = "ended"
+    ICE_INTERRUPTED = "ice_interrupted"
+    ICE_FAILED = "ice_failed"
+    ICE_RESTORED = "ice_restored"
+
+
+class Stream(enum.StrEnum):
+    """What an ICE_* change is about."""
+
+    AUDIO = "audio"
+    VIDEO = "video"
 
 
 @dataclass(frozen=True)
@@ -78,6 +89,7 @@ class CoreEvent:
     registration: Registration
     change: Change | None = None
     call: CallSnapshot | None = None
+    stream: Stream | None = None  # of an ICE_* change
     # AUDIO and VIDEO events: the call they belong to and what arrived
     call_id: int = 0
     samples: np.ndarray | None = None
@@ -98,6 +110,9 @@ class CoreConfig:
     bridge: int | None = None  # the handle of a started BridgeCore: the phone's audio goes there
     media_encryption: str = "off"
     key_exchange: str = "sdes"
+    ice: str = "off"
+    ice_servers: tuple[IceServer, ...] = ()
+    follows_network_changes: bool = False
 
 
 class CoreLike(Protocol):
@@ -118,6 +133,8 @@ class CoreLike(Protocol):
     def stats(self, call_id: int) -> CallStats: ...
     def set_muted(self, muted: bool | ctypes.c_bool) -> None: ...
     def set_camera_enabled(self, enabled: bool | ctypes.c_bool) -> None: ...
+    def set_ice_servers(self, servers: tuple[IceServer, ...]) -> None: ...
+    def network_changed(self) -> None: ...
     def push_audio(self, samples: np.ndarray, sample_rate: int) -> None: ...
     def push_video(self, rgba: np.ndarray) -> None: ...
     async def stop(self) -> None: ...
@@ -185,7 +202,11 @@ _CHANGE = {
     _abi.WS_CHANGE_REMOTE_RESUMED: Change.REMOTE_RESUMED,
     _abi.WS_CHANGE_HOLD_FAILED: Change.HOLD_FAILED,
     _abi.WS_CHANGE_ENDED: Change.ENDED,
+    _abi.WS_CHANGE_ICE_INTERRUPTED: Change.ICE_INTERRUPTED,
+    _abi.WS_CHANGE_ICE_FAILED: Change.ICE_FAILED,
+    _abi.WS_CHANGE_ICE_RESTORED: Change.ICE_RESTORED,
 }
+_STREAM = {_abi.WS_STREAM_AUDIO: Stream.AUDIO, _abi.WS_STREAM_VIDEO: Stream.VIDEO}
 _TRANSPORT = {
     "udp": _abi.WS_TRANSPORT_UDP,
     "tcp": _abi.WS_TRANSPORT_TCP,
@@ -197,6 +218,17 @@ _MEDIA_ENCRYPTION = {
     "required": _abi.WS_MEDIA_ENCRYPTION_REQUIRED,
 }
 _KEY_EXCHANGE = {"sdes": _abi.WS_KEY_EXCHANGE_SDES, "dtls": _abi.WS_KEY_EXCHANGE_DTLS}
+_ICE = {
+    "off": _abi.WS_ICE_OFF,
+    "on": _abi.WS_ICE_ON,
+    "relay_only": _abi.WS_ICE_RELAY_ONLY,
+}
+_ICE_SERVER = {
+    "stun": _abi.WS_ICE_SERVER_STUN,
+    "turn_udp": _abi.WS_ICE_SERVER_TURN_UDP,
+    "turn_tcp": _abi.WS_ICE_SERVER_TURN_TCP,
+    "turn_tls": _abi.WS_ICE_SERVER_TURN_TLS,
+}
 # what `media` sets the Core's inputs to: (audio, video) of ws_phone_set_inputs
 _INPUTS = {"feed": (0, 0), "synthetic": (1, 1), "silence": (2, 0)}
 
@@ -213,6 +245,27 @@ def _arg(text: str) -> bytes:
         return text.encode("utf-8")
     except UnicodeEncodeError:
         raise PhoneError(PhoneErrorCode.INVALID_ARGUMENT) from None
+
+
+def _ice_servers(servers: tuple[IceServer, ...]) -> Any:
+    """The list as the library reads it: an array of pointers, which keeps alive what they point
+    to. Refused here is only what the C types would change; the rest is for the library."""
+    array = (ctypes.POINTER(_abi.WsIceServer) * len(servers))()
+    for n, server in enumerate(servers):
+        if not 0 <= server.port <= 0xFFFF:
+            raise PhoneError(PhoneErrorCode.INVALID_ARGUMENT)
+        array[n] = ctypes.pointer(
+            _abi.WsIceServer(
+                struct_size=ctypes.sizeof(_abi.WsIceServer),
+                kind=_ICE_SERVER[server.kind],
+                host=_arg(server.host),
+                port=server.port,
+                reserved=0,
+                username=_arg(server.user),
+                password=_arg(server.password),
+            )
+        )
+    return array
 
 
 def _check(status: int) -> None:
@@ -529,6 +582,7 @@ class Core(NativeHandle):
         if not 0 <= config.port <= 0xFFFF:
             raise PhoneError(PhoneErrorCode.INVALID_ARGUMENT)
         proxy = config.outbound_proxy
+        ice_servers = _ice_servers(config.ice_servers)
         native = _abi.WsPhoneConfig(
             struct_size=ctypes.sizeof(_abi.WsPhoneConfig),
             transport=_TRANSPORT[config.transport],
@@ -544,6 +598,14 @@ class Core(NativeHandle):
             tone_hz=config.tone_hz,
             media_encryption=_MEDIA_ENCRYPTION[config.media_encryption],
             key_exchange=_KEY_EXCHANGE[config.key_exchange],
+            ice=_ICE[config.ice],
+            ice_reserved=0,
+            ice_servers=ice_servers,
+            ice_server_count=len(ice_servers),
+            network_changes=_abi.WS_NETWORK_CHANGES_ON
+            if config.follows_network_changes
+            else _abi.WS_NETWORK_CHANGES_OFF,
+            network_reserved=0,
         )
         _check(
             _abi.lib.ws_phone_start(
@@ -650,7 +712,13 @@ class Core(NativeHandle):
             remote=_text(info.remote),
             sip_call_id=_text(info.sip_call_id),
         )
-        return CoreEvent(EventKind.CALL, registration, _CHANGE.get(event.change), snapshot)
+        return CoreEvent(
+            EventKind.CALL,
+            registration,
+            _CHANGE.get(event.change),
+            snapshot,
+            _STREAM.get(event.ice_stream),
+        )
 
     # --- commands
     def dial(self, target: str, video: bool) -> int:
@@ -694,6 +762,13 @@ class Core(NativeHandle):
             video_pli_received=out.video_pli_received,
             video_bytes_sent=out.video_bytes_sent,
         )
+
+    def set_ice_servers(self, servers: tuple[IceServer, ...]) -> None:
+        native = _ice_servers(servers)
+        _check(self._call("ws_phone_set_ice_servers", native, len(native)))
+
+    def network_changed(self) -> None:
+        _check(self._call("ws_phone_network_changed"))
 
     # A c_bool is read inside the call (see `Switch` in phone.py): hand it on as it is.
     def set_muted(self, muted: bool | ctypes.c_bool) -> None:

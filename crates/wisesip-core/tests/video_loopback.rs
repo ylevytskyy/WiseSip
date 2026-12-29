@@ -432,6 +432,7 @@ async fn video_rtp_and_rtcp_reach_the_stream_and_its_reports_leave_on_the_rtcp_p
         packetization_mode: 1,
         crypto: None,
         rtcp_mux: false,
+        ice: None,
     };
     let handle = session
         .start(
@@ -454,8 +455,12 @@ async fn video_rtp_and_rtcp_reach_the_stream_and_its_reports_leave_on_the_rtcp_p
         .send_to(&write_rtp(&header, &[0x65, 0x88]), ("127.0.0.1", rtp_port))
         .await
         .unwrap();
-    let report = write_rtcp(&[RtcpPacket::ReceiverReport {
+    let report = write_rtcp(&[RtcpPacket::SenderReport {
         ssrc: 77,
+        ntp: 0x1_0000_0000,
+        rtp_timestamp: 90_000,
+        packets: 1,
+        octets: 2,
         reports: vec![],
     }]);
     peer_rtcp
@@ -463,23 +468,34 @@ async fn video_rtp_and_rtcp_reach_the_stream_and_its_reports_leave_on_the_rtcp_p
         .await
         .unwrap();
 
-    // The stream's own first report leaves for the port above the peer's RTP port, within the
-    // stream's schedule (half the 5 s interval; the timeout only makes a broken run fail).
-    let mut buf = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(10), peer_rtcp.recv_from(&mut buf))
+    // The stream's own reports leave for the port above the peer's RTP port. The first may be gone
+    // before the peer's is read; the one that names it comes within the stream's schedule (the
+    // timeout only makes a broken run fail).
+    let (mut buf, mut reports) = ([0u8; 2048], 0);
+    let names_ours = async {
+        loop {
+            let (n, _) = peer_rtcp.recv_from(&mut buf).await.unwrap();
+            let packets = parse_rtcp(&buf[..n]).unwrap();
+            let RtcpPacket::ReceiverReport {
+                reports: blocks, ..
+            } = &packets[0]
+            else {
+                panic!("{packets:?}");
+            };
+            reports += 1;
+            if blocks.iter().any(|block| block.last_sr != 0) {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), names_ours)
         .await
-        .expect("a report arrives on the RTCP port")
-        .unwrap();
-    let packets = parse_rtcp(&buf[..n]).unwrap();
-    assert!(
-        matches!(packets[0], RtcpPacket::ReceiverReport { .. }),
-        "{packets:?}"
-    );
+        .expect("a report arrives on the RTCP port");
 
     let stats = handle.stop().await.expect("the video thread ended").stats;
     assert_eq!(stats.rtp_received, 1, "{stats:?}");
     assert_eq!(stats.rtcp_received, 1, "{stats:?}");
-    assert_eq!(stats.rtcp_sent, 1, "{stats:?}");
+    assert!(stats.rtcp_sent >= reports, "{stats:?}");
 }
 
 /// Keyframe pictures from a stream of its own, as RTP datagrams: what a peer that only sends
@@ -506,6 +522,7 @@ async fn stop_returns_within_a_second_while_another_socket_floods_the_rtp_port()
         packetization_mode: 1,
         crypto: None,
         rtcp_mux: false,
+        ice: None,
     };
     let options = VideoOptions {
         source: VideoSource::Camera,

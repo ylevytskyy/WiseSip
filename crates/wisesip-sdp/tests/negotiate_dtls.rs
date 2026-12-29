@@ -31,10 +31,12 @@ fn ours(optional: bool, dtls: Option<LocalDtls>) -> (LocalAudio, LocalVideo) {
             optional,
             dtls,
         }),
+        ice: None,
     };
     let video = LocalVideo {
         port: 40002,
         crypto: Some(key(2)),
+        ice: None,
     };
     (audio, video)
 }

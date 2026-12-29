@@ -6,7 +6,7 @@ namespace WiseSip
     /// <summary>One call. Its properties change when the phone's loop applies an event of the Core; <see cref="PropertyChanged"/> says which.</summary>
     public sealed class Call : INotifyPropertyChanged
     {
-        private sealed record Data(CallState State, CallEnd? End, bool Video, bool Held, bool RemoteHeld, string SipCallId, LegMode Mode);
+        private sealed record Data(CallState State, CallEnd? End, bool Video, bool Held, bool RemoteHeld, string SipCallId, LegMode Mode, MediaPath AudioPath, MediaPath VideoPath);
 
         private readonly Phone _phone;
         private readonly Internal.CallMedia _media;
@@ -64,13 +64,24 @@ namespace WiseSip
         public bool IsOnHold => Volatile.Read(ref _data).Held;
         public bool IsRemoteOnHold => Volatile.Read(ref _data).RemoteHeld;
 
-        private static Data Read(Internal.CallSnapshot s, LegMode mode) => new(s.State, s.End, s.Video, s.Held, s.RemoteHeld, s.SipCallId, mode);
+        /// <summary>The way of the audio through the network; it says something only in a call with ICE.</summary>
+        public MediaPath AudioPath => Volatile.Read(ref _data).AudioPath;
+
+        /// <summary>The same for the video.</summary>
+        public MediaPath VideoPath => Volatile.Read(ref _data).VideoPath;
+
+        private static Data Read(Internal.CallSnapshot s, LegMode mode) => new(s.State, s.End, s.Video, s.Held, s.RemoteHeld, s.SipCallId, mode, MediaPath.Normal, MediaPath.Normal);
 
         /// <summary>Takes the snapshot (called by the phone's loop only, under its lock) and returns the names of the properties that changed.</summary>
-        internal IReadOnlyList<string> Apply(Internal.CallSnapshot snapshot)
+        internal IReadOnlyList<string> Apply(Internal.CallSnapshot snapshot, Internal.CoreChange change, Internal.CoreStream stream)
         {
             Data old = _staged;
-            Data now = Read(snapshot, old.Mode);
+            // No snapshot says how the ways are: each stays as it was until a change names its stream.
+            Data now = Read(snapshot, old.Mode) with
+            {
+                AudioPath = stream == Internal.CoreStream.Audio ? PathAfter(change, old.AudioPath) : old.AudioPath,
+                VideoPath = stream == Internal.CoreStream.Video ? PathAfter(change, old.VideoPath) : old.VideoPath,
+            };
             var names = new List<string>(3);
             if (now.State != old.State) names.Add(nameof(State));
             if (now.End != old.End) names.Add(nameof(End));
@@ -78,10 +89,20 @@ namespace WiseSip
             if (now.Held != old.Held) names.Add(nameof(IsOnHold));
             if (now.RemoteHeld != old.RemoteHeld) names.Add(nameof(IsRemoteOnHold));
             if (now.SipCallId != old.SipCallId) names.Add(nameof(SipCallId));
+            if (now.AudioPath != old.AudioPath) names.Add(nameof(AudioPath));
+            if (now.VideoPath != old.VideoPath) names.Add(nameof(VideoPath));
             _staged = now; // visible to readers only when Settle publishes it, after the phone's model
             _answered |= snapshot.Answered;
             return names;
         }
+
+        private static MediaPath PathAfter(Internal.CoreChange change, MediaPath was) => change switch
+        {
+            Internal.CoreChange.IceInterrupted => MediaPath.Interrupted,
+            Internal.CoreChange.IceFailed => MediaPath.Failed,
+            Internal.CoreChange.IceRestored => MediaPath.Normal,
+            _ => was,
+        };
 
         private bool _answered;
         private Data _staged; // the state last applied by the loop; _data is what readers see, and trails it until Settle

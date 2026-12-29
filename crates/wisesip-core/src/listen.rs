@@ -1,15 +1,21 @@
 //! Taking calls: stay registered, answer each incoming INVITE, one call at a time.
 
 use crate::call::{CallReport, EndReason, NO_STATUS, SILENT_BYE_WAIT, last_heard};
-use crate::client::{Account, Client, Ids, RegisterError, RegistrationHandle, sleep_until};
+use crate::client::{
+    Account, Client, FarPlace, Ids, RegisterError, RegistrationHandle, sleep_until,
+};
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Driver, Incoming, OurBye, Queue, ServerTx, answer_crossed_bye};
 use crate::gate::Ends;
+use crate::gather::{CallGathered, CallGathering, together};
 use crate::hold::{Change, Heard, Own, Reoffers, Step, acknowledge};
+use crate::ice::{Ice, IcePair, IceStream, name, name_video};
+use crate::line::Patience;
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
-    MediaHandle, MediaSession, SilenceGuard,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, IceNews, IceWatch,
+    KeysFailed, MediaHandle, MediaSession, SilenceGuard,
 };
+use crate::moving::Moves;
 use crate::peer::after_angle;
 use crate::state::CallId;
 use crate::video::{VideoHandle, VideoOptions, VideoSession};
@@ -21,6 +27,7 @@ use std::{
     time::Instant,
 };
 use tokio::sync::mpsc;
+use wisesip_ice::Role;
 use wisesip_sdp::{
     AudioFormat, CallNegotiated, LocalAudio, LocalVideo, SessionDescription, answer_call,
 };
@@ -110,6 +117,15 @@ pub enum ListenProgress {
     Held,
     /// The caller accepted our resume: we send media again where it allows.
     Resumed,
+    /// ICE has found the way that the audio takes from now on.
+    IceConnected(IcePair),
+    /// The far end of this stream has not answered ICE for 15 s. What we send may be lost, and we
+    /// stop after 30 s; the call ends when no stream has had a way for the media timeout.
+    IceInterrupted(IceStream),
+    /// ICE has looked for a way for this stream for 15 s in vain. It goes on for some time.
+    IceFailed(IceStream),
+    /// There is a way for this stream again, or after all.
+    IceRestored(IceStream),
     /// Our hold or resume failed with `status` (or the caller did not answer: 408): the call
     /// goes on as it was, or is hung up when the caller has no such call. `status` is
     /// [`NO_STATUS`] when nothing was sent because a re-INVITE of ours was still in flight.
@@ -132,6 +148,17 @@ pub enum ListenProgress {
         from: String,
     },
     Ended(CallReport),
+}
+
+impl From<IceNews> for ListenProgress {
+    fn from(news: IceNews) -> ListenProgress {
+        match news {
+            IceNews::Connected(pair) => ListenProgress::IceConnected(pair),
+            IceNews::Interrupted(stream) => ListenProgress::IceInterrupted(stream),
+            IceNews::Failed(stream) => ListenProgress::IceFailed(stream),
+            IceNews::Restored(stream) => ListenProgress::IceRestored(stream),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -276,6 +303,7 @@ struct Active {
     silence: SilenceGuard,
     /// What the far end's re-INVITEs need, and what they have done to the call.
     reoffers: Reoffers,
+    ice: IceWatch,
     /// When our digits go out, until they have been handed to the audio task.
     dtmf_due: Option<tokio::time::Instant>,
 }
@@ -298,6 +326,18 @@ struct Ringing {
     end: RingEnd,
     /// The id the call was given when it began to ring.
     id: Option<CallId>,
+    /// The servers are still being asked for what an answer names: none goes out before that ends.
+    gathering: Option<CallGathering>,
+    /// The answer, with video or without, that a command gave meanwhile.
+    accepted: Option<bool>,
+}
+
+/// What the servers give for the call that rings; never ready when nobody was asked.
+async fn gathered(ringing: &mut Option<Ringing>) -> CallGathered {
+    match ringing.as_mut().and_then(|r| r.gathering.as_mut()) {
+        Some(gathering) => gathering.await,
+        None => std::future::pending().await,
+    }
 }
 
 /// What the final response will be.
@@ -320,6 +360,44 @@ struct Prepared {
     local: LocalAudio,
     local_video: Option<LocalVideo>,
     cname: String,
+}
+
+impl Prepared {
+    /// Say in the answer to `offer` that we receive at what was `found`. `None` when only a relay
+    /// would do, and there is none.
+    fn name(mut self, found: CallGathered, offer: &[u8], ice: Ice) -> Option<Prepared> {
+        let relay_only = ice == Ice::RelayOnly;
+        if let Some(found) = found.audio {
+            if !name(&mut self.local, &found, ice) {
+                return None;
+            }
+            self.media = self.media.keeping(found.keeper, relay_only);
+        }
+        if let Some((found, local)) = found.video.zip(self.local_video.as_mut()) {
+            if !name_video(local, &found, ice) {
+                return None;
+            }
+            self.video = self.video.map(|v| v.keeping(found.keeper, relay_only));
+        }
+        let agreed = wisesip_sdp::parse(offer)
+            .ok()
+            .and_then(|offer| answer_call(&offer, &self.local, self.local_video.as_ref()).ok());
+        if let Some((answer, negotiated)) = agreed {
+            (self.answer, self.negotiated) = (answer, negotiated);
+        } else if relay_only {
+            // The answer made before names our own address.
+            return None;
+        }
+        if relay_only && let Some((user, _)) = self.cname.rsplit_once('@') {
+            self.cname = format!("{user}@{}", self.local.address);
+        }
+        self.media = self
+            .media
+            .with_ice(self.local.ice.clone(), Role::Controlled);
+        let of_video = self.local_video.as_ref().and_then(|v| v.ice.clone());
+        self.video = self.video.map(|v| v.with_ice(of_video, Role::Controlled));
+        Some(self)
+    }
 }
 
 type Requests = mpsc::UnboundedReceiver<Incoming>;
@@ -666,8 +744,12 @@ impl Client {
         // The call that rings or runs, as the loop itself knows it: commands for any other are
         // dropped (by `Control::next`).
         let mut current: Option<CallId> = None;
+        let mut moves = Moves::new(&self.driver);
         tokio::pin!(shutdown);
         loop {
+            if active.is_none() {
+                moves.call_over();
+            }
             if active.is_none() && ringing.is_none() {
                 current = None;
                 inbox.call_over();
@@ -690,8 +772,11 @@ impl Client {
             let silent_at = active
                 .as_ref()
                 .and_then(|a| {
-                    a.silence
-                        .deadline(last_heard(&a.media, a.video.as_ref()), a.reoffers.held())
+                    a.silence.deadline(
+                        last_heard(&a.media, a.video.as_ref()),
+                        a.reoffers.held(),
+                        a.ice.stuck(a.reoffers.held()),
+                    )
                 })
                 .map(tokio::time::Instant::from_std);
             let dtmf_due = active.as_ref().and_then(|a| a.dtmf_due);
@@ -703,7 +788,11 @@ impl Client {
                     .and_then(|a| a.video.as_ref())
                     .map(|v| v.keys_failed.clone()),
             );
-            let ring_due = ringing.as_ref().and_then(|r| r.due);
+            let ice = active.as_ref().map(|a| a.ice.clone());
+            let ring_due = ringing
+                .as_ref()
+                .filter(|r| r.gathering.is_none())
+                .and_then(|r| r.due);
             tokio::select! {
                 () = &mut shutdown => {
                     if let Some(mut call) = ringing.take() {
@@ -717,7 +806,13 @@ impl Client {
                 }
                 command = control.next() => match command {
                     CallCommand::Answer { video: with_video } => {
-                        if let Some(call) = ringing.take_if(|r| matches!(r.end, RingEnd::Manual(_))) {
+                        // An answer with video names our own address, whatever the search gives.
+                        let waits = |r: &Ringing| {
+                            r.gathering.is_some() && matches!(&r.end, RingEnd::Manual(_))
+                        };
+                        if let Some(call) = ringing.as_mut().filter(|r| waits(r)) {
+                            call.accepted = Some(with_video);
+                        } else if let Some(call) = ringing.take_if(|r| matches!(r.end, RingEnd::Manual(_))) {
                             self.answer_manual(call, with_video, &settings, progress, &mut active, &mut ended);
                         }
                     }
@@ -894,7 +989,9 @@ impl Client {
                         // The phone stops, and takes no call; or the connection that this one
                         // came over is gone, and nobody can answer it.
                         None if request.method == Method::Invite
-                            && (control.is_stopping() || inbox.listener.is_lost()) =>
+                            && (control.is_stopping()
+                                || inbox.listener.is_lost()
+                                || !self.driver.reaches(&tx)) =>
                         {
                             tx.respond(outside_dialog(&request));
                         }
@@ -916,7 +1013,8 @@ impl Client {
                             // No wait: the final response follows the 180 at once.
                             if ringing
                                 .as_ref()
-                                .is_some_and(|r| r.due.is_some_and(|due| due <= tokio::time::Instant::now()))
+                                .is_some_and(|r| r.gathering.is_none()
+                                    && r.due.is_some_and(|due| due <= tokio::time::Instant::now()))
                                 && let Some(call) = ringing.take()
                             {
                                 self.end_ringing(call, &settings, progress, &mut active, &mut ended);
@@ -930,6 +1028,54 @@ impl Client {
                 () = sleep_until(ring_due) => {
                     if let Some(call) = ringing.take() {
                         self.end_ringing(call, &settings, progress, &mut active, &mut ended);
+                    }
+                }
+                found = gathered(&mut ringing) => {
+                    if let Some(mut call) = ringing.take() {
+                        call.gathering = None;
+                        let named = |p: Box<Prepared>| p.name(found, call.call.offer(), self.ice);
+                        let end = match call.end {
+                            RingEnd::Answer(p) => named(p).map(|p| RingEnd::Answer(Box::new(p))),
+                            RingEnd::Manual(p) => named(p).map(|p| RingEnd::Manual(Box::new(p))),
+                            refuse => Some(refuse),
+                        };
+                        let Some(end) = end else {
+                            tracing::warn!("a call is refused: there is no relay for each of its streams");
+                            let from = uri_of(call.call.caller()).to_string();
+                            call.tx.respond(call.call.reject(480, "Temporarily Unavailable"));
+                            let _ = progress.send(ListenProgress::Rejected { status: 480, from });
+                            ended += 1;
+                            continue;
+                        };
+                        call.end = end;
+                        match call.accepted {
+                            Some(video) => {
+                                self.answer_manual(call, video, &settings, progress, &mut active, &mut ended);
+                            }
+                            None => ringing = Some(call),
+                        }
+                    }
+                }
+                news = moves.next() => {
+                    if let Some(a) = &mut active {
+                        let video = a.video.as_ref();
+                        self.move_call(
+                            news, &mut moves, user, &mut a.call, &mut a.peer, &mut a.reoffers, &a.media, video,
+                        );
+                    } else if let Some(call) = ringing.take_if(|r| !self.driver.reaches(&r.tx)) {
+                        // The caller hears no answer to that INVITE any more.
+                        let _ = progress.send(ListenProgress::Cancelled {
+                            from: uri_of(call.call.caller()).to_string(),
+                        });
+                        ended += 1;
+                    }
+                }
+                (news, ice) = ice_news(ice) => {
+                    if let Some(call) = &mut active {
+                        call.ice = ice;
+                    }
+                    for news in news {
+                        let _ = progress.send(news.into());
                     }
                 }
                 () = sleep_until(dtmf_due) => {
@@ -994,7 +1140,8 @@ impl Client {
                     let Some(call) = &mut active else { continue };
                     let heard = last_heard(&call.media, call.video.as_ref());
                     let held = call.reoffers.held();
-                    if call.silence.deadline(heard, held).is_some_and(|at| at <= Instant::now())
+                    let deadline = call.silence.deadline(heard, held, call.ice.stuck(held));
+                    if deadline.is_some_and(|at| at <= Instant::now())
                         && let Some(call) = active.take()
                     {
                         self.hang_up_dead(call, &mut inbox, EndReason::MediaTimeout, progress).await;
@@ -1028,7 +1175,8 @@ impl Client {
                         if let Some(ok) = call.call.poll_retransmit(now) {
                             self.driver.send_stateless(SipMessage::Response(ok), call.peer);
                         }
-                        call.reoffers.refresh(&mut call.call, &self.driver, call.peer, now);
+                        let (media, video) = (&call.media, call.video.as_ref());
+                        call.reoffers.refresh(&mut call.call, &self.driver, call.peer, now, media, video);
                     }
                 }
             }
@@ -1081,11 +1229,13 @@ impl Client {
                 due: Some(now + options.reject_after),
                 end: RingEnd::Refuse(refusal),
                 id: None,
+                gathering: None,
+                accepted: None,
             });
         }
         // The sockets, and the source and sink (checked once already when listening began).
-        let audio = self.bind_audio().await;
-        let video_sockets = self.bind_video(video).await;
+        let audio = self.bind_audio(contact.ip()).await;
+        let video_sockets = self.bind_video(video, contact.ip()).await;
         let source = live.map_or_else(
             || AudioSource::open(&options.audio_source),
             |live| Ok(live.source()),
@@ -1100,12 +1250,26 @@ impl Client {
             tx.respond(call.reject(500, "Server Internal Error"));
             return None;
         };
+        let describe = |media: &MediaSession| {
+            self.describe_ice(media, contact.ip())
+                .inspect_err(|e| tracing::warn!("no ICE: {e}"))
+                .ok()
+                .flatten()
+        };
+        let ice = describe(&media);
+        let media = media.with_ice(ice.clone(), Role::Controlled);
+        let video_sockets = video_sockets.map(|(session, local)| {
+            let ice = describe(session.sockets());
+            let session = session.with_ice(ice.clone(), Role::Controlled);
+            (session, LocalVideo { ice, ..local })
+        });
         let local = LocalAudio {
             address: contact.ip(),
             port: media.local_port(),
             session_id: u64::from_str_radix(&ids.next(), 16).unwrap_or(1) >> 1,
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
             crypto,
+            ice,
         };
         let (video_session, local_video) = video_sockets.unzip();
         // No offer, an unreadable one, or one with nothing we support.
@@ -1125,6 +1289,20 @@ impl Client {
             negotiated.video.is_some(),
             invite.headers.call_id().unwrap_or_default().to_string(),
             id,
+        );
+        let agreed_video = video_session.as_ref().zip(negotiated.video.as_ref());
+        let audio = &negotiated.audio;
+        let far = |ice, remote| Some(FarPlace { remote, ice });
+        let gathering = together(
+            self.gather(
+                &media,
+                Patience::AUDIO,
+                far(audio.ice.as_ref(), audio.remote),
+            ),
+            agreed_video.and_then(|(session, video)| {
+                let far = far(video.ice.as_ref(), video.remote);
+                self.gather(session.sockets(), Patience::VIDEO, far)
+            }),
         );
         let prepared = Box::new(Prepared {
             media,
@@ -1148,6 +1326,8 @@ impl Client {
                 RingEnd::Answer(prepared)
             },
             id,
+            gathering,
+            accepted: None,
         })
     }
 
@@ -1169,6 +1349,7 @@ impl Client {
             due,
             end,
             id,
+            ..
         } = ringing;
         let RingEnd::Manual(mut prepared) = end else {
             return;
@@ -1196,6 +1377,8 @@ impl Client {
             due,
             end: RingEnd::Answer(prepared),
             id,
+            gathering: None,
+            accepted: None,
         };
         self.end_ringing(ringing, settings, progress, active, ended);
     }
@@ -1350,13 +1533,15 @@ impl Client {
                 )
                 .with_srtp(self.srtp.clone());
                 let sink = sink.of_call(id);
+                let media = media.start_in_call(&negotiated.audio, source, sink, cname, gate);
                 *active = Some(Active {
+                    ice: IceWatch::new(&media, video_handle.as_ref()),
                     call,
                     peer,
                     answered_at,
                     silence: SilenceGuard::new(settings.options.media_timeout, answered_at),
                     reoffers,
-                    media: media.start_in_call(&negotiated.audio, source, sink, cname, gate),
+                    media,
                     video: video_handle,
                     dtmf_due: (!settings.options.dtmf.is_empty()).then(|| {
                         tokio::time::Instant::from_std(answered_at + settings.options.dtmf_at)
@@ -1365,6 +1550,14 @@ impl Client {
                 let _ = progress.send(ListenProgress::Answered { format });
             }
         }
+    }
+}
+
+/// See [`IceWatch::changed`]; never ready without a call.
+async fn ice_news(ice: Option<IceWatch>) -> (Vec<IceNews>, IceWatch) {
+    match ice {
+        Some(mut ice) => (ice.changed().await, ice),
+        None => std::future::pending().await,
     }
 }
 
@@ -1513,6 +1706,7 @@ mod tests {
             session_id: 7,
             formats: vec![AudioFormat::Pcmu],
             crypto: None,
+            ice: None,
         };
         let agreed = CallNegotiated {
             audio: Negotiated {
@@ -1523,6 +1717,7 @@ mod tests {
                 event_payload_type: None,
                 crypto: None,
                 rtcp_mux: false,
+                ice: None,
             },
             video: None,
         };
@@ -1531,11 +1726,13 @@ mod tests {
         let (source, sink) = (AudioSource::Null, AudioSink::Null);
         let offer = audio_offer(&local);
         let now = Instant::now();
+        let media = media.start_in_call(&agreed.audio, source, sink, "a@b".into(), gate.clone());
         let active = Active {
+            ice: IceWatch::new(&media, None),
             call,
             peer,
             answered_at: now,
-            media: media.start_in_call(&agreed.audio, source, sink, "a@b".into(), gate.clone()),
+            media,
             video: None,
             silence: SilenceGuard::new(Duration::ZERO, now),
             reoffers: Reoffers::new(local, None, offer, &agreed, None, Duration::ZERO),

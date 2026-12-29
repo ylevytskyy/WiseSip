@@ -58,9 +58,32 @@ registration, and the reason says why.
 - `Optional` and `Required` need `Transport.Tls`. Without it the phone does not start: `RegisterAsync`, `new Phone(…)` and
   `Accounts.Add` throw `PhoneException` with `PhoneError.Unsupported`.
 - `KeyExchange`: with `Sdes`, the default, the keys go in the signalling, so the SIP servers can read them. `Dtls` agrees them by a
-  handshake between the two ends of the media; there is no ICE, so through Asterisk it does not work from behind NAT: use `Sdes` there.
+  handshake between the two ends of the media. Through Asterisk, `Dtls` from behind NAT needs [ICE](#behind-a-router): without it use `Sdes` there.
   `KeyExchange` is for the calls you make: they ask for that one way only, so an `Optional` call to a far end that knows only
   the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](../../docs/srtp.md).
+
+## Behind a router
+
+```csharp
+Account account = new("1001", "secret", "sip.example.com")
+{
+    Ice = Ice.On,
+    IceServers =
+    [
+        new IceServer(IceServerKind.Stun, "stun.example.com"),
+        new IceServer(IceServerKind.TurnUdp, "turn.example.com", User: "anna", Password: "secret"),
+    ],
+};
+```
+
+- `Ice.On` lets a call find a way through the router, or go through a TURN server. `Ice.RelayOnly` always takes the TURN server, and `Ice.Off`
+  is the default. `CaFile` counts for a TURN server over TLS too.
+- `phone.SetIceServers(servers)` replaces the servers while the phone runs, for the calls that begin afterwards.
+- `call.AudioPath` and `call.VideoPath` are `MediaPath.Interrupted` or `MediaPath.Failed` when the way is lost or was not found, and raise
+  `PropertyChanged`.
+- With `FollowsNetworkChanges = true` in the account the phone and its calls go on in another network: call `phone.NetworkChanged()` when the
+  device has one. Without it the phone stops when its connection is lost.
+- More in [Calls through NAT](../../docs/nat.md#from-net-and-python).
 
 ## Several accounts
 
@@ -127,7 +150,7 @@ catch
   `accounts.Speaker`.
 - This package has no devices: `MediaOptions.Automatic` is refused with `PlatformNotSupportedException`. Feed the Bridge with
   `accounts.PushAudio` and read its speaker (mono, 8000 Hz) from `accounts.Speaker`, or use `WindowsAccounts.Create` of
-  `WiseSip.Windows`, which runs the machine's devices (tested with fake drivers only; not run on a Windows machine yet).
+  `WiseSip.Windows`, which runs the machine's devices (tested with fake drivers only, on Windows CI too; not with real devices yet).
 - `Phone.IsMuted` leaves out that phone's microphone only. `Phone.IsCameraEnabled` switches that phone's pictures.
 
 **Stop.** **Await `StopAsync` (or `await using`) before the process exits**: it hangs up and unregisters. `Accounts.StopAsync`
@@ -185,7 +208,8 @@ Make it `async` and await. `StopAsync` and `RemoveAsync` wait for the handlers t
 **The library.** `wisesip_native` must be the one that comes with the package. The first `Phone` or `Accounts` checks it and throws a
 `WiseSipException` that names the version or the functions that are missing, instead of failing at the first command.
 
-Nothing here was run on a Windows machine; the tests run in the Linux container.
+The tests run in the Linux container and, with `wisesip.dll`, on Windows CI (`.github/workflows/windows.yml`). No Windows machine with
+real devices was used.
 
 ## Windows: devices, call screens and toasts (`WiseSip.Windows`)
 

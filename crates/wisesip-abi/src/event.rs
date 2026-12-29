@@ -8,7 +8,8 @@
 use crate::types::*;
 use std::{ffi::CString, ptr};
 use wisesip_core::{
-    CallDirection, CallEnd, CallId, CallInfo, CallState, PhoneEvent, PhoneState, RegistrationState,
+    CallDirection, CallEnd, CallId, CallInfo, CallState, IceStream, PhoneEvent, PhoneState,
+    RegistrationState,
 };
 
 /// A C string that cannot end early: a NUL in text from the wire becomes `?`.
@@ -27,6 +28,9 @@ fn call_of(event: &PhoneEvent) -> Option<CallId> {
         | PhoneEvent::RemoteHold { call }
         | PhoneEvent::RemoteResume { call }
         | PhoneEvent::HoldFailed { call, .. }
+        | PhoneEvent::IceInterrupted { call, .. }
+        | PhoneEvent::IceFailed { call, .. }
+        | PhoneEvent::IceRestored { call, .. }
         | PhoneEvent::Ended { call, .. } => Some(*call),
         PhoneEvent::Registered { .. }
         | PhoneEvent::RegistrationFailed { .. }
@@ -122,6 +126,9 @@ fn call_change(
             detail.sip_status = status.map_or(0, i32::from);
             Some((change, call, detail))
         }
+        PhoneEvent::IceInterrupted { .. } => live(WS_CHANGE_ICE_INTERRUPTED),
+        PhoneEvent::IceFailed { .. } => live(WS_CHANGE_ICE_FAILED),
+        PhoneEvent::IceRestored { .. } => live(WS_CHANGE_ICE_RESTORED),
         PhoneEvent::Ended {
             end,
             status,
@@ -281,6 +288,15 @@ pub(crate) fn deliver(state: &mut PhoneState, event: PhoneEvent, send: impl FnOn
         }
         _ => {}
     }
+    let ice_stream = match &event {
+        PhoneEvent::IceInterrupted { stream, .. }
+        | PhoneEvent::IceFailed { stream, .. }
+        | PhoneEvent::IceRestored { stream, .. } => match stream {
+            IceStream::Audio => WS_STREAM_AUDIO,
+            IceStream::Video => WS_STREAM_VIDEO,
+        },
+        _ => 0,
+    };
     let pointer = |text: &Option<CString>| text.as_ref().map_or(ptr::null(), |t| t.as_ptr());
     send(&WsEvent {
         struct_size: size_of::<WsEvent>() as u32,
@@ -304,5 +320,70 @@ pub(crate) fn deliver(state: &mut PhoneState, event: PhoneEvent, send: impl FnOn
         message_reserved: 0,
         message_reason: pointer(&message_reason),
         safety_number: ptr::null(),
+        ice_stream,
+        ice_reserved: 0,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CALL: CallId = CallId(7);
+
+    /// The kind, the change, the stream, and the call's id and state of an event.
+    type Told = (i32, i32, i32, Option<(u64, i32)>);
+
+    /// The event for the caller.
+    fn told(state: &mut PhoneState, event: PhoneEvent) -> Option<Told> {
+        let mut told = None;
+        deliver(state, event, |event| {
+            let call = unsafe { event.call.as_ref() }.map(|call| (call.id, call.state));
+            assert_eq!(event.ice_reserved, 0);
+            told = Some((event.kind, event.change, event.ice_stream, call));
+        });
+        told
+    }
+
+    #[test]
+    fn what_becomes_of_the_way_of_a_stream_is_told_with_the_stream_and_the_call() {
+        let mut state = PhoneState::default();
+        let (call, sip_call_id) = (CALL, "a@b".to_string());
+        let calling = PhoneEvent::Calling {
+            call,
+            target: "1002".to_string(),
+            video: true,
+            sip_call_id,
+        };
+        told(&mut state, calling).unwrap();
+        let answered = PhoneEvent::Answered { call, video: true };
+        let active = Some((CALL.0, WS_CALL_ACTIVE));
+        let answer = (WS_EVENT_CALL, WS_CHANGE_ANSWERED, 0, active);
+        assert_eq!(told(&mut state, answered), Some(answer));
+        for (stream, number) in [
+            (IceStream::Audio, WS_STREAM_AUDIO),
+            (IceStream::Video, WS_STREAM_VIDEO),
+        ] {
+            for (event, change) in [
+                (
+                    PhoneEvent::IceInterrupted { call, stream },
+                    WS_CHANGE_ICE_INTERRUPTED,
+                ),
+                (
+                    PhoneEvent::IceRestored { call, stream },
+                    WS_CHANGE_ICE_RESTORED,
+                ),
+                (PhoneEvent::IceFailed { call, stream }, WS_CHANGE_ICE_FAILED),
+            ] {
+                let expected = (WS_EVENT_CALL, change, number, active);
+                assert_eq!(told(&mut state, event), Some(expected));
+            }
+        }
+        // Nothing of a call that the caller does not know.
+        let (call, stream) = (CallId(8), IceStream::Audio);
+        assert_eq!(
+            told(&mut state, PhoneEvent::IceFailed { call, stream }),
+            None
+        );
+    }
 }

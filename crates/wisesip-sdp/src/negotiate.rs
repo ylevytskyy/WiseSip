@@ -4,6 +4,7 @@ use crate::crypto::{
     AgreedKeys, KeyLines, LocalKey, accept_keys, answer_keys, asks_for_encryption, has_mux,
     offer_setup,
 };
+use crate::ice::{self, IceDescription};
 use crate::session::{
     Attribute, Connection, Direction, Media, MediaKind, Origin, SessionDescription, address_type,
 };
@@ -63,6 +64,18 @@ pub struct LocalAudio {
     /// is plain RTP when the far end has no key for it. Keys are taken on either profile. DTLS is
     /// the same, with `UDP/TLS/RTP/SAVP` and a fingerprint.
     pub crypto: Option<LocalKey>,
+    /// Our side of ICE for this stream: offered, and taken when the far end has it. A
+    /// server-reflexive candidate in it is where we receive for a far end without ICE too, instead
+    /// of `address` and `port`, and so is a relayed one when none of our own is of the family that counts.
+    pub ice: Option<IceDescription>,
+}
+
+impl LocalAudio {
+    /// Where a far end without ICE, `at` this address if that is known, sends this stream.
+    pub(crate) fn receives_at(&self, at: Option<IpAddr>) -> SocketAddr {
+        let named = self.ice.as_ref().and_then(|ice| ice::named(ice, 1, at));
+        named.unwrap_or_else(|| SocketAddr::new(self.address, self.port))
+    }
 }
 
 /// The agreed stream, from our side.
@@ -82,6 +95,8 @@ pub struct Negotiated {
     pub crypto: Option<AgreedKeys>,
     /// RTCP goes over the port of RTP too (RFC 5761), as it always does with DTLS.
     pub rtcp_mux: bool,
+    /// The far end's side of ICE; `None` means the stream goes to `remote`.
+    pub ice: Option<IceDescription>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -105,21 +120,23 @@ pub fn audio_offer(local: &LocalAudio) -> SessionDescription {
         .iter()
         .map(|f| (f.payload_type(), *f))
         .collect();
-    describe(
-        local,
-        vec![audio_line(
-            local.port,
-            &formats,
-            Some(OFFERED_EVENT_PAYLOAD_TYPE),
-            Direction::SendRecv,
-            offered_profile(local),
-            local
-                .crypto
-                .as_ref()
-                .map(|c| KeyLines::offered(&c.key, c.dtls.as_ref()))
-                .as_ref(),
-        )],
-    )
+    let ours = local.receives_at(None);
+    let mut line = audio_line(
+        ours.port(),
+        &formats,
+        Some(OFFERED_EVENT_PAYLOAD_TYPE),
+        Direction::SendRecv,
+        offered_profile(local),
+        local
+            .crypto
+            .as_ref()
+            .map(|c| KeyLines::offered(&c.key, c.dtls.as_ref()))
+            .as_ref(),
+    );
+    if let Some(ice) = &local.ice {
+        ice::offer(&mut line, ice);
+    }
+    describe(local, ours.ip(), vec![line])
 }
 
 /// Answer `offer`: take its first audio stream that shares a format with us, in the offerer's
@@ -164,7 +181,7 @@ pub(crate) fn answer_direction(offered: Direction, wanted: Direction) -> Directi
 
 /// Give `answer` its session id and version: those of `last_sent` when `answer` repeats it,
 /// the version above when it differs. Without `last_sent` `describe`'s version stays.
-pub(crate) fn set_version(answer: &mut SessionDescription, last_sent: Option<&SessionDescription>) {
+pub fn set_version(answer: &mut SessionDescription, last_sent: Option<&SessionDescription>) {
     let Some(last) = last_sent else { return };
     answer.origin.session_id = last.origin.session_id;
     answer.origin.session_version = last.origin.session_version;
@@ -211,15 +228,16 @@ pub(crate) fn answer_audio_at(
     let remote = remote_of(offer, media)?;
     let direction = answer_direction(offer.direction(media), local_direction);
     let event_payload_type = event_payload_type_of(media);
+    let named = local.receives_at(Some(remote.ip()));
 
-    let answered: Vec<Media> = offer
+    let mut answered: Vec<Media> = offer
         .media
         .iter()
         .enumerate()
         .map(|(i, m)| {
             if i == index {
                 audio_line(
-                    local.port,
+                    named.port(),
                     &[(payload_type, format)],
                     event_payload_type,
                     direction,
@@ -239,9 +257,12 @@ pub(crate) fn answer_audio_at(
             }
         })
         .collect();
-    let rtcp_mux = has_mux(&answered[index]);
+    let line = &mut answered[index];
+    let ours = local.ice.as_ref();
+    let ice = ours.and_then(|ours| ice::answer(offer, media, line, ours));
+    let rtcp_mux = has_mux(line);
     Ok((
-        describe(local, answered),
+        describe(local, named.ip(), answered),
         Negotiated {
             format,
             payload_type,
@@ -250,6 +271,7 @@ pub(crate) fn answer_audio_at(
             event_payload_type,
             crypto,
             rtcp_mux,
+            ice,
         },
     ))
 }
@@ -281,6 +303,7 @@ pub fn accept_answer(
     }
     let crypto = accept_keys(offered, answer, media).ok_or(NegotiateError::NoUsableKey)?;
     let rtcp_mux = has_mux(offered) && has_mux(media);
+    let ice = ice::accept(offered, answer, media, rtcp_mux);
     // Events count only on a payload type the offer listed as events.
     let event_payload_type = event_payload_type_of(media)
         .filter(|pt| event_payload_types(offered).any(|offered_pt| offered_pt == *pt));
@@ -296,6 +319,7 @@ pub fn accept_answer(
         event_payload_type,
         crypto,
         rtcp_mux,
+        ice,
     })
 }
 
@@ -430,7 +454,12 @@ pub(crate) fn audio_line(
     }
 }
 
-pub(crate) fn describe(local: &LocalAudio, media: Vec<Media>) -> SessionDescription {
+/// The session of `local` with these lines, which receive at `address`.
+pub(crate) fn describe(
+    local: &LocalAudio,
+    address: IpAddr,
+    media: Vec<Media>,
+) -> SessionDescription {
     SessionDescription {
         origin: Origin {
             username: "wisesip".to_string(),
@@ -440,7 +469,7 @@ pub(crate) fn describe(local: &LocalAudio, media: Vec<Media>) -> SessionDescript
             address: local.address.to_string(),
         },
         session_name: "-".to_string(),
-        connection: Some(Connection::new(local.address)),
+        connection: Some(Connection::new(address)),
         timing: (0, 0),
         attributes: Vec::new(),
         media,
@@ -469,9 +498,12 @@ pub fn reoffer(
 }
 
 /// Make `description`, one that we sent, fit to be sent as an offer: only an answer names the
-/// role that we have in the DTLS handshake.
+/// role that we have in the DTLS handshake, or gives up on ICE.
 pub fn as_offer(description: &mut SessionDescription) {
-    description.media.iter_mut().for_each(offer_setup);
+    for media in &mut description.media {
+        offer_setup(media);
+        ice::remove_mismatch(media);
+    }
 }
 
 fn is_direction(attribute: &Attribute) -> bool {

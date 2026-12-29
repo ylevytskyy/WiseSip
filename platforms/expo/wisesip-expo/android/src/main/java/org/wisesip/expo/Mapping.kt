@@ -8,8 +8,11 @@ import org.wisesip.CallEndKind
 import org.wisesip.CallState
 import org.wisesip.CallStats
 import org.wisesip.Direction
+import org.wisesip.Ice
+import org.wisesip.IceServer
 import org.wisesip.KeyExchange
 import org.wisesip.MediaEncryption
+import org.wisesip.MediaPath
 import org.wisesip.MessageEvent
 import org.wisesip.MessageFailure
 import org.wisesip.MessageId
@@ -40,6 +43,8 @@ fun errorCode(error: PhoneError): String = error.name.replaceFirstChar { it.lowe
 fun endKindName(kind: CallEndKind): String = kind.name.replaceFirstChar { it.lowercaseChar() }
 
 fun modeName(mode: Accounts.Mode): String = mode.name.lowercase()
+
+fun pathName(path: MediaPath): String = path.name.lowercase()
 
 fun registrationPayload(phone: String, registration: Registration): Map<String, Any?> {
     val out = linkedMapOf<String, Any?>("phone" to phone)
@@ -75,6 +80,8 @@ fun callInfo(phone: String, call: Call): Map<String, Any?> {
         "isOnHold" to call.isOnHold.value,
         "isRemoteOnHold" to call.isRemoteOnHold.value,
         "mode" to modeName(call.mode.value),
+        "audioPath" to pathName(call.audioPath.value),
+        "videoPath" to pathName(call.videoPath.value),
     )
     when (val state = call.state.value) {
         CallState.Calling -> out["state"] = "calling"
@@ -115,7 +122,17 @@ fun accountPayload(account: Account): Map<String, Any?> = linkedMapOf(
     "caFile" to account.caFile,
     "mediaEncryption" to account.mediaEncryption.name.lowercase(),
     "keyExchange" to account.keyExchange.name.lowercase(),
+    "ice" to iceName(account.ice),
+    "iceServers" to account.iceServers.map {
+        linkedMapOf("kind" to iceServerKindName(it.kind), "host" to it.host, "port" to it.port, "user" to it.user, "password" to it.password)
+    },
 )
+
+/** `off`, `on`, `relayOnly`. */
+fun iceName(ice: Ice): String = ice.name.replaceFirstChar { it.lowercaseChar() }
+
+/** `stun`, `turnUdp`, `turnTcp`, `turnTls`. */
+fun iceServerKindName(kind: IceServer.Kind): String = kind.name.replaceFirstChar { it.lowercaseChar() }
 
 /** The id of an end-to-end text, unique across the `Accounts` as a call's: `<PhoneId>/<core id>`. */
 fun messageId(phone: String, id: MessageId): String = "$phone/${id.value}"
@@ -157,13 +174,14 @@ fun transportName(transport: Transport): String = when (transport) {
 }
 
 /**
- * An account from JavaScript: an unknown transport is UDP; [caFile] counts for TLS only (as on iOS). An unknown encryption setting is
- * refused ([PhoneRefused] `invalidArgument`): it must never become a plain call in silence.
+ * An account from JavaScript: an unknown transport is UDP. [caFile] is kept over every transport, as a TURN server over TLS needs it too
+ * (as on iOS). An unknown setting of encryption or ICE is refused ([PhoneRefused] `invalidArgument`): it must never become
+ * a plain call, or a direct one, in silence.
  */
 @Suppress("LongParameterList")
 fun accountOf(
     user: String, password: String, domain: String, port: Int, transport: String, outboundProxy: String?, caFile: String? = null,
-    mediaEncryption: String = "off", keyExchange: String = "sdes",
+    mediaEncryption: String = "off", keyExchange: String = "sdes", ice: String = "off", iceServers: List<IceServer> = emptyList(),
 ): Account {
     val mapped = when (transport) {
         "tls" -> Transport.Tls
@@ -172,5 +190,15 @@ fun accountOf(
     }
     val encryption = MediaEncryption.entries.find { it.name.lowercase() == mediaEncryption } ?: throw PhoneRefused(PhoneError.InvalidArgument)
     val keys = KeyExchange.entries.find { it.name.lowercase() == keyExchange } ?: throw PhoneRefused(PhoneError.InvalidArgument)
-    return Account(user, password, domain, port.coerceIn(0, 65535), mapped, outboundProxy, if (mapped == Transport.Tls) caFile else null, encryption, keys)
+    val way = Ice.entries.find { iceName(it) == ice } ?: throw PhoneRefused(PhoneError.InvalidArgument)
+    return Account(
+        user, password, domain, port.coerceIn(0, 65535), mapped, outboundProxy, caFile, encryption, keys, way, iceServers,
+    )
+}
+
+/** A server from JavaScript; an unknown kind and a port that is none are refused ([PhoneRefused] `invalidArgument`). */
+fun iceServerOf(kind: String, host: String, port: Int, user: String, password: String): IceServer {
+    val known = IceServer.Kind.entries.find { iceServerKindName(it) == kind }
+    if (known == null || port !in 0..65535) throw PhoneRefused(PhoneError.InvalidArgument)
+    return IceServer(known, host, port, user, password)
 }

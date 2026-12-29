@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: scripts/android-emulator.sh [--stop]
 # Makes sure an Android device is attached and booted. When one is, it is used as it is. When none is, the first AVD
-# (or the one named by WISESIP_AVD) is started headless and the script waits for sys.boot_completed.
+# (or the one named by WISESIP_AVD) is started headless and the script waits for sys.boot_completed, and then until Android has
+# started its own apps: for about half a minute they leave a call too little processor time for its sound and pictures.
 # The emulator it starts is recorded in .logs/android-emulator.pid and, with its serial, in .logs/android-emulator.started
 # (the second file exists only when this run started the emulator). A pid file whose process is gone is removed at start.
 # An emulator that was already running is never touched.
@@ -74,8 +75,27 @@ if [[ -z "$serial" ]]; then
   [[ -n "$serial" ]] || { echo "android-emulator: no device within 120 s (log: .logs/android-emulator.log)" >&2; exit 2; }
 fi
 
+# settle: waits until the processors have been at least 60 % idle for 6 s on end. After 120 s it says so and goes on.
+settle() {
+  local before="" now quiet=0
+  for _ in $(seq 1 60); do
+    # The first line: "cpu", then the time spent as user, nice, system, idle, iowait, irq, softirq, steal.
+    now="$("$adb" -s "$serial" shell head -n 1 /proc/stat 2>/dev/null | tr -d '\r')" || now=""
+    if awk -v a="$before" -v b="$now" 'BEGIN {
+      n = split(a, x, " "); if (n < 9 || split(b, y, " ") < 9) exit 1
+      for (i = 2; i <= 9; i++) all += y[i] - x[i]
+      idle = y[5] + y[6] - x[5] - x[6]
+      exit !(all > 0 && idle >= 0.6 * all) }'; then quiet=$((quiet + 1)); else quiet=0; fi
+    (( quiet < 3 )) || return 0
+    before="$now"
+    sleep 2
+  done
+  echo "android-emulator: $serial is still busy with its own apps after 120 s"
+}
+
 for _ in $(seq 1 180); do
   if [[ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+    [[ ! -f "$STARTED_FILE" ]] || settle
     echo "android-emulator: $serial is booted"
     exit 0
   fi

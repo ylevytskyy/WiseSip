@@ -151,6 +151,13 @@ name = "wisesip-h264"
 version = "0.0.0"
 
 [[package]]
+name = "wisesip-ice"
+version = "0.0.0"
+dependencies = [
+ "wisesip-crypto",
+]
+
+[[package]]
 name = "wisesip-rtp"
 version = "0.0.0"
 dependencies = [
@@ -162,6 +169,7 @@ name = "wisesip-sdp"
 version = "0.0.0"
 dependencies = [
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -179,6 +187,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "wisesip-h264",
+ "wisesip-ice",
  "wisesip-rtp",
  "wisesip-sdp",
  "wisesip-sip",
@@ -192,3 +201,9 @@ dependencies = [
  "wisesip-h264",
  "wisesip-rtp",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"

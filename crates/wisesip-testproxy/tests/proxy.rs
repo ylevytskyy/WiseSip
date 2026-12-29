@@ -382,3 +382,41 @@ fn a_route_added_by_hand_sends_requests_for_that_user_to_the_given_address() {
         .expect("the OPTIONS passed on to the route");
     assert!(buf[..n].starts_with(b"OPTIONS "));
 }
+
+/// A client behind a NAT cannot be reached at the address in its Via. With `rport` there, the
+/// answer goes to where the request came from; without, to the Via's address, as before.
+#[test]
+fn an_answer_goes_back_to_where_a_request_with_rport_came_from() {
+    let proxy = TestProxy::start(0).unwrap();
+    let new = || {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wait = Some(Duration::from_millis(500));
+        socket.set_read_timeout(wait).unwrap();
+        socket
+    };
+    let (caller, named, callee) = (new(), new(), new());
+    proxy.add_route("callee", callee.local_addr().unwrap());
+    let port = named.local_addr().unwrap().port();
+    let options = raw("OPTIONS", "sip:callee@x", Some("<sip:callee@x>"), "", port);
+    let mut buf = [0u8; 2048];
+    for rport in [true, false] {
+        let request = match rport {
+            true => options.replacen(";branch=", ";rport;branch=", 1),
+            false => options.replacen("z9hG4bKraw", "z9hG4bKother", 1),
+        };
+        caller.send_to(request.as_bytes(), proxy.addr()).unwrap();
+        let (n, from) = callee.recv_from(&mut buf).unwrap();
+        let Ok(wisesip_sip::SipMessage::Request(got)) = wisesip_sip::parse(&buf[..n]) else {
+            panic!("no request");
+        };
+        let ok = wisesip_sip::Response::for_request(&got, 200, "OK");
+        let ok = wisesip_sip::SipMessage::Response(ok).to_bytes();
+        callee.send_to(&ok, from).unwrap();
+        let (gets, not) = match rport {
+            true => (&caller, &named),
+            false => (&named, &caller),
+        };
+        assert!(gets.recv_from(&mut buf).is_ok(), "rport: {rport}");
+        assert!(not.recv_from(&mut buf).is_err(), "rport: {rport}");
+    }
+}

@@ -419,6 +419,7 @@ export class SimulatedPhone implements WiseSipPhone, WiseSipMessaging {
       info: {
         id: `${sim.phone}/c${sim.nextId}`, account: sim.phone, direction, remote, sipCallId: `sim-${this.sipCalls}@sim`, state,
         end: null, hasVideo: video, isOnHold: false, isRemoteOnHold: false, mode: 'idle',
+        audioPath: 'normal', videoPath: 'normal',
       },
       other: null,
       activeAt: null,

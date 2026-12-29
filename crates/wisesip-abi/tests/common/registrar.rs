@@ -155,6 +155,11 @@ impl Registrar {
         std::fs::write(self.directory.join("offer.sdp"), offer).unwrap();
     }
 
+    /// Be no registrar, but pass what comes over TLS on to this port of the loopback interface.
+    pub fn forwards_to(&self, port: u16) {
+        std::fs::write(self.directory.join("forward"), port.to_string()).unwrap();
+    }
+
     /// The phone's final response to that call, when it has come: the status and the session description.
     pub fn answer(&self) -> Option<(u16, String)> {
         let status = |message: &str| message.strip_prefix("SIP/2.0 ")?.get(..3)?.parse().ok();

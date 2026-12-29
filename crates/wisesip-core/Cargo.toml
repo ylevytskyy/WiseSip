@@ -6,10 +6,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+getrandom = "0.4"
 tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "macros", "time", "sync", "io-util"] }
 tracing = "0.1"
 wisesip-audio = { path = "../wisesip-audio" }
 wisesip-crypto = { path = "../wisesip-crypto" }
+wisesip-ice = { path = "../wisesip-ice" }
 wisesip-rtp = { path = "../wisesip-rtp" }
 wisesip-sdp = { path = "../wisesip-sdp" }
 wisesip-sip = { path = "../wisesip-sip" }

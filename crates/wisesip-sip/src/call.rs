@@ -14,6 +14,7 @@ use crate::{
     Body, Headers, Method, Request, Response, Uri,
     dialog::Dialog,
     digest::{Credentials, DigestChallenge, DigestError, authorize, has_control_char},
+    uri_host,
 };
 use bytes::Bytes;
 use std::time::{Duration, Instant};
@@ -487,7 +488,7 @@ impl Call {
         let target = if cfg.target.starts_with("sip:") || cfg.target.starts_with("sips:") {
             Uri::new(cfg.target.clone())
         } else {
-            Uri::new(format!("sip:{}@{}", cfg.target, cfg.domain))
+            Uri::new(format!("sip:{}@{}", cfg.target, uri_host(&cfg.domain)))
         };
         let timer = cfg.session_timer.filter(|t| t.interval > 0);
         let mut caller = Caller {
@@ -987,6 +988,19 @@ impl Call {
         self.state = State::Ended;
         self.incoming_reinvite.sent = None;
         Some(bye)
+    }
+
+    /// We are at `contact` from now on, over another connection: what was unfinished on the old one
+    /// never ends. A re-INVITE of ours has no answer, one of the far end can have none of ours, and no
+    /// ACK comes for a 2xx. The next [`reinvite`](Self::reinvite) tells the far end.
+    pub fn moved(&mut self, contact: Uri) {
+        match &mut self.role {
+            Role::Caller(caller) => caller.cfg.contact = contact,
+            Role::Callee(callee) => callee.contact = contact,
+        }
+        self.own_reinvite.pending = None;
+        self.incoming_reinvite.waiting = None;
+        self.incoming_reinvite.sent = None;
     }
 
     /// Our Contact value, as it goes on the wire.
@@ -1519,7 +1533,9 @@ impl Caller {
             "From",
             format!(
                 "<sip:{}@{}>;tag={}",
-                self.cfg.user, self.cfg.domain, self.cfg.from_tag
+                self.cfg.user,
+                uri_host(&self.cfg.domain),
+                self.cfg.from_tag
             ),
         );
         h.push("To", format!("<{}>", self.target.as_str()));

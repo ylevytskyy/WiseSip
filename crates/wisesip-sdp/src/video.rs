@@ -4,14 +4,14 @@ use crate::crypto::{
     AgreedKeys, InlineKey, KeyLines, LocalDtls, OurKeys, accept_keys, answer_keys,
     asks_for_encryption, has_mux, remove_keys,
 };
+use crate::ice::{self, IceDescription};
 use crate::negotiate::{
-    LocalAudio, NegotiateError, Negotiated, OFFERED_EVENT_PAYLOAD_TYPE, accept_answer,
-    answer_audio_at, answer_direction, audio_line, audio_offer, describe, is_known_profile,
-    is_live_audio, offered_profile, remote_of, set_version,
+    LocalAudio, NegotiateError, Negotiated, accept_answer, answer_audio_at, answer_direction,
+    audio_offer, is_known_profile, is_live_audio, offered_profile, remote_of, set_version,
 };
-use crate::session::{Attribute, Direction, Media, MediaKind, SessionDescription};
+use crate::session::{Attribute, Connection, Direction, Media, MediaKind, SessionDescription};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 const CLOCK_RATE: u32 = 90_000;
 
@@ -20,7 +20,7 @@ const OFFERED_PAYLOAD_TYPE: u8 = 96;
 /// Our profile and level: Constrained Baseline, level 3.0.
 const PROFILE_LEVEL_ID: &str = "42C01E";
 
-/// Our side of the video stream: where we receive. The address is the audio's.
+/// Our side of the video stream: where we receive. The address is the audio's, or one of its `ice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalVideo {
     pub port: u16,
@@ -28,6 +28,16 @@ pub struct LocalVideo {
     /// streams have a key or neither has, and it is encrypted only when the audio is. For DTLS the
     /// audio's side of it counts.
     pub crypto: Option<InlineKey>,
+    /// Our side of ICE for this stream, as [`LocalAudio::ice`] is the audio's. Each has its own.
+    pub ice: Option<IceDescription>,
+}
+
+impl LocalVideo {
+    /// Where a far end without ICE, `at` this address if that is known, sends this stream.
+    fn receives_at(&self, audio: &LocalAudio, at: Option<IpAddr>) -> SocketAddr {
+        let named = self.ice.as_ref().and_then(|ice| ice::named(ice, 1, at));
+        named.unwrap_or_else(|| SocketAddr::new(audio.address, self.port))
+    }
 }
 
 /// Our offer: the audio stream of [`crate::audio_offer`], then one H.264 video stream, both
@@ -36,42 +46,58 @@ pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription 
     if local.crypto.is_some() != video.crypto.is_some() {
         return audio_offer(local);
     }
-    let formats: Vec<_> = local
-        .formats
-        .iter()
-        .map(|f| (f.payload_type(), *f))
-        .collect();
+    let mut offer = audio_offer(local);
     let dtls = local.crypto.as_ref().and_then(|c| c.dtls.as_ref());
-    let lines = vec![
-        audio_line(
-            local.port,
-            &formats,
-            Some(OFFERED_EVENT_PAYLOAD_TYPE),
-            Direction::SendRecv,
-            offered_profile(local),
-            local
-                .crypto
-                .as_ref()
-                .map(|c| KeyLines::offered(&c.key, dtls))
-                .as_ref(),
-        ),
-        video_line(
-            video.port,
-            OFFERED_PAYLOAD_TYPE,
-            Direction::SendRecv,
-            offered_profile(local),
-            video
-                .crypto
-                .as_ref()
-                .map(|key| KeyLines::offered(key, dtls))
-                .as_ref(),
-        ),
-    ];
-    describe(local, lines)
+    let ours = video.receives_at(local, None);
+    let mut line = video_line(
+        ours,
+        &offer,
+        OFFERED_PAYLOAD_TYPE,
+        Direction::SendRecv,
+        offered_profile(local),
+        video
+            .crypto
+            .as_ref()
+            .map(|key| KeyLines::offered(key, dtls))
+            .as_ref(),
+    );
+    if let Some(ice) = &video.ice {
+        ice::offer(&mut line, ice);
+    }
+    offer.media.push(line);
+    offer
 }
 
+/// Say in `description`, ours, that we receive at `audio` and `video` now, each at the address that
+/// suits a far end `far`, if that is known. A line with ICE gets their part of it, and one without
+/// stays so. Nothing else changes: the formats, directions, keys and the name of the session.
+pub fn move_to(
+    description: &mut SessionDescription,
+    audio: &LocalAudio,
+    video: Option<&LocalVideo>,
+    far: [Option<IpAddr>; 2],
+) {
+    let session = audio.receives_at(far[0]);
+    let sound = description.media.iter().position(is_live_audio);
+    description.connection = Some(Connection::new(session.ip()));
+    for (index, line) in description.media.iter_mut().enumerate() {
+        let (ours, part, at) = match (&line.kind, video) {
+            _ if Some(index) == sound => (session, &audio.ice, far[0]),
+            (MediaKind::Video, Some(video)) if line.port != 0 => {
+                (video.receives_at(audio, far[1]), &video.ice, far[1])
+            }
+            _ => continue,
+        };
+        line.port = ours.port();
+        line.connection = (ours.ip() != session.ip()).then(|| Connection::new(ours.ip()));
+        ice::move_to(line, part.as_ref(), at);
+    }
+}
+
+/// Our video line in `session`, which has the audio's address.
 fn video_line(
-    port: u16,
+    ours: SocketAddr,
+    session: &SessionDescription,
     payload_type: u8,
     direction: Direction,
     profile: &str,
@@ -81,12 +107,13 @@ fn video_line(
         name: name.to_string(),
         value,
     };
+    let address = Some(Connection::new(ours.ip()));
     let mut media = Media {
         kind: MediaKind::Video,
-        port,
+        port: ours.port(),
         protocol: profile.to_string(),
         formats: vec![payload_type.to_string()],
-        connection: None,
+        connection: address.filter(|ours| session.connection.as_ref() != Some(ours)),
         attributes: vec![
             attribute("rtpmap", Some(format!("{payload_type} H264/90000"))),
             attribute(
@@ -119,6 +146,8 @@ pub struct VideoNegotiated {
     pub crypto: Option<AgreedKeys>,
     /// RTCP goes over the port of RTP too (RFC 5761), as it always does with DTLS.
     pub rtcp_mux: bool,
+    /// The far end's side of ICE for this stream, when both have it.
+    pub ice: Option<IceDescription>,
 }
 
 /// The agreed streams: audio, and video unless it was declined or is unusable.
@@ -180,30 +209,34 @@ fn answer_at(
                     optional: false,
                 });
             let (payload_type, remote) = usable_video(offer, media)?;
-            let (line, crypto) = answer_keys(offer, media, ours)?.unzip();
+            let (keys, crypto) = answer_keys(offer, media, ours)?.unzip();
             Some((
                 index,
                 local_video,
                 media,
                 payload_type,
                 remote,
-                line,
+                keys,
                 crypto,
             ))
         })
     });
-    let Some((index, local_video, media, payload_type, remote, line, crypto)) = accepted else {
+    let Some((index, local_video, media, payload_type, remote, keys, crypto)) = accepted else {
         return Ok((answer, CallNegotiated { audio, video: None }));
     };
     let direction = answer_direction(offer.direction(media), local_direction);
-    answer.media[index] = video_line(
-        local_video.port,
+    let mut line = video_line(
+        local_video.receives_at(local, Some(remote.ip())),
+        &answer,
         payload_type,
         direction,
         &media.protocol,
-        line.as_ref(),
+        keys.as_ref(),
     );
-    let rtcp_mux = has_mux(&answer.media[index]);
+    let ours = local_video.ice.as_ref();
+    let ice = ours.and_then(|ours| ice::answer(offer, media, &mut line, ours));
+    let rtcp_mux = has_mux(&line);
+    answer.media[index] = line;
     Ok((
         answer,
         CallNegotiated {
@@ -215,6 +248,7 @@ fn answer_at(
                 packetization_mode: 1,
                 crypto,
                 rtcp_mux,
+                ice,
             }),
         },
     ))
@@ -245,13 +279,15 @@ pub fn accept_call_answer(
                 .formats
                 .iter()
                 .any(|f| f.parse() == Ok(payload_type));
-            offered.then_some(VideoNegotiated {
+            let rtcp_mux = has_mux(offered_line) && has_mux(media);
+            offered.then(|| VideoNegotiated {
                 payload_type,
                 remote,
                 direction: answer.direction(media).reversed(),
                 packetization_mode: 1,
                 crypto,
-                rtcp_mux: has_mux(offered_line) && has_mux(media),
+                rtcp_mux,
+                ice: ice::accept(offered_line, answer, media, rtcp_mux),
             })
         });
     Ok(CallNegotiated { audio, video })
@@ -261,7 +297,7 @@ pub fn accept_call_answer(
 /// re-offer keeps every media line of the session). The audio line the answer took keeps only
 /// the payload types that were agreed: the audio format and the events type, if there is one.
 /// The video line keeps only the agreed type, or is declined with port 0 when the answer
-/// declined it. A line keeps `a=rtcp-mux` if that was agreed for it. Every other line is
+/// declined it. A line keeps `a=rtcp-mux` and ICE if that was agreed for it. Every other line is
 /// declined. The origin is the offer's.
 pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> SessionDescription {
     let audio = offer.media.iter().position(is_live_audio);
@@ -271,20 +307,25 @@ pub fn agreed_offer(offer: &SessionDescription, agreed: &CallNegotiated) -> Sess
         .position(|m| m.kind == MediaKind::Video && m.port != 0);
     let mut session = offer.clone();
     for (index, media) in session.media.iter_mut().enumerate() {
-        let keep: Option<(Vec<u8>, bool)> = if Some(index) == audio {
+        let keep: Option<(Vec<u8>, bool, bool)> = if Some(index) == audio {
             let mut keep = vec![agreed.audio.payload_type];
             keep.extend(agreed.audio.event_payload_type);
-            Some((keep, agreed.audio.rtcp_mux))
+            Some((keep, agreed.audio.rtcp_mux, agreed.audio.ice.is_some()))
         } else if Some(index) == video {
             agreed
                 .video
                 .as_ref()
-                .map(|v| (vec![v.payload_type], v.rtcp_mux))
+                .map(|v| (vec![v.payload_type], v.rtcp_mux, v.ice.is_some()))
         } else {
             None
         };
         match keep {
-            Some((keep, rtcp_mux)) => {
+            Some((keep, rtcp_mux, has_ice)) => {
+                if !has_ice {
+                    ice::remove(media, rtcp_mux);
+                } else if rtcp_mux {
+                    ice::remove_rtcp(media);
+                }
                 keep_payload_types(media, &keep);
                 // A session that is plain has no use for the key that was offered.
                 if agreed.audio.crypto.is_none() {

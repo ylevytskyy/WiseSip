@@ -209,9 +209,11 @@ export class AutomationRunner {
           const count = stats?.videoFramesDecoded ?? this.decoded.get(id) ?? 0;
           this.decoded.set(id, count);
           this.emit(AutomationLine.videoDecoded(count));
-          if (stats)
+          if (stats) {
+            this.emit(`MESSENGER audio stats rtp-sent=${stats.audioRtpSent} rtp-received=${stats.audioRtpReceived}`);
             this.emit(`MESSENGER video stats rtp-sent=${stats.videoRtpSent} rtp-received=${stats.videoRtpReceived} `
               + `encoded=${stats.videoFramesEncoded} core-decoded=${stats.videoFramesDecoded}`);
+          }
         },
         () => undefined,
       ).finally(() => {

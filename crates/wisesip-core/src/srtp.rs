@@ -4,6 +4,7 @@
 //! (`wisesip-srtp-rustcrypto`, ADR 0011). Nothing here prints key material.
 
 use crate::dtls::{DtlsHandshake, DtlsKeys, DtlsProvider, DtlsRole};
+use crate::path::Reach;
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -402,18 +403,21 @@ impl Protection {
     fn rekey(&mut self, new: &AgreedKeys, moved: bool, remote: SocketAddr) {
         match new {
             AgreedKeys::Sdes(new) => self.rekey_sdes(new, moved),
-            AgreedKeys::Dtls(new) => self.associate(new, remote),
+            AgreedKeys::Dtls(new) => self.associate(new, moved, remote),
         }
     }
 
     /// Have a handshake with `peer`, unless there was or is one: the same certificate, role and
     /// address are the same association (RFC 5763 section 6.6). A far end on hold may name no
-    /// address; it has not moved.
-    fn associate(&mut self, peer: &DtlsPeer, remote: SocketAddr) {
-        if let State::Dtls(path) = &self.state
+    /// address; it has not moved. With ICE it never has: `moved` is false, whatever `remote` is.
+    fn associate(&mut self, peer: &DtlsPeer, moved: bool, remote: SocketAddr) {
+        if let State::Dtls(path) = &mut self.state
             && path.peer == *peer
-            && (path.remote == remote || remote.ip().is_unspecified())
+            && (!moved || path.remote == remote || remote.ip().is_unspecified())
         {
+            if !remote.ip().is_unspecified() {
+                path.remote = remote;
+            }
             return;
         }
         let role = match peer.active {
@@ -487,19 +491,38 @@ impl Protection {
 
     /// Go on with the handshake, with a datagram and where it came from, or without one: to be
     /// called every 20 ms or so, once what waits in the socket has been read. Returns what to send
-    /// now, and where to.
+    /// now, and where to. With ICE only what comes from the far end that it knows may be given to
+    /// this, and nothing begins before it has found the way: `reach` has it. When ICE gives up,
+    /// so does this.
     pub(crate) fn handshake(
         &mut self,
         arrived: Option<(&[u8], SocketAddr)>,
+        reach: Reach,
         now: Instant,
     ) -> Vec<(Vec<u8>, SocketAddr)> {
         let (State::Dtls(path), Some(srtp)) = (&mut self.state, &self.srtp) else {
             return Vec::new();
         };
         let datagram = match arrived {
-            Some((datagram, from)) if from == path.remote => Some(datagram),
+            Some((datagram, from)) if reach.ice || from == path.remote => Some(datagram),
             Some(_) => return Vec::new(),
             None => None,
+        };
+        let Some(to) = reach.to else {
+            // The far end may have its way before we have ours.
+            if let Some(datagram) = datagram {
+                path.kept = Some(datagram.to_vec());
+            }
+            path.looked = now;
+            if path.sessions.is_none() {
+                path.deadline = now + HANDSHAKE_LIMIT;
+                if reach.given_up {
+                    tracing::warn!("no SRTP keys: no way to the far end for the handshake");
+                    self.state = State::Blocked;
+                    self.failed = true;
+                }
+            }
+            return Vec::new();
         };
         // A far end that begins anew on being held may be deaf until it is resumed: Asterisk has no
         // address for its answers till then, and says them again only after ever longer waits. So
@@ -512,9 +535,12 @@ impl Protection {
         }
         let kept = path.kept.take();
         let datagram = datagram.or(kept.as_deref());
-        let remote = path.remote;
+        let remote = if reach.ice { to } else { path.remote };
         let to_remote = |out: Vec<Vec<u8>>| out.into_iter().map(|d| (d, remote)).collect();
+        // With ICE the association lives on, in Asterisk too. It may be silent because the phone at its
+        // other side is, and at a hello that it does not expect it restarts the stream to that one.
         if arrived.is_none()
+            && !reach.ice
             && let Some(dtls) = &srtp.dtls
         {
             path.look_for_loss(dtls.as_ref(), now);
@@ -817,6 +843,16 @@ mod tests {
         fn may_begin_anew(&mut self) {}
     }
 
+    /// Without ICE the address in the description is the way.
+    const HERE: Reach = Reach {
+        to: Some(SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            5000,
+        )),
+        ice: false,
+        given_up: false,
+    };
+
     /// A stream just after a re-INVITE that has the far end send, with or without its first keys.
     fn reinvited(has_keys: bool) -> Protection {
         let agreed = AgreedKeys::Dtls(DtlsPeer {
@@ -830,7 +866,7 @@ mod tests {
         };
         let mut protection = Protection::new(Some(&agreed), Some(&srtp), remote);
         if has_keys {
-            protection.handshake(Some((&[22], remote)), Instant::now());
+            protection.handshake(Some((&[22], remote)), HERE, Instant::now());
         }
         assert_eq!(protection.is_ready(), has_keys);
         let keys = StreamKeys {
@@ -851,9 +887,36 @@ mod tests {
         let begin = Instant::now();
         for second in 1..5 {
             let late = begin + Duration::from_secs(1) * second;
-            assert_eq!(protection.handshake(None, late), [], "second {second}");
+            assert_eq!(
+                protection.handshake(None, HERE, late),
+                [],
+                "second {second}"
+            );
             assert!(protection.open_rtp(&[0x80; 172]).is_some());
         }
+    }
+
+    /// The time for the handshake begins when there is a way for it. It is over when it is clear that
+    /// there will be none.
+    #[test]
+    fn without_a_way_the_handshake_has_no_limit_until_ice_gives_up() {
+        let mut protection = reinvited(false);
+        let begin = Instant::now();
+        let at = |seconds| begin + Duration::from_secs(seconds);
+        let mut reach = Reach {
+            to: None,
+            ice: true,
+            given_up: false,
+        };
+        for second in 1..=30 {
+            assert_eq!(protection.handshake(None, reach, at(second)), []);
+        }
+        // A way that is found this late still has the whole time.
+        assert_ne!(protection.handshake(None, HERE, at(31)), []);
+        assert!(!protection.has_failed());
+        reach.given_up = true;
+        assert_eq!(protection.handshake(None, reach, at(32)), []);
+        assert!(protection.has_failed());
     }
 
     /// A far end cannot send before there are keys, however long the handshake takes.
@@ -864,12 +927,15 @@ mod tests {
         let begin = Instant::now();
         let at = |ms| begin + Duration::from_millis(ms);
         for look in 1..=10 {
-            let hello = protection.handshake(None, at(20 * look));
+            let hello = protection.handshake(None, HERE, at(20 * look));
             assert_eq!(hello, [(vec![22], remote)]);
         }
-        assert_eq!(protection.handshake(Some((&[22], remote)), at(205)), []);
+        assert_eq!(
+            protection.handshake(Some((&[22], remote)), HERE, at(205)),
+            []
+        );
         assert!(protection.is_ready());
-        assert_eq!(protection.handshake(None, at(220)), []);
+        assert_eq!(protection.handshake(None, HERE, at(220)), []);
     }
 
     /// The far end may lose the association only when it has our answer to its re-INVITE.
@@ -890,7 +956,7 @@ mod tests {
         let look_from = |protection: &mut Protection, begin: Instant, looks: u32| {
             let times = (1..=looks).map(|n| begin + Duration::from_millis(20) * n);
             times
-                .take_while(|now| protection.handshake(None, *now).is_empty())
+                .take_while(|now| protection.handshake(None, HERE, *now).is_empty())
                 .count()
         };
         let begin = Instant::now();
@@ -913,10 +979,16 @@ mod tests {
         let begin = Instant::now();
         let at = |ms| begin + Duration::from_millis(ms);
         for look in 1..=3 {
-            assert_eq!(protection.handshake(None, at(20 * look)), []);
+            assert_eq!(protection.handshake(None, HERE, at(20 * look)), []);
         }
-        assert_eq!(protection.handshake(Some((&[22], remote)), at(80)), []);
-        assert_eq!(protection.handshake(None, at(80)), [(vec![22], remote)]);
+        assert_eq!(
+            protection.handshake(Some((&[22], remote)), HERE, at(80)),
+            []
+        );
+        assert_eq!(
+            protection.handshake(None, HERE, at(80)),
+            [(vec![22], remote)]
+        );
     }
 
     /// A far end that is silent while we listen has lost the association, though we stood still
@@ -938,13 +1010,25 @@ mod tests {
             }
             let begin = Instant::now();
             let times = (0..20).map(|n| begin + Duration::from_millis(first + n * step));
-            let quiet = times.take_while(|now| protection.handshake(None, *now).is_empty());
+            let quiet = times.take_while(|now| protection.handshake(None, HERE, *now).is_empty());
             assert_eq!(
                 quiet.count(),
                 looks,
                 "{patience:?}: {first} ms, then every {step} ms"
             );
         }
+    }
+
+    /// With ICE the association lives on, in Asterisk too: the far end may be silent because the one
+    /// that it is in a call with changes its network, and our hello would disturb it.
+    #[test]
+    fn with_ice_silence_begins_no_handshake() {
+        let reach = Reach { ice: true, ..HERE };
+        let mut protection = reinvited(true);
+        let begin = Instant::now();
+        let times = (1..=250).map(|n| begin + Duration::from_millis(20) * n);
+        let quiet = times.take_while(|now| protection.handshake(None, reach, *now).is_empty());
+        assert_eq!(quiet.count(), 250);
     }
 
     #[test]

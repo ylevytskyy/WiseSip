@@ -7,14 +7,18 @@ use crate::client::{
 use crate::control::{CallCommand, Control, LiveMedia, gate_of, snapshot};
 use crate::driver::{Incoming, OurBye, Queue, SentInvite, TxError};
 use crate::gate::Ends;
+use crate::gather::together;
 use crate::hold::{Change, Own, Reoffers, Step, acknowledge};
+use crate::ice::{Ice, IcePair, IceStream, name, name_video};
+use crate::line::Patience;
 use crate::live::VideoIo;
 use crate::media::{
-    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, KeysFailed,
-    MediaHandle, SilenceGuard,
+    AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, IceNews, IceWatch,
+    KeysFailed, MediaHandle, SilenceGuard,
 };
+use crate::moving::Moves;
 use crate::state::CallId;
-use crate::video::{VideoHandle, VideoOptions, VideoReport};
+use crate::video::{VideoHandle, VideoOptions, VideoReport, VideoSession};
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -22,6 +26,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use wisesip_audio::stream::StreamStats;
+use wisesip_ice::Role;
 use wisesip_sdp::{
     AudioFormat, CallNegotiated, LocalAudio, LocalKey, NegotiateError, SessionDescription,
     accept_call_answer, agreed_offer, audio_offer, call_offer,
@@ -130,11 +135,31 @@ pub enum CallProgress {
     HoldFailed {
         status: u16,
     },
+    /// ICE has found the way that the audio takes from now on.
+    IceConnected(IcePair),
+    /// The far end of this stream has not answered ICE for 15 s. What we send may be lost, and we
+    /// stop after 30 s; the call ends when no stream has had a way for the media timeout.
+    IceInterrupted(IceStream),
+    /// ICE has looked for a way for this stream for 15 s in vain. It goes on for some time.
+    IceFailed(IceStream),
+    /// There is a way for this stream again, or after all.
+    IceRestored(IceStream),
     /// A session refresh of ours (RFC 4028) ended the call: the far end answered `status` (481,
     /// or 408 for no answer) and the call is hung up.
     RefreshFailed {
         status: u16,
     },
+}
+
+impl From<IceNews> for CallProgress {
+    fn from(news: IceNews) -> CallProgress {
+        match news {
+            IceNews::Connected(pair) => CallProgress::IceConnected(pair),
+            IceNews::Interrupted(stream) => CallProgress::IceInterrupted(stream),
+            IceNews::Failed(stream) => CallProgress::IceFailed(stream),
+            IceNews::Restored(stream) => CallProgress::IceRestored(stream),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +308,9 @@ pub enum CallError {
     InvalidCall(String),
     /// The audio source or sink cannot be used; nothing was sent.
     Audio(AudioSetupError),
+    /// The media may only go through relays ([`Ice::RelayOnly`]), and there is not one for each
+    /// stream; nothing was sent.
+    Relay(&'static str),
 }
 
 impl fmt::Display for CallError {
@@ -297,6 +325,7 @@ impl fmt::Display for CallError {
             CallError::Media(e) => write!(f, "media: {e}"),
             CallError::InvalidCall(why) => write!(f, "invalid call: {why}"),
             CallError::Audio(e) => write!(f, "{e}"),
+            CallError::Relay(why) => write!(f, "relay only: {why}"),
         }
     }
 }
@@ -462,32 +491,6 @@ impl Client {
         resolve(host, port, self.driver.local_addr()).await
     }
 
-    /// [`look_up`](Self::look_up), unless the call is ended first: a hang-up, a stop and a lost
-    /// registration are read at once, and win when they are there with the answer of the lookup.
-    /// The call is then ended as a hang-up before any answer ends it.
-    async fn look_up_unless_ended(
-        &self,
-        host: &str,
-        port: u16,
-        control: &mut Control<'_>,
-    ) -> Result<SocketAddr, CallError> {
-        let lookup = self.look_up(host, port);
-        tokio::pin!(lookup);
-        loop {
-            tokio::select! {
-                biased;
-                command = control.next() => {
-                    if matches!(command, CallCommand::HangUp | CallCommand::Stop) {
-                        control.stop |= matches!(command, CallCommand::Stop);
-                        return Err(CallError::Cancelled);
-                    }
-                    // Nothing else can be asked of a call that is not up yet.
-                }
-                found = &mut lookup => return found.map_err(CallError::Transport),
-            }
-        }
-    }
-
     /// The call itself, once registered.
     #[allow(clippy::too_many_arguments)]
     async fn call_registered(
@@ -504,27 +507,60 @@ impl Client {
         let (host, port) = account.server();
         // It may take long, and the phone dials by now: requests are answered meanwhile, and a
         // hang-up, a stop or a lost registration ends the call, with nothing sent.
-        let mut queue = control.queue.take();
-        let lookup = self.look_up_unless_ended(&host, port, control);
-        let proxy = refusing(queue.as_deref_mut(), lookup).await;
-        control.queue = queue;
-        let proxy = proxy?;
+        let proxy = unless_ended(control, self.look_up(&host, port)).await?;
+        let proxy = proxy.map_err(CallError::Transport)?;
         let contact = self.driver.contact_addr(proxy);
-        let (media, crypto) = self.bind_audio().await.map_err(CallError::Transport)?;
-        let (video_session, local_video) = self
-            .bind_video(&video)
+        let relay_only = self.ice == Ice::RelayOnly;
+        let bound = self.bind_audio(contact.ip()).await;
+        let (media, crypto) = bound.map_err(CallError::Transport)?;
+        let (mut video_session, mut local_video) = self
+            .bind_video(&video, contact.ip())
             .await
             .map_err(CallError::Transport)?
             .unzip();
-        let cname = format!("{}@{}", account.user, contact.ip());
         let ids = Ids::new();
-        let local = LocalAudio {
+        let ice = self
+            .describe_ice(&media, contact.ip())
+            .map_err(CallError::Transport)?;
+        if let Some((session, local)) = video_session.as_ref().zip(local_video.as_mut()) {
+            local.ice = self
+                .describe_ice(session.sockets(), contact.ip())
+                .map_err(CallError::Transport)?;
+        }
+        let of_video = video_session.as_ref().map(VideoSession::sockets);
+        let gathering = together(
+            self.gather(&media, Patience::AUDIO, None),
+            of_video.and_then(|sockets| self.gather(sockets, Patience::VIDEO, None)),
+        );
+        let mut local = LocalAudio {
             address: contact.ip(),
             port: media.local_port(),
             session_id: session_id(&ids),
             formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
             crypto,
+            ice,
         };
+        let mut media = media;
+        if let Some(gathering) = gathering {
+            let found = unless_ended(control, gathering).await?;
+            let no_relay = CallError::Relay("there is no relay");
+            if let Some(found) = found.audio {
+                if !name(&mut local, &found, self.ice) {
+                    return Err(no_relay);
+                }
+                media = media.keeping(found.keeper, relay_only);
+            }
+            if let Some((found, local)) = found.video.zip(local_video.as_mut()) {
+                if !name_video(local, &found, self.ice) {
+                    return Err(no_relay);
+                }
+                video_session = video_session.map(|v| v.keeping(found.keeper, relay_only));
+            }
+        }
+        let cname = format!("{}@{}", account.user, local.address);
+        let media = media.with_ice(local.ice.clone(), Role::Controlling);
+        let video_ice = local_video.as_ref().and_then(|local| local.ice.clone());
+        let video_session = video_session.map(|v| v.with_ice(video_ice, Role::Controlling));
         let describe = |local: &LocalAudio| match &local_video {
             Some(local_video) => call_offer(local, local_video),
             None => audio_offer(local),
@@ -654,10 +690,17 @@ impl Client {
         // Digits wait for their time, counted from the answer.
         let mut dtmf_due = (!options.dtmf.is_empty())
             .then(|| tokio::time::Instant::from_std(answered_at + options.dtmf_at));
+        let mut ice = IceWatch::new(&media, video_handle.as_ref());
+        let mut proxy = proxy;
+        let mut moves = Moves::new(&self.driver);
         let ended = loop {
             // Counted at the sockets of every stream; not while the far end holds the call.
             let silent_at = silence
-                .deadline(last_heard(&media, video_handle.as_ref()), reoffers.held())
+                .deadline(
+                    last_heard(&media, video_handle.as_ref()),
+                    reoffers.held(),
+                    ice.stuck(reoffers.held()),
+                )
                 .map(tokio::time::Instant::from_std);
             let wake = reoffers
                 .wake(call.next_timeout(), &mut call, Instant::now())
@@ -688,13 +731,15 @@ impl Client {
                     if let Some(ok) = call.poll_retransmit(now) {
                         self.driver.send_stateless(SipMessage::Response(ok), proxy);
                     }
-                    reoffers.refresh(&mut call, &self.driver, proxy, now);
+                    let video = video_handle.as_ref();
+                    reoffers.refresh(&mut call, &self.driver, proxy, now, &media, video);
                 }
                 () = sleep_until(silent_at) => {
                     // The deadline was set before the latest packets: look again.
                     let heard = last_heard(&media, video_handle.as_ref());
                     let held = reoffers.held();
-                    if silence.deadline(heard, held).is_some_and(|at| at <= Instant::now()) {
+                    let deadline = silence.deadline(heard, held, ice.stuck(held));
+                    if deadline.is_some_and(|at| at <= Instant::now()) {
                         media.end_sending();
                         break Ok(self.hang_up_silent(&mut call, proxy).await);
                     }
@@ -703,6 +748,17 @@ impl Client {
                     media.end_sending();
                     let _ = self.hang_up_silent(&mut call, proxy).await;
                     break Ok(EndReason::NoMediaKeys);
+                }
+                news = moves.next() => {
+                    let video = video_handle.as_ref();
+                    self.move_call(
+                        news, &mut moves, &account.user, &mut call, &mut proxy, &mut reoffers, &media, video,
+                    );
+                }
+                news = ice.changed() => {
+                    for news in news {
+                        let _ = progress.send(news.into());
+                    }
                 }
                 () = sleep_until(dtmf_due) => {
                     dtmf_due = None;
@@ -1165,6 +1221,35 @@ pub(crate) fn last_heard(media: &MediaHandle, video: Option<&VideoHandle>) -> Op
         .into_iter()
         .flatten()
         .max()
+}
+
+/// Do `work` before a call of ours has its INVITE, unless the call is ended first: a hang-up, a
+/// stop and a lost registration are read at once, and win when they are there with the output.
+/// The call is then ended as a hang-up before any answer ends it. Requests are answered meanwhile.
+async fn unless_ended<T>(
+    control: &mut Control<'_>,
+    work: impl Future<Output = T>,
+) -> Result<T, CallError> {
+    let mut queue = control.queue.take();
+    let watched = async {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                command = control.next() => {
+                    if matches!(command, CallCommand::HangUp | CallCommand::Stop) {
+                        control.stop |= matches!(command, CallCommand::Stop);
+                        return Err(CallError::Cancelled);
+                    }
+                    // Nothing else can be asked of a call that is not up yet.
+                }
+                output = &mut work => return Ok(output),
+            }
+        }
+    };
+    let output = refusing(queue.as_deref_mut(), watched).await;
+    control.queue = queue;
+    output
 }
 
 /// Run `work`, before a call of ours has its INVITE: what is in `queue`, and what comes, is

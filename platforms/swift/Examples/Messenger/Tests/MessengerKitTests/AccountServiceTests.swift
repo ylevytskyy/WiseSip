@@ -41,6 +41,17 @@ import WiseSip
         #expect(r.fake.added.map(\.account.keyExchange) == [.sdes, .dtls])
     }
 
+    @Test func anAccountStartsWithTheICEOfTheRun() async throws {
+        let r = try rig()
+        try await r.service.save(AccountService.newProfile(user: "1211", domain: "127.0.0.1"), password: "pw")
+        let turn = Phone.ICEServer(.turnUDP, host: "192.0.2.7", user: "anna", password: "turn-word")
+        r.service.ice = .relayOnly
+        r.service.iceServers = [turn]
+        try await r.service.save(AccountService.newProfile(user: "1212", domain: "127.0.0.1"), password: "pw")
+        #expect(r.fake.added.map(\.account.ice) == [.off, .relayOnly])
+        #expect(r.fake.added.map(\.account.iceServers) == [[], [turn]])
+    }
+
     // 1
     @Test func aNewProfileDefaultsToTLSOn5061WithRegistersOnAndItsPasswordGoesToTheSecretStoreOnly() async throws {
         let r = try rig()

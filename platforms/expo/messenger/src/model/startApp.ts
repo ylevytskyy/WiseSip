@@ -1,9 +1,11 @@
 // How the app starts: the model over the platform's phone; then, when the launch options ask for automation, the
 // automation runner drives the start (Swift `MessengerApp`: the runner's `run`, which restores the saved accounts, adds the
 // launch account, seeds and takes the script), else the saved accounts start (`restoreAtLaunch`).
+import type { IceServer } from 'wisesip-expo/src/types';
+
 import { type AckSource, type AutomationRunnerOptions, AutomationRunner, type Clock } from '../automation/runner';
 import type { AppearanceStore } from '../kit/accountForm';
-import type { LaunchOptions } from '../kit/launchOptions';
+import type { LaunchAccount, LaunchOptions } from '../kit/launchOptions';
 import type { ChatStore } from '../kit/models';
 import type { ScreenRoute } from '../kit/screenRoute';
 import type { Secrets } from '../kit/secrets';
@@ -46,6 +48,8 @@ export function hasAutomation(launch: LaunchOptions): boolean {
   return launch.script.length > 0 || launch.seed || launch.account !== undefined || launch.shotsDir !== undefined;
 }
 
+const turnServer = ({ host, port, user, password }: LaunchAccount): IceServer => ({ kind: 'turnUdp', host, port, user, password });
+
 export async function startApp(options: StartOptions): Promise<Started> {
   const { launch } = options;
   const model = await AppModel.create({
@@ -60,9 +64,12 @@ export async function startApp(options: StartOptions): Promise<Started> {
     appearanceStore: options.appearanceStore,
     appearance: launch.appearance,
   });
-  // Before any account starts, and with no automation too: a launch that asks for encryption must not start a plain account.
+  // Before any account starts, and with no automation too: a launch that asks for encryption or ICE must not start an account without.
   model.accounts.mediaEncryption = launch.mediaEncryption;
   model.accounts.keyExchange = launch.keyExchange;
+  model.accounts.ice = launch.ice;
+  if (launch.turn) model.accounts.iceServers = [turnServer(launch.turn)];
+  if (launch.turnLater) model.accounts.laterIceServers = [turnServer(launch.turnLater)];
   if (!hasAutomation(launch)) {
     await model.accounts.restoreAtLaunch();
     return { model, runner: null, done: Promise.resolve() };

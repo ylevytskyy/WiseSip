@@ -5,6 +5,7 @@ use crate::client::{Account, Client, RegisterError, RegistrationHandle};
 use crate::control::{CallCommand, CallSnapshot, LiveMedia};
 use crate::driver::Queue;
 use crate::gate::Ends;
+use crate::gather::IceServers;
 use crate::listen::{ControlProgress, ListenError, ListenExit, ListenOptions, ListenProgress};
 use crate::live::{AudioFeed, AudioTap, VideoFeed, VideoIo, VideoTap};
 use crate::media::{AudioSinkSpec, AudioSource, AudioSourceSpec};
@@ -24,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinHandle},
 };
 use wisesip_sip::{
@@ -162,6 +163,8 @@ struct Shared {
     sending: VideoFeed,
     /// The ends that have begun: the phone's own, and those of its calls.
     ends: Ends,
+    /// Counts the networks that the app has told of; `None` when the phone does not follow it there.
+    networks: Option<watch::Sender<u64>>,
     /// What a Bridge asked for last (test observation).
     #[cfg(test)]
     followed: Mutex<Option<bool>>,
@@ -559,6 +562,29 @@ impl PhoneHandle {
         self.messages.message_types.clone()
     }
 
+    /// Use `servers`, and no other, for the calls that begin from now on: see
+    /// [`Client::set_ice_servers`].
+    pub fn set_ice_servers(&self, servers: IceServers) -> Result<(), CommandError> {
+        let out = locked(&self.messages.inner);
+        let client = out.client.as_ref().ok_or(CommandError::Stopped)?;
+        client.set_ice_servers(servers);
+        Ok(())
+    }
+
+    /// The device is on another network now: go on from there. The phone connects anew, registers
+    /// again, which it tells as another [`PhoneEvent::Registered`], and takes a running call along.
+    /// Several in a row are one move, to the last network. `WrongState` when the phone was not made
+    /// to follow the device: see [`Client::with_network_changes`].
+    pub fn network_changed(&self) -> Result<(), CommandError> {
+        if locked(&self.messages.inner).client.is_none() {
+            return Err(CommandError::Stopped);
+        }
+        let signals = self.shared.networks.as_ref();
+        let signals = signals.ok_or(CommandError::WrongState)?;
+        signals.send_modify(|networks| *networks += 1);
+        Ok(())
+    }
+
     /// End any call, unregister and stop; the phone's last event is [`PhoneEvent::Stopped`].
     pub fn stop(&self) {
         self.guard.stop();
@@ -584,6 +610,7 @@ impl Phone {
             next_id: Arc::new(AtomicU64::new(1)),
             sending: VideoFeed::new(),
             ends: Ends::default(),
+            networks: client.follow.as_ref().map(|_| watch::Sender::new(0)),
             #[cfg(test)]
             followed: Mutex::new(None),
             #[cfg(test)]
@@ -637,6 +664,10 @@ async fn run(
     commands_tx: mpsc::UnboundedSender<CallCommand>,
     events: Emitter,
 ) {
+    if client.follow.is_some() {
+        // From the start: a connection may be lost as soon as the registrar has answered.
+        client.driver.wait_for_another();
+    }
     // All the loops read from it, from before the REGISTER goes out: a request that comes while
     // one ends, or before the phone listens, is the next one's. A call that comes while the
     // phone registers is kept (and the rest answered) until it is registered.
@@ -704,6 +735,7 @@ async fn run(
     events.emit(PhoneEvent::Registered {
         expires: registration.expires(),
     });
+    let following = follow_on(&client, &config.account, &mut registration, &events);
     #[cfg(test)]
     if let Some(gate) = &client.listen_gate {
         gate.wait().await;
@@ -865,6 +897,8 @@ async fn run(
             }
         }
     }
+    // It goes nowhere any more.
+    drop(following);
     reporter.stop_pictures();
     // The messages in flight fail now, before anything of the phone's end is told.
     events.messages.close();
@@ -883,6 +917,46 @@ async fn run(
     // The last sweep and `Stopped` go under one lock: a dial that came in meanwhile is ended
     // here, and the next one is refused.
     reporter.finish(exit_of_phone);
+}
+
+/// Tasks that end when this is dropped.
+struct Tasks([AbortHandle; 2]);
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        self.0.iter().for_each(AbortHandle::abort);
+    }
+}
+
+/// Have the phone, if it is made for that, go on from every network that the app tells it of.
+fn follow_on(
+    client: &Client,
+    account: &Account,
+    registration: &mut RegistrationHandle,
+    events: &Emitter,
+) -> Option<Tasks> {
+    let follow = client.follow.clone()?;
+    let signals = events.shared.networks.as_ref()?;
+    let mut again = registration.registered_again()?;
+    // What was told while the phone registered counts too: it may have done so from the old one.
+    let mut signals = signals.subscribe();
+    if *signals.borrow() > 0 {
+        signals.mark_changed();
+    }
+    let driver = client.driver.clone();
+    let moves = tokio::spawn(crate::follow::follow(
+        driver,
+        account.clone(),
+        follow,
+        signals,
+    ));
+    let events = events.clone();
+    let tells = tokio::spawn(async move {
+        while let Some(expires) = again.recv().await {
+            events.emit(PhoneEvent::Registered { expires });
+        }
+    });
+    Some(Tasks([moves.abort_handle(), tells.abort_handle()]))
 }
 
 async fn unregister(registration: RegistrationHandle) {
@@ -915,7 +989,9 @@ fn failure(error: &CallError) -> (CallEnd, Option<u16>, String) {
         CallError::Transport(_) | CallError::Register(_) => {
             (CallEnd::Network, None, error.to_string())
         }
-        CallError::Media(_) | CallError::Audio(_) => (CallEnd::Media, None, error.to_string()),
+        CallError::Media(_) | CallError::Audio(_) | CallError::Relay(_) => {
+            (CallEnd::Media, None, error.to_string())
+        }
         CallError::InvalidCall(_) => (CallEnd::InvalidTarget, None, error.to_string()),
         CallError::Cancelled => (CallEnd::Cancelled, None, error.to_string()),
         CallError::HungUp => (CallEnd::RemoteHangup, None, error.to_string()),
@@ -1213,8 +1289,19 @@ impl Reporter {
                     status: (status != NO_STATUS).then_some(status),
                 })
             }
+            CallProgress::IceInterrupted(stream) => {
+                self.about_current(|call| PhoneEvent::IceInterrupted { call, stream });
+            }
+            CallProgress::IceFailed(stream) => {
+                self.about_current(|call| PhoneEvent::IceFailed { call, stream });
+            }
+            CallProgress::IceRestored(stream) => {
+                self.about_current(|call| PhoneEvent::IceRestored { call, stream });
+            }
             // The result of the call says the rest.
-            CallProgress::Registered { .. } | CallProgress::RefreshFailed { .. } => {}
+            CallProgress::Registered { .. }
+            | CallProgress::IceConnected(_)
+            | CallProgress::RefreshFailed { .. } => {}
         }
     }
 
@@ -1274,13 +1361,22 @@ impl Reporter {
                     self.answered_ended(report);
                 }
                 // A call that we refused is over: with 488 when no answer could be built for
-                // it, else because a person declined it.
+                // it, with 480 when it needed a relay, else because a person declined it.
                 ListenProgress::Rejected { status: 488, .. } => {
                     self.stop_pictures();
                     self.ended(
                         CallEnd::Media,
                         Some(488),
                         "no answer could be built for the offer".to_string(),
+                        None,
+                    );
+                }
+                ListenProgress::Rejected { status: 480, .. } => {
+                    self.stop_pictures();
+                    self.ended(
+                        CallEnd::Media,
+                        Some(480),
+                        "relay only: there is no relay".to_string(),
                         None,
                     );
                 }
@@ -1293,9 +1389,19 @@ impl Reporter {
                         None,
                     );
                 }
+                ListenProgress::IceInterrupted(stream) => {
+                    self.about_current(|call| PhoneEvent::IceInterrupted { call, stream });
+                }
+                ListenProgress::IceFailed(stream) => {
+                    self.about_current(|call| PhoneEvent::IceFailed { call, stream });
+                }
+                ListenProgress::IceRestored(stream) => {
+                    self.about_current(|call| PhoneEvent::IceRestored { call, stream });
+                }
                 // `Listening` comes each time the loop is entered.
                 ListenProgress::Registered { .. }
                 | ListenProgress::Listening
+                | ListenProgress::IceConnected(_)
                 | ListenProgress::Incoming { .. }
                 | ListenProgress::RefreshFailed { .. } => {}
             },

@@ -48,13 +48,21 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
         public var port: UInt16
         public var transport: Transport
         public var outboundProxy: String?
-        /// `.tls` only: the path of a PEM file with the certificate(s) of a CA to trust besides the system's roots (a
-        /// private CA). nil: the system's roots alone. A file that cannot be read fails the registration.
+        /// The path of a PEM file with the certificate(s) of the CAs to trust, for `.tls` and for a `.turnTLS` server. On
+        /// iOS the Core does not find the system's roots, so there it trusts this file alone, and with nil no server, not
+        /// even one with a public certificate. On macOS the system's roots count too. A file that cannot be read fails the
+        /// registration of a phone that needs it.
         public var caFile: String?
         /// Whether calls carry encrypted media (SRTP). Anything but `.off` needs `.tls`: without it the registration fails.
         public var mediaEncryption: MediaEncryption
         /// How the media keys are agreed; it counts only when `mediaEncryption` is not `.off`.
         public var keyExchange: KeyExchange
+        /// Whether calls look for a way through routers (ICE). It works over every transport and with every encryption.
+        public var ice: ICE
+        /// The STUN and TURN servers the phone asks when a call begins; no effect with `.off`. At most one is a `.stun`. Of the
+        /// TURN servers the first that gives a relay has the call; those over UDP are asked first. `Phone.setICEServers`
+        /// replaces them while the phone runs.
+        public var iceServers: [ICEServer]
 
         /// `port`: nil takes the default of the transport, 5061 for `.tls` and 5060 for `.udp` and `.tcp`; the stored `port` is
         /// always a number. A port you give is kept as it is, 0 and (for `.tls`) 5060 included: 0 asks the Core for its own
@@ -62,7 +70,7 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
         public init(
             user: String, password: String, domain: String, port: UInt16? = nil, transport: Transport = .udp,
             outboundProxy: String? = nil, caFile: String? = nil, mediaEncryption: MediaEncryption = .off,
-            keyExchange: KeyExchange = .sdes
+            keyExchange: KeyExchange = .sdes, ice: ICE = .off, iceServers: [ICEServer] = []
         ) {
             self.user = user
             self.password = password
@@ -73,9 +81,11 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             self.caFile = caFile
             self.mediaEncryption = mediaEncryption
             self.keyExchange = keyExchange
+            self.ice = ice
+            self.iceServers = iceServers
         }
 
-        /// An account saved before the encryption settings existed has none of them: it is `.off`.
+        /// An account saved before the settings of encryption or ICE existed has none of them: they are `.off`.
         public init(from decoder: any Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             user = try values.decode(String.self, forKey: .user)
@@ -87,6 +97,8 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             caFile = try values.decodeIfPresent(String.self, forKey: .caFile)
             mediaEncryption = try values.decodeIfPresent(MediaEncryption.self, forKey: .mediaEncryption) ?? .off
             keyExchange = try values.decodeIfPresent(KeyExchange.self, forKey: .keyExchange) ?? .sdes
+            ice = try values.decodeIfPresent(ICE.self, forKey: .ice) ?? .off
+            iceServers = try values.decodeIfPresent([ICEServer].self, forKey: .iceServers) ?? []
         }
     }
 
@@ -106,9 +118,52 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
     public enum KeyExchange: String, Sendable, Codable, Equatable, CaseIterable {
         /// In the call's signalling (RFC 4568): the servers it passes can read them.
         case sdes
-        /// By a DTLS handshake between the two ends of the media (RFC 5764). This SDK has no ICE, so a server that sends its
-        /// handshake only to the address in the call description (Asterisk) does not reach a phone behind NAT.
+        /// By a DTLS handshake between the two ends of the media (RFC 5764). A server that sends its handshake only to the
+        /// address in the call description (Asterisk) reaches a phone behind NAT only with `Account.ice`.
         case dtls
+    }
+
+    /// Whether calls look for a way through routers (ICE, RFC 8445).
+    public enum ICE: String, Sendable, Codable, Equatable, CaseIterable {
+        /// Media goes to the address in the far end's call description.
+        case off
+        /// The best way that works: direct, through routers, else by a TURN server. A far end without ICE is called as with
+        /// `.off`, but with the public address that a server told, if any.
+        case on
+        /// By a TURN server only: the call description and the media show the far end no address of the phone (SIP's own
+        /// headers still have it). Without a relay there is no call: it ends with `.media`.
+        case relayOnly
+    }
+
+    /// A STUN or TURN server.
+    public struct ICEServer: Sendable, Codable, Equatable {
+        public enum Kind: String, Sendable, Codable, Equatable, CaseIterable {
+            /// Tells the phone its public address, over UDP.
+            case stun
+            /// Relays media; reached over UDP. Without a `.stun` it tells the public address too.
+            case turnUDP
+            /// Relays media; reached over TCP, for networks that block UDP.
+            case turnTCP
+            /// Relays media; reached over TLS. The server's certificate is verified; on iOS that needs `Account.caFile`.
+            case turnTLS
+        }
+
+        public var kind: Kind
+        /// An address (IPv6 without brackets) or a name; no port, no "turn:".
+        public var host: String
+        /// 0: 3478, or 5349 for `.turnTLS`.
+        public var port: UInt16
+        /// TURN only, where both `user` and `password` are needed. No event, no error and no printed text has the password.
+        public var user: String
+        public var password: String
+
+        public init(_ kind: Kind, host: String, port: UInt16 = 0, user: String = "", password: String = "") {
+            self.kind = kind
+            self.host = host
+            self.port = port
+            self.user = user
+            self.password = password
+        }
     }
 
     public enum Registration: Sendable, Equatable {
@@ -191,6 +246,13 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             onCameraSwitch?()
         }
     }
+
+    /// Replaces the ICE servers, all of them (the passwords of TURN servers often expire). Calls that begin from now on ask
+    /// the new ones; a call that has begun keeps what it got from the old ones. An empty list leaves the phone without a
+    /// server. `account` stays as the phone was started, and so does what the app has saved of it. No effect with
+    /// `ICE.off`. Throws `.invalidArgument` for a host that is neither an address nor a name and for a TURN server without
+    /// a user or password, `.unsupported` for a second `.stun`, `.stopped` after `stop()`; an error changes nothing.
+    public func setICEServers(_ servers: [ICEServer]) throws(PhoneError) { try core.setICEServers(servers) }
 
     /// The session of the running camera, for `LocalPreviewView`; nil when no camera runs.
     package private(set) var cameraSession: AVCaptureSession?
@@ -516,7 +578,7 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             setRegistration(.stopped)
             messageOutcomes.close()
         case .call:
-            if let info = event.call { handle(info, change: event.change) }
+            if let info = event.call { handle(info, change: event.change, stream: event.stream) }
         case .messageSent:
             messageOutcomes.settle(
                 MessageID(rawValue: event.messageID),
@@ -589,12 +651,13 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             speaker: speaker, callPending: pending != nil)
     }
 
-    private func handle(_ info: CoreCallInfo, change: CoreCallChange?) {
+    private func handle(_ info: CoreCallInfo, change: CoreCallChange?, stream: CoreStream?) {
         defer { syncMedia() }
         if let call = calls.first(where: { $0.id == info.id }) {
             if info.state == .ended { onEnding?(call) }
             call.apply(info)
             if change == .holdFailed { call.holdFailed() }
+            if let change, let stream { call.pathChanged(change, of: stream) }
             if info.state == .ended {
                 router.remove(call: info.id)
                 calls.removeAll { $0.id == info.id }
@@ -624,7 +687,7 @@ extension Phone.Account: CustomStringConvertible, CustomDebugStringConvertible, 
     public var description: String {
         "Account(user: \(user), domain: \(domain), port: \(port), transport: \(transport), "
             + "outboundProxy: \(outboundProxy ?? "nil"), caFile: \(caFile ?? "nil"), "
-            + "mediaEncryption: \(mediaEncryption), keyExchange: \(keyExchange))"
+            + "mediaEncryption: \(mediaEncryption), keyExchange: \(keyExchange), ice: \(ice), iceServers: \(iceServers))"
     }
 
     public var debugDescription: String { description }
@@ -635,8 +698,19 @@ extension Phone.Account: CustomStringConvertible, CustomDebugStringConvertible, 
             children: [
                 "user": user, "domain": domain, "port": port, "transport": transport,
                 "outboundProxy": outboundProxy as Any, "caFile": caFile as Any,
-                "mediaEncryption": mediaEncryption, "keyExchange": keyExchange,
+                "mediaEncryption": mediaEncryption, "keyExchange": keyExchange, "ice": ice, "iceServers": iceServers,
             ],
             displayStyle: .struct)
+    }
+}
+
+/// The same for a server: its password is left out.
+extension Phone.ICEServer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ICEServer(kind: \(kind), host: \(host), port: \(port), user: \(user))" }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: ["kind": kind, "host": host, "port": port, "user": user], displayStyle: .struct)
     }
 }

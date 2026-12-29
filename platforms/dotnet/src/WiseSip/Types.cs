@@ -26,10 +26,67 @@ namespace WiseSip
         /// <summary>In the call's signalling (RFC 4568): the servers it passes can read them.</summary>
         Sdes = 0,
         /// <summary>
-        /// By a DTLS handshake between the two ends of the media (RFC 5764). This SDK has no ICE, so a server that sends its
+        /// By a DTLS handshake between the two ends of the media (RFC 5764). Without <see cref="Account.Ice"/>, a server that sends its
         /// side of the handshake only to the address in the call's description, as Asterisk does, does not reach a phone behind NAT.
         /// </summary>
         Dtls = 1,
+    }
+
+    /// <summary>How the media of a call finds its way through routers (ICE, RFC 8445), with the servers of <see cref="Account.IceServers"/>.</summary>
+    public enum Ice
+    {
+        /// <summary>Media goes to the address in the far end's call description.</summary>
+        Off = 0,
+        /// <summary>
+        /// The best way that works: direct, through routers, else by a TURN server. A far end without ICE is called as with
+        /// <see cref="Off"/>, but with the public address that a server told, if any.
+        /// </summary>
+        On = 1,
+        /// <summary>
+        /// By a TURN server only: the call description and the media show the far end no address of the phone (SIP's own headers still
+        /// have it). Without a relay there is no call: it ends with <see cref="CallEndKind.Media"/>.
+        /// </summary>
+        RelayOnly = 2,
+    }
+
+    /// <summary>What a server for ICE is and how it is reached.</summary>
+    public enum IceServerKind
+    {
+        /// <summary>Tells the phone its public address, over UDP.</summary>
+        Stun = 1,
+        /// <summary>Relays media; reached over UDP. Without a <see cref="Stun"/> it tells the public address too.</summary>
+        TurnUdp = 2,
+        /// <summary>Relays media; reached over TCP, for networks that block UDP.</summary>
+        TurnTcp = 3,
+        /// <summary>Relays media; reached over TLS. The server's certificate is verified (<see cref="Account.CaFile"/>).</summary>
+        TurnTls = 4,
+    }
+
+    /// <summary>
+    /// A STUN or TURN server. <see cref="Host"/> is an address or a name. <see cref="Port"/>: 0 takes the usual one, 5349 for
+    /// <see cref="IceServerKind.TurnTls"/> and 3478 for the others. A TURN server needs <see cref="User"/> and <see cref="Password"/>.
+    /// </summary>
+    public sealed record IceServer(IceServerKind Kind, string Host, int Port = 0, string User = "", string Password = "")
+    {
+        /// <summary>Never has the password.</summary>
+        public override string ToString() => $"IceServer {{ Kind = {Kind}, Host = {Host}, Port = {Port}, User = {User} }}";
+    }
+
+    /// <summary>What the Core knows of the way of a call's audio or video through the network.</summary>
+    public enum MediaPath
+    {
+        /// <summary>Nothing is known to be wrong: there is a way, it is still looked for, or the call goes without ICE.</summary>
+        Normal,
+        /// <summary>
+        /// The far end has not answered for 15 s: what is sent may be lost. After 30 s without an answer the phone stops sending the
+        /// stream for good; a call none of whose streams has a way then ends with <see cref="CallEndKind.MediaTimeout"/>.
+        /// </summary>
+        Interrupted,
+        /// <summary>
+        /// No way was found in 15 s. The phone looks for about 25 s more, but a call in which nothing is heard ends with
+        /// <see cref="CallEndKind.MediaTimeout"/> 30 s after the answer.
+        /// </summary>
+        Failed,
     }
 
     /// <summary>Who started a call.</summary>
@@ -125,7 +182,8 @@ namespace WiseSip
         /// <summary>Every property but the password: an app may log its accounts.</summary>
         public override string ToString() =>
             $"Account {{ User = {User}, Domain = {Domain}, Transport = {Transport}, OutboundProxy = {OutboundProxy}, Port = {Port}, "
-            + $"CaFile = {CaFile}, MediaEncryption = {MediaEncryption}, KeyExchange = {KeyExchange} }}";
+            + $"CaFile = {CaFile}, MediaEncryption = {MediaEncryption}, KeyExchange = {KeyExchange}, Ice = {Ice}, "
+            + $"IceServers = [{string.Join(", ", IceServers)}], FollowsNetworkChanges = {FollowsNetworkChanges} }}";
 
         // Properties, not parameters: an app built against the constructor above keeps working.
 
@@ -136,8 +194,9 @@ namespace WiseSip
         public int Port { get; init; } = Port != 0 ? Port : Transport == Transport.Tls ? 5061 : 5060;
 
         /// <summary>
-        /// <see cref="Transport.Tls"/> only: the path of a PEM file with the certificate(s) of a CA to trust besides the system's roots (a
-        /// private CA); null or empty: the system's roots alone. A file that cannot be read fails the registration.
+        /// For <see cref="Transport.Tls"/> and <see cref="IceServerKind.TurnTls"/>: the path of a PEM file with the certificate(s) of a CA to
+        /// trust besides the system's roots (a private CA); null or empty: the system's roots alone. A file that cannot be read fails the
+        /// registration of a phone that needs it.
         /// </summary>
         public string? CaFile { get; init; }
 
@@ -149,6 +208,31 @@ namespace WiseSip
 
         /// <summary>How the media keys are agreed; it counts only when the media is encrypted.</summary>
         public KeyExchange KeyExchange { get; init; } = KeyExchange.Sdes;
+
+        /// <summary>Whether calls use ICE. It works over every <see cref="Transport"/> and with every <see cref="MediaEncryption"/>.</summary>
+        public Ice Ice { get; init; } = Ice.Off;
+
+        /// <summary>
+        /// The servers for ICE: one <see cref="IceServerKind.Stun"/> at most and any number for TURN, one for each way to reach it. The list
+        /// must be right with <see cref="Ice.Off"/> too, but has no effect then. <see cref="Phone.SetIceServers"/> replaces it on a
+        /// running phone. Two lists with servers are equal only when they are the same object.
+        /// </summary>
+        public IReadOnlyList<IceServer> IceServers
+        {
+            get => _iceServers;
+            // One empty list for all: an account without servers equals itself after it was saved and read again. An account that
+            // an earlier version saved has none in its text, for which some JSON readers give null.
+            init => _iceServers = value is { Count: > 0 } ? value : Array.Empty<IceServer>();
+        }
+
+        private readonly IReadOnlyList<IceServer> _iceServers = Array.Empty<IceServer>();
+
+        /// <summary>
+        /// Whether the phone goes on when the device moves to another network. Without it a phone that loses its connection to the server
+        /// stops. With it the app calls <see cref="Phone.NetworkChanged"/> when there is another network, and a registered phone that
+        /// has lost its connection waits 30 s for that. The library does not watch the networks of the device itself.
+        /// </summary>
+        public bool FollowsNetworkChanges { get; init; }
     }
 
     /// <summary>The registration as it is now. <see cref="SipStatus"/> is the registrar's refusal, null when there is none.</summary>

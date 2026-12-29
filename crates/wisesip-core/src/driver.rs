@@ -2,6 +2,7 @@
 //! (bytes in and out, the clock, replies to callers). Callers talk to it through channels.
 
 use crate::client::Transport;
+use crate::follow::{Connection, Wire};
 use crate::pager::Inbound;
 use crate::tls::TlsTransport;
 use crate::transport::{Datagrams, MAX_MESSAGE, TcpTransport, UdpTransport};
@@ -18,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use wisesip_sip::{
     Headers, Method, Request, Response, SipMessage,
     call::outside_dialog,
@@ -88,6 +89,13 @@ enum Command {
         tx: TxId,
         response: Response,
     },
+    /// Go on with `wire`, from which the server is at `server`.
+    Replace {
+        wire: Box<Wire>,
+        server: SocketAddr,
+    },
+    /// There will be no other connection than the one that is lost.
+    GiveUp,
 }
 
 /// Who takes the requests of one call, whoever listens, until it drops its receiver.
@@ -379,6 +387,8 @@ fn keep_or_answer(
 #[derive(Debug)]
 pub struct ServerTx {
     id: TxId,
+    /// Of which connection of the driver it is, counted as [`Connection::moves`].
+    of: u64,
     commands: mpsc::UnboundedSender<Command>,
     refusal: Box<Response>,
     answered: AtomicBool,
@@ -414,14 +424,31 @@ impl fmt::Debug for Command {
 
 /// Who is waiting for a client transaction.
 enum Waiter {
-    Final(Reply),
-    Invite { updates: Updates, branch: String },
+    Final {
+        reply: Reply,
+        /// A BYE that is sent again when the driver goes on with another connection.
+        again: Option<Box<(Request, SocketAddr)>>,
+        lasting: bool,
+    },
+    Invite {
+        updates: Updates,
+        branch: String,
+        lasting: bool,
+    },
 }
 
 impl Waiter {
+    /// Whether a datagram that could not be sent counts as one that was lost on the way: it is sent
+    /// again, and by then there may be another network.
+    fn is_lasting(&self) -> bool {
+        match self {
+            Waiter::Final { lasting, .. } | Waiter::Invite { lasting, .. } => *lasting,
+        }
+    }
+
     fn fail(self, error: TxError) {
         match self {
-            Waiter::Final(reply) => {
+            Waiter::Final { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
             Waiter::Invite { updates, .. } => {
@@ -444,12 +471,31 @@ pub struct SentInvite {
     pub via: String,
 }
 
+/// Where the driver is, and what it does when it is to be somewhere else.
+#[derive(Debug)]
+struct Place {
+    local_addr: Mutex<SocketAddr>,
+    /// It may go on with another connection one day.
+    follows: AtomicBool,
+    /// A lost connection is not the end: another one may take its place.
+    waits: AtomicBool,
+    /// The registrar has granted a registration.
+    registered: AtomicBool,
+}
+
+impl Place {
+    fn local_addr(&self) -> SocketAddr {
+        *self.local_addr.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Handle to the driver task. Dropping the last clone stops the task and abandons pending
 /// requests.
 #[derive(Debug, Clone)]
 pub struct Driver {
     commands: mpsc::UnboundedSender<Command>,
-    local_addr: SocketAddr,
+    place: Arc<Place>,
+    connection: watch::Receiver<Connection>,
     timers: Timers,
     transport: Transport,
     /// Where the last REGISTER went: the registrar, the only address that MESSAGEs are taken from.
@@ -465,8 +511,7 @@ impl Driver {
 
     /// As [`start`](Self::start) with explicit timer values.
     pub fn start_with_timers(transport: UdpTransport, timers: Timers) -> Driver {
-        let local_addr = transport.local_addr();
-        Self::spawn(transport, local_addr, timers, Transport::Udp, "UDP")
+        Self::spawn(Wire::Udp(transport), timers, Transport::Udp)
     }
 
     /// Start the driver on a TCP connection with RFC 3261 default timers. Every message goes
@@ -477,8 +522,7 @@ impl Driver {
 
     /// As [`start_tcp`](Self::start_tcp) with explicit timer values.
     pub fn start_tcp_with_timers(transport: TcpTransport, timers: Timers) -> Driver {
-        let local_addr = transport.local_addr();
-        Self::spawn(transport, local_addr, timers, Transport::Tcp, "TCP")
+        Self::spawn(Wire::Tcp(transport), timers, Transport::Tcp)
     }
 
     /// Start the driver on a TLS connection with RFC 3261 default timers.
@@ -488,36 +532,103 @@ impl Driver {
 
     /// As [`start_tls`](Self::start_tls) with explicit timer values.
     pub fn start_tls_with_timers(transport: TlsTransport, timers: Timers) -> Driver {
-        let local_addr = transport.local_addr();
-        Self::spawn(transport, local_addr, timers, Transport::Tls, "TLS")
+        Self::spawn(Wire::Tls(transport), timers, Transport::Tls)
     }
 
-    fn spawn<T: Datagrams>(
-        transport: T,
-        local_addr: io::Result<SocketAddr>,
-        timers: Timers,
-        transport_kind: Transport,
-        protocol: &'static str,
-    ) -> Driver {
-        let reliable = transport_kind != Transport::Udp;
-        let local_addr = local_addr.unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    fn spawn(wire: Wire, timers: Timers, transport: Transport) -> Driver {
+        let local_addr = wire.local_addr();
+        let place = Arc::new(Place {
+            local_addr: Mutex::new(
+                local_addr.unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0))),
+            ),
+            follows: AtomicBool::new(false),
+            waits: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
+        });
         let (commands, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run(
-            transport,
+        let (told, connection) = watch::channel(Connection::default());
+        let registrar = Arc::default();
+        let setup = Setup {
             timers,
-            rx,
-            commands.downgrade(),
-            local_addr,
-            reliable,
-            protocol,
-        ));
+            own_commands: commands.downgrade(),
+            place: place.clone(),
+            reliable: transport != Transport::Udp,
+            protocol: match transport {
+                Transport::Udp => "UDP",
+                Transport::Tcp => "TCP",
+                Transport::Tls => "TLS",
+            },
+            connection: told,
+            registrar: Arc::clone(&registrar),
+        };
+        tokio::spawn(run(wire, rx, setup));
         Driver {
             commands,
-            local_addr,
+            place,
+            connection,
             timers,
-            transport: transport_kind,
-            registrar: Arc::default(),
+            transport,
+            registrar,
         }
+    }
+
+    /// How the connection does, now and from now on.
+    pub(crate) fn connection(&self) -> watch::Receiver<Connection> {
+        self.connection.clone()
+    }
+
+    /// It may be that another connection takes the place of this one.
+    pub(crate) fn may_follow(&self) {
+        self.place.follows.store(true, Ordering::Relaxed);
+    }
+
+    /// The registrar has granted a registration: the next REGISTER goes on with it.
+    pub(crate) fn registration_granted(&self) {
+        self.place.registered.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn follows(&self) -> bool {
+        self.place.follows.load(Ordering::Relaxed)
+    }
+
+    /// Whether whoever sent the request of `tx` can be answered: the connection is still there.
+    pub(crate) fn reaches(&self, tx: &ServerTx) -> bool {
+        let now = *self.connection.borrow();
+        !now.lost && now.moves == tx.of
+    }
+
+    /// Whether `error` only says that the connection is gone which another one replaces, or has
+    /// replaced.
+    pub(crate) fn is_between(&self, error: &TxError) -> bool {
+        match error {
+            TxError::Timeout => false,
+            TxError::Transport(e) => {
+                let waits = self.is_reliable() && self.place.waits.load(Ordering::Relaxed);
+                self.follows() && (waits || e.kind() == io::ErrorKind::ConnectionAborted)
+            }
+        }
+    }
+
+    /// From now on a lost connection is not told to whoever listens: another one takes its place,
+    /// or somebody [gives it up](Self::give_up).
+    pub(crate) fn wait_for_another(&self) {
+        self.place.waits.store(true, Ordering::Relaxed);
+    }
+
+    /// Go on with `wire`, from which the server is at `server`. Whoever listens goes on too. What
+    /// waits for an answer over the old one has failed on the return, but for a BYE: that is sent
+    /// again.
+    pub(crate) async fn replace(&self, wire: Wire, server: SocketAddr) {
+        let mut connection = self.connection();
+        let before = connection.borrow().moves;
+        let wire = Box::new(wire);
+        let _ = self.commands.send(Command::Replace { wire, server });
+        let _ = connection.wait_for(|now| now.moves > before).await;
+    }
+
+    /// No other connection takes the place of the lost one.
+    pub(crate) fn give_up(&self) {
+        let _ = self.commands.send(Command::GiveUp);
     }
 
     /// Where this driver's last REGISTER was sent (filled in as it goes out).
@@ -543,13 +654,13 @@ impl Driver {
 
     /// The local socket address (with the real port when bound to port 0).
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.place.local_addr()
     }
 
     /// The address peers can reach us at when we talk to `to`: the bound address, or for a
     /// wildcard bind the local interface address the OS routes to `to`, with our port.
     pub fn contact_addr(&self, to: SocketAddr) -> SocketAddr {
-        sent_by(self.local_addr, to)
+        sent_by(self.local_addr(), to)
     }
 
     /// Send `request` to `to` as a non-INVITE client transaction and resolve to its final
@@ -703,19 +814,36 @@ fn stopped() -> TxError {
     TxError::Transport(io::Error::new(io::ErrorKind::BrokenPipe, "driver stopped"))
 }
 
-async fn run<T: Datagrams>(
-    transport: T,
+/// What the driver's task is given besides its first connection.
+struct Setup {
     timers: Timers,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    // For the `ServerTx` handles given out; weak, so the task still ends with its `Driver`.
+    /// For the `ServerTx` handles given out; weak, so the task still ends with its `Driver`.
     own_commands: mpsc::WeakUnboundedSender<Command>,
-    local_addr: SocketAddr,
+    place: Arc<Place>,
     reliable: bool,
-    // The Via protocol: "UDP", "TCP" or "TLS".
+    /// The Via protocol: "UDP", "TCP" or "TLS".
     protocol: &'static str,
-) {
+    connection: watch::Sender<Connection>,
+    registrar: Arc<Mutex<Option<SocketAddr>>>,
+}
+
+/// A BYE without a connection to go over, and who waits for its answer.
+type Parked = (Request, SocketAddr, Reply);
+
+async fn run(mut transport: Wire, mut commands: mpsc::UnboundedReceiver<Command>, setup: Setup) {
+    let Setup {
+        timers,
+        own_commands,
+        place,
+        reliable,
+        protocol,
+        connection,
+        registrar,
+    } = setup;
+    let waits = || place.waits.load(Ordering::Relaxed);
     let mut branches = BranchGen::new(protocol);
     let mut layer = TransactionLayer::new(timers, reliable);
+    let mut parked: Vec<Parked> = Vec::new();
     // Set when a stream transport failed: the connection is gone and so is this driver.
     let mut dead: Option<(io::ErrorKind, String)> = None;
     // Callers still waiting on their transaction.
@@ -736,12 +864,12 @@ async fn run<T: Datagrams>(
                     // On a finished connection nothing can arrive: the new listener is
                     // dropped, which ends its stream of requests.
                     Command::Listen(new) => {
-                        if dead.is_none() {
+                        if dead.is_none() || waits() {
                             listener = Some(new);
                         }
                     }
                     Command::Claim(new) => {
-                        if dead.is_none() {
+                        if dead.is_none() || waits() {
                             claims.push(new);
                         }
                     }
@@ -755,7 +883,53 @@ async fn run<T: Datagrams>(
                         // The transaction may have ended meanwhile; then there is nobody to tell.
                         let _ = layer.send_response(tx, response, Instant::now());
                     }
+                    Command::Replace { wire, server } => {
+                        transport = *wire;
+                        if let Ok(here) = transport.local_addr() {
+                            *place.local_addr.lock().unwrap_or_else(|e| e.into_inner()) = here;
+                        }
+                        (dead, resume_recv) = (None, None);
+                        backoff.reset();
+                        layer.forget();
+                        answered.clear();
+                        let before = {
+                            let mut registrar = registrar.lock().unwrap_or_else(|e| e.into_inner());
+                            let before = *registrar;
+                            *registrar = before.map(|_| server);
+                            before
+                        };
+                        // First, so that whoever is told of it below finds the new one.
+                        connection.send_modify(|now| {
+                            now.lost = false;
+                            now.moves += 1;
+                            now.server = Some(server);
+                        });
+                        let gone = io::ErrorKind::ConnectionAborted;
+                        fail_all(&mut waiters, &mut parked, gone, "the network changed", true);
+                        for (request, to, reply) in parked.drain(..) {
+                            let to = if Some(to) == before { server } else { to };
+                            let bye = Command::Request { request, to, reply, keep_via: false };
+                            on_command(&mut layer, &place, &mut branches, &mut waiters, bye);
+                        }
+                    }
+                    Command::GiveUp => {
+                        place.waits.store(false, Ordering::Relaxed);
+                        if let Some((kind, why)) = &dead {
+                            listener = None;
+                            claims.clear();
+                            connection.send_modify(|now| now.given_up = true);
+                            for (_, _, reply) in parked.drain(..) {
+                                let gone = io::Error::new(*kind, why.clone());
+                                let _ = reply.send(Err(TxError::Transport(gone)));
+                            }
+                        }
+                    }
                     cmd => match (&dead, cmd) {
+                        (Some(_), Command::Request { request, to, reply, .. })
+                            if request.method == Method::Bye && waits() =>
+                        {
+                            parked.push((request, to, reply));
+                        }
                         (Some((kind, why)), Command::Request { reply, .. }) => {
                             let _ = reply.send(Err(TxError::Transport(io::Error::new(*kind, why.clone()))));
                         }
@@ -764,7 +938,7 @@ async fn run<T: Datagrams>(
                         }
                         (Some(_), _) => {}
                         (None, cmd) => {
-                            on_command(&mut layer, local_addr, &mut branches, &mut waiters, cmd);
+                            on_command(&mut layer, &place, &mut branches, &mut waiters, cmd);
                         }
                     },
                 }
@@ -780,12 +954,16 @@ async fn run<T: Datagrams>(
                 Err(e) if reliable => {
                     tracing::warn!("connection lost: {e}");
                     let (kind, why) = (e.kind(), e.to_string());
+                    let waits = waits();
                     // First, so that whoever is told of it below finds these gone.
-                    listener = None;
-                    claims.clear();
-                    for (_, waiter) in waiters.drain() {
-                        waiter.fail(TxError::Transport(io::Error::new(kind, why.clone())));
+                    if !waits {
+                        listener = None;
+                        claims.clear();
                     }
+                    connection.send_modify(|now| now.lost = true);
+                    // The answers of the old connection have nowhere to go.
+                    layer.forget();
+                    fail_all(&mut waiters, &mut parked, kind, &why, waits);
                     answered.clear();
                     dead = Some((kind, why));
                 }
@@ -804,12 +982,33 @@ async fn run<T: Datagrams>(
             listener: &mut listener,
             claims: &claims,
             own_commands: &own_commands,
+            moves: connection.borrow().moves,
             timers,
         };
         io.run(&transport, &mut layer).await;
         let now = Instant::now();
         answered.retain(|_, (updates, until)| *until > now && !updates.is_closed());
         claims.retain(|claim| !claim.requests.is_closed());
+    }
+}
+
+/// Tell all `waiters` that the connection is gone, but for those of a BYE that is `kept` for the next.
+fn fail_all(
+    waiters: &mut HashMap<TxId, Waiter>,
+    parked: &mut Vec<Parked>,
+    kind: io::ErrorKind,
+    why: &str,
+    kept: bool,
+) {
+    for (_, waiter) in waiters.drain() {
+        match waiter {
+            Waiter::Final {
+                reply,
+                again: Some(bye),
+                ..
+            } if kept => parked.push((bye.0, bye.1, reply)),
+            waiter => waiter.fail(TxError::Transport(io::Error::new(kind, why.to_string()))),
+        }
     }
 }
 
@@ -837,8 +1036,8 @@ impl Backoff {
     }
 }
 
-async fn recv_unless_paused<T: Datagrams>(
-    transport: &T,
+async fn recv_unless_paused(
+    transport: &Wire,
     buf: &mut [u8],
     resume: Option<tokio::time::Instant>,
 ) -> io::Result<(usize, SocketAddr)> {
@@ -857,13 +1056,25 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 
 fn on_command(
     layer: &mut TransactionLayer,
-    local_addr: SocketAddr,
+    place: &Place,
     branches: &mut BranchGen,
     waiters: &mut HashMap<TxId, Waiter>,
     cmd: Command,
 ) {
+    let over_udp = branches.protocol == "UDP";
     let invalid = |e: wisesip_sip::transaction_layer::LayerError| {
         TxError::Transport(io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+    };
+    // What begins something new fails at once without a way there. What the phone or a call goes on
+    // with waits, on a phone that another network may come for.
+    let lasting = |request: &Request| {
+        let goes_on = match request.method {
+            Method::Register => place.registered.load(Ordering::Relaxed),
+            Method::Bye => true,
+            Method::Invite => request.headers.to().is_ok_and(|to| to.tag().is_some()),
+            _ => false,
+        };
+        goes_on && over_udp && place.follows.load(Ordering::Relaxed)
     };
     match cmd {
         Command::Request {
@@ -872,14 +1083,24 @@ fn on_command(
             reply,
             keep_via,
         } => {
+            let lasting = lasting(&request);
+            let kept = request.method == Method::Bye && place.follows.load(Ordering::Relaxed);
+            let again = kept.then(|| Box::new((request.clone(), to)));
             let request = if keep_via {
                 request
             } else {
-                with_our_via(request, local_addr, to, branches).0
+                with_our_via(request, place, to, branches).0
             };
             match layer.send_request(request, to, Instant::now()) {
                 Ok(tx) => {
-                    waiters.insert(tx, Waiter::Final(reply));
+                    waiters.insert(
+                        tx,
+                        Waiter::Final {
+                            reply,
+                            again,
+                            lasting,
+                        },
+                    );
                 }
                 Err(e) => {
                     let _ = reply.send(Err(invalid(e)));
@@ -892,13 +1113,21 @@ fn on_command(
             updates,
             via,
         } => {
-            let (request, branch) = with_our_via(request, local_addr, to, branches);
+            let lasting = lasting(&request);
+            let (request, branch) = with_our_via(request, place, to, branches);
             if let Some(via) = via {
                 let _ = via.send(request.headers.get("Via").unwrap_or_default().to_string());
             }
             match layer.send_request(request, to, Instant::now()) {
                 Ok(tx) => {
-                    waiters.insert(tx, Waiter::Invite { updates, branch });
+                    waiters.insert(
+                        tx,
+                        Waiter::Invite {
+                            updates,
+                            branch,
+                            lasting,
+                        },
+                    );
                 }
                 Err(e) => {
                     let _ = updates.send(Err(invalid(e)));
@@ -908,7 +1137,7 @@ fn on_command(
         Command::Stateless { message, to } => {
             let message = match message {
                 SipMessage::Request(request) => {
-                    SipMessage::Request(with_our_via(request, local_addr, to, branches).0)
+                    SipMessage::Request(with_our_via(request, place, to, branches).0)
                 }
                 response => response,
             };
@@ -918,23 +1147,35 @@ fn on_command(
         Command::Listen(_)
         | Command::Claim(_)
         | Command::Respond { .. }
-        | Command::KeepAlive { .. } => {}
+        | Command::KeepAlive { .. }
+        | Command::Replace { .. }
+        | Command::GiveUp => {}
     }
 }
 
 /// Replace the request's Via with ours: our `sent-by` and a fresh branch, which is returned.
 fn with_our_via(
     mut request: Request,
-    local_addr: SocketAddr,
+    place: &Place,
     to: SocketAddr,
     branches: &mut BranchGen,
 ) -> (Request, String) {
-    let sent_by = sent_by(local_addr, to);
+    let sent_by = sent_by(place.local_addr(), to);
     let branch = branches.next();
+    // Behind a NAT that address is not where the response has to go (RFC 3581). Over a connection it
+    // is asked for by who has to take the address that the registrar saw back one day.
+    let rport = if branches.protocol == "UDP" || place.follows.load(Ordering::Relaxed) {
+        ";rport"
+    } else {
+        ""
+    };
     let mut headers = Headers::new();
     headers.push(
         "Via",
-        format!("SIP/2.0/{} {sent_by};branch={branch}", branches.protocol),
+        format!(
+            "SIP/2.0/{} {sent_by}{rport};branch={branch}",
+            branches.protocol
+        ),
     );
     for (name, value) in request.headers.iter() {
         if !is_via(name) {
@@ -1025,23 +1266,30 @@ struct Pump<'a> {
     listener: &'a mut Option<mpsc::UnboundedSender<Incoming>>,
     claims: &'a [Claim],
     own_commands: &'a mpsc::WeakUnboundedSender<Command>,
+    moves: u64,
     timers: Timers,
 }
 
 impl Pump<'_> {
     /// Put on the wire what the layer queued, and tell callers what it reported; again, until
     /// the layer is quiet, because answering an event can queue more to send.
-    async fn run<T: Datagrams>(&mut self, transport: &T, layer: &mut TransactionLayer) {
+    async fn run(&mut self, transport: &Wire, layer: &mut TransactionLayer) {
         loop {
             let mut worked = false;
-            // A failed send fails that transaction's caller once; the transaction's own
-            // timers still end it.
+            // A failed send fails that transaction's caller once, unless it is a lasting one; the
+            // transaction's own timers still end it.
             while let Some(transmit) = layer.poll_transmit() {
                 worked = true;
-                if let Err(e) = transport.send_to(&transmit.bytes, transmit.to).await
-                    && let Some(waiter) = transmit.tx.and_then(|tx| self.waiters.remove(&tx))
-                {
+                let Err(e) = transport.send_to(&transmit.bytes, transmit.to).await else {
+                    continue;
+                };
+                let of = transmit
+                    .tx
+                    .filter(|tx| self.waiters.get(tx).is_some_and(|w| !w.is_lasting()));
+                if let Some(waiter) = of.and_then(|tx| self.waiters.remove(&tx)) {
                     waiter.fail(TxError::Transport(e));
+                } else {
+                    tracing::debug!("not sent: {e}");
                 }
             }
             while let Some(event) = layer.poll_event() {
@@ -1079,7 +1327,7 @@ impl Pump<'_> {
                     Some(Waiter::Invite { updates, .. }) => {
                         let _ = updates.send(Ok(response.clone()));
                     }
-                    Some(Waiter::Final(_)) if !is_final => {
+                    Some(Waiter::Final { .. }) if !is_final => {
                         tracing::debug!(status = response.status, "provisional response");
                     }
                     _ => {}
@@ -1088,10 +1336,12 @@ impl Pump<'_> {
                     return;
                 }
                 match self.waiters.remove(&tx) {
-                    Some(Waiter::Final(reply)) => {
+                    Some(Waiter::Final { reply, .. }) => {
                         let _ = reply.send(Ok(response));
                     }
-                    Some(Waiter::Invite { updates, branch }) if response.status < 300 => {
+                    Some(Waiter::Invite {
+                        updates, branch, ..
+                    }) if response.status < 300 => {
                         let until = Instant::now() + self.timers.t1 * 64;
                         self.answered.insert(branch, (updates, until));
                     }
@@ -1112,6 +1362,7 @@ impl Pump<'_> {
                 };
                 let tx = ServerTx {
                     id: tx,
+                    of: self.moves,
                     commands,
                     refusal: Box::new(refusal),
                     answered: AtomicBool::new(false),
@@ -1173,38 +1424,75 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    /// A socket whose receive always fails and counts its calls.
-    struct Failing(Arc<AtomicUsize>);
-
-    impl Datagrams for Failing {
-        async fn send_to(&self, bytes: &[u8], _: SocketAddr) -> io::Result<usize> {
-            Ok(bytes.len())
-        }
-
-        async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::from(io::ErrorKind::ConnectionReset))
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_persistently_failing_receive_is_retried_with_backoff_not_in_a_hot_loop() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(
-            Failing(calls.clone()),
-            Timers::default(),
-            rx,
-            tx.downgrade(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            false,
-            "UDP",
-        ));
+        let failing = Wire::Failing(calls.clone());
+        let driver = Driver::spawn(failing, Timers::default(), Transport::Udp);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        task.abort();
+        drop(driver);
         // 10 ms doubling: attempts at about 0, 10, 30, 70, 150 and 310 ms.
         let n = calls.load(Ordering::SeqCst);
         assert!((2..=8).contains(&n), "{n} receive attempts in 300 ms");
+    }
+
+    fn asking(method: &str, to: &str) -> Request {
+        let text = format!(
+            "{method} sip:1002@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP x;branch=z9hG4bKx\r\n\
+             Max-Forwards: 70\r\nFrom: <sip:1001@127.0.0.1>;tag=us\r\nTo: {to}\r\n\
+             Call-ID: one\r\nCSeq: 2 {method}\r\nContent-Length: 0\r\n\r\n"
+        );
+        match parse(text.as_bytes()).unwrap() {
+            SipMessage::Request(request) => request,
+            SipMessage::Response(_) => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_route_what_belongs_to_the_phone_or_a_call_waits_for_the_next_network() {
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = far.local_addr().unwrap();
+        let there = "<sip:1002@127.0.0.1>;tag=far";
+        let nobody = "<sip:1002@127.0.0.1>";
+        let quiet = Duration::from_millis(200);
+        let failed = |e: &TxError| matches!(e, TxError::Transport(e) if e.kind() == io::ErrorKind::NetworkUnreachable);
+
+        // One that does not follow the device says so at once.
+        let driver = Driver::spawn(Wire::NoRoute, Timers::default(), Transport::Udp);
+        let bye = driver.send_request(asking("BYE", there), at).await;
+        assert!(failed(&bye.unwrap_err()));
+
+        let driver = Driver::spawn(Wire::NoRoute, Timers::default(), Transport::Udp);
+        driver.may_follow();
+        // What begins something new fails.
+        let message = driver.send_request(asking("MESSAGE", nobody), at).await;
+        assert!(failed(&message.unwrap_err()));
+        let dialled = driver
+            .send_invite(asking("INVITE", nobody), at)
+            .recv()
+            .await;
+        assert!(failed(&dialled.unwrap().unwrap_err()));
+        let first = driver.send_request(asking("REGISTER", nobody), at).await;
+        assert!(failed(&first.unwrap_err()));
+        driver.registration_granted();
+
+        let mut register = Box::pin(driver.send_request(asking("REGISTER", nobody), at));
+        let mut reinvite = driver.send_invite(asking("INVITE", there), at);
+        let mut bye = Box::pin(driver.send_request(asking("BYE", there), at));
+        assert!(tokio::time::timeout(quiet, &mut register).await.is_err());
+        assert!(tokio::time::timeout(quiet, reinvite.recv()).await.is_err());
+        assert!(tokio::time::timeout(quiet, &mut bye).await.is_err());
+
+        let wire = crate::UdpTransport::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        driver.replace(Wire::Udp(wire), at).await;
+        assert!(driver.is_between(&register.await.unwrap_err()));
+        assert!(driver.is_between(&reinvite.recv().await.unwrap().unwrap_err()));
+        let mut buf = [0u8; 2048];
+        let got = tokio::time::timeout(Duration::from_secs(5), far.recv_from(&mut buf)).await;
+        let (n, _) = got.expect("the BYE").unwrap();
+        assert!(buf[..n].starts_with(b"BYE "));
     }
 
     /// Counts the events logged at warn level or above.

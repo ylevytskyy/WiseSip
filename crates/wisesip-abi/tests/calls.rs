@@ -442,6 +442,12 @@ fn a_start_or_a_dial_with_a_bad_argument_is_refused_and_leaves_its_output_empty(
         e2e_state_len: 0,
         media_encryption: 0,
         key_exchange: 0,
+        ice: 0,
+        ice_reserved: 0,
+        ice_servers: std::ptr::null(),
+        ice_server_count: 0,
+        network_changes: 0,
+        network_reserved: 0,
     };
     let good_callbacks = WsCallbacks {
         struct_size: size_of::<WsCallbacks>() as u32,
@@ -687,6 +693,33 @@ fn stop_called_from_a_thread_of_a_tokio_runtime_returns_and_does_not_abort() {
         .expect("a tokio runtime");
     let status = runtime.block_on(async { phone.stop() });
     assert_eq!(status, WS_OK);
+}
+
+/// Where a network has IPv6 only, a socket of IPv4 leads nowhere.
+#[test]
+fn over_udp_the_phone_gets_to_a_server_of_either_family() {
+    let mut tried = 0;
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let Some(registrar) = udp_registrar(bind) else {
+            eprintln!("no {bind} on this machine");
+            continue;
+        };
+        tried += 1;
+        let proxy = registrar.to_string();
+        let mut phone = Side::start_with(&Config {
+            user: "1001",
+            domain: "pbx.invalid",
+            port: 0,
+            transport: WS_TRANSPORT_UDP,
+            outbound_proxy: Some(&proxy),
+            ca_file: None,
+            media_encryption: WS_MEDIA_ENCRYPTION_OFF,
+            key_exchange: WS_KEY_EXCHANGE_SDES,
+        });
+        phone.wait_registered();
+        assert_eq!(phone.stop(), WS_OK);
+    }
+    assert!(tried >= 1, "no loopback address to listen on");
 }
 
 #[test]

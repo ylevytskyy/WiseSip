@@ -103,7 +103,7 @@ async fn media(server: &Server, keys: (u8, u8)) -> Option<Outcome> {
             .await
             .ok()?;
         let encrypted = n == 172 + TAG && buf[172..n] == [keys.0; TAG];
-        assert!(encrypted || n == 172, "{n} bytes");
+        assert!(encrypted || n == 172, "{n} bytes: {:02x?}", &buf[..16]);
         kinds.push(encrypted);
         let packet = audio_packet(seq, encrypted.then_some(keys.1));
         server.media.send_to(&packet, from).await.unwrap();

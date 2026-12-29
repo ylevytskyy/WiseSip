@@ -24,6 +24,7 @@ fn negotiated(remote_port: u16) -> Negotiated {
         event_payload_type: None,
         crypto: None,
         rtcp_mux: false,
+        ice: None,
     }
 }
 
@@ -155,6 +156,7 @@ fn video_negotiated(remote_port: u16) -> VideoNegotiated {
         packetization_mode: 1,
         crypto: None,
         rtcp_mux: false,
+        ice: None,
     }
 }
 

@@ -1,6 +1,6 @@
 // Port of platforms/swift/Examples/Messenger/Tests/MessengerKitTests/FakeAccounts.swift. The native E2E store's outcomes
 // (a new identity, an unreadable state, a refused start) are scripted here; its storage is the native store tests'.
-import type { Account } from 'wisesip-expo/src/types';
+import type { Account, IceServer } from 'wisesip-expo/src/types';
 
 import type { AccountsControlling } from '../../accountService';
 
@@ -36,6 +36,10 @@ export class FakeAccounts implements AccountsControlling {
     this.added.push({ account, namespace, stateSaveFailed });
     this.log.push(`add:${account.user}@${account.domain}`);
     return { newIdentity: outcome?.newIdentity ?? false };
+  }
+
+  async setIceServers(user: string, servers: IceServer[]): Promise<void> {
+    this.log.push(`ice:${user}:${servers.length}`);
   }
 
   async remove(user: string): Promise<void> {

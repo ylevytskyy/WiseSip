@@ -2,8 +2,14 @@
 
 use crate::driver::{Driver, TxError};
 use crate::dtls::DtlsProvider;
+use crate::follow::{Connection, Follow, LIMIT, PAUSE};
+use crate::gather::{Gathering, IceServers, TurnServer, TurnTls, gather};
+use crate::ice::Ice;
+use crate::line::Patience;
 use crate::media::MediaSession;
+use crate::network::{Family, Network};
 use crate::srtp::{KeyExchange, MediaEncryption, MediaEncryptionError, Srtp, SrtpProvider};
+use crate::tls::TlsProvider;
 use crate::video::{VideoOptions, VideoSession};
 use std::{
     collections::hash_map::RandomState,
@@ -18,7 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use wisesip_sdp::{LocalDtls, LocalKey, LocalVideo};
+use wisesip_sdp::{IceDescription, LocalDtls, LocalKey, LocalVideo};
 use wisesip_sip::digest::has_control_char;
 use wisesip_sip::registration::{Registration, RegistrationConfig, RegistrationEvent};
 use wisesip_sip::{Request, Response};
@@ -112,6 +118,21 @@ impl std::fmt::Debug for Account {
     }
 }
 
+/// What an offer says of where the far end is.
+#[derive(Clone, Copy)]
+pub(crate) struct FarPlace<'a> {
+    pub(crate) remote: SocketAddr,
+    pub(crate) ice: Option<&'a IceDescription>,
+}
+
+impl FarPlace<'_> {
+    fn has_ipv6_only(&self) -> bool {
+        let candidates = self.ice.map_or(&[][..], |ice| &ice.candidates);
+        let mut all = candidates.iter().map(|c| c.address).chain([self.remote]);
+        all.all(|at| at.is_ipv6())
+    }
+}
+
 /// A successful registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Registered {
@@ -169,6 +190,13 @@ pub struct Client {
     key_exchange: KeyExchange,
     /// `MediaEncryption::Optional`.
     plain_will_do: bool,
+    pub(crate) ice: Ice,
+    /// Who is asked for the public address of a call's audio, and for a relay.
+    servers: Mutex<IceServers>,
+    turn_tls: Option<TurnTls>,
+    network: Network,
+    /// The client goes on when the device moves to another network.
+    pub(crate) follow: Option<Follow>,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -216,7 +244,7 @@ impl Checkpoint {
 }
 
 /// One of the calls that [`Client::all_left`] waits for, until it is dropped.
-pub(crate) struct Leaving(watch::Sender<usize>);
+pub(crate) struct Leaving(pub(crate) watch::Sender<usize>);
 
 impl Drop for Leaving {
     fn drop(&mut self) {
@@ -232,6 +260,11 @@ impl Client {
             srtp: None,
             key_exchange: KeyExchange::default(),
             plain_will_do: false,
+            ice: Ice::Off,
+            servers: Mutex::default(),
+            turn_tls: None,
+            network: Network::default(),
+            follow: None,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -254,6 +287,138 @@ impl Client {
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Client {
         self.keepalive_interval = interval;
         self
+    }
+
+    /// Look for a way to the far end of every call with ICE.
+    pub fn with_ice(mut self, ice: Ice) -> Client {
+        self.ice = ice;
+        self
+    }
+
+    /// Ask the STUN server at `host` and `port` for the public address of every call's audio
+    /// and video, and offer that too. Only with ICE.
+    pub fn with_stun_server(self, host: impl Into<String>, port: u16) -> Client {
+        self.locked_servers().stun = Some((host.into(), port));
+        self
+    }
+
+    /// Have `server` pass the audio of a call on when nothing goes directly. Only with ICE. Give
+    /// the same server over UDP, TCP and TLS for networks that block some of them.
+    pub fn with_turn_server(self, server: TurnServer) -> Client {
+        self.locked_servers().turn.push(server);
+        self
+    }
+
+    /// What connects to a TURN server over TLS. The certificate has to be for the server's host.
+    pub fn with_turn_tls(mut self, provider: Arc<dyn TlsProvider>) -> Client {
+        self.turn_tls = Some(TurnTls(provider));
+        self
+    }
+
+    /// Go by `network`, and not only by what the system says.
+    #[doc(hidden)]
+    pub fn with_network(mut self, network: Network) -> Client {
+        self.network = network;
+        self
+    }
+
+    /// Use `servers`, and no other, for the calls that begin from now on: the password of a TURN
+    /// server may end while the client lives. A call that rings or runs keeps what it has.
+    pub fn set_ice_servers(&self, servers: IceServers) {
+        *self.locked_servers() = servers;
+    }
+
+    /// Have a phone go on when the device moves to another network, which the app tells it of with
+    /// [`PhoneHandle::network_changed`](crate::PhoneHandle::network_changed): it connects from there,
+    /// registers again and takes a running call along. A phone that has lost its connection waits for
+    /// that for 30 s; without this, or when they are over, it stops. `tls` makes the new connection of
+    /// an account over TLS.
+    pub fn with_network_changes(mut self, tls: Option<Arc<dyn TlsProvider>>) -> Client {
+        self.driver.may_follow();
+        self.follow = Some(Follow {
+            tls: tls.map(TurnTls),
+            limit: LIMIT,
+            towards: crate::network::towards,
+        });
+        self
+    }
+
+    /// Wait for another network for `limit` instead of 30 s.
+    #[doc(hidden)]
+    pub fn with_network_limit(mut self, limit: Duration) -> Client {
+        if let Some(follow) = &mut self.follow {
+            follow.limit = limit;
+        }
+        self
+    }
+
+    fn locked_servers(&self) -> MutexGuard<'_, IceServers> {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until the calls that are over have sent their last: a BYE whose answer is due, or the
+    /// end of a relay. Two seconds at most. For a program that ends after its calls.
+    pub async fn settled(&self) {
+        let _ = tokio::time::timeout(crate::call::SILENT_BYE_WAIT, self.all_left()).await;
+    }
+
+    /// Our side of ICE for the stream on the sockets of `media`, which the far end finds at
+    /// `address`. `None` when it is off.
+    pub(crate) fn describe_ice(
+        &self,
+        media: &MediaSession,
+        address: std::net::IpAddr,
+    ) -> io::Result<Option<IceDescription>> {
+        let mut ours = (self.ice != Ice::Off)
+            .then(|| crate::ice::describe(&media.hosts(address)))
+            .transpose()?;
+        if let Some(ours) = ours.as_mut().filter(|_| self.ice == Ice::RelayOnly) {
+            ours.candidates.clear();
+        }
+        Ok(ours)
+    }
+
+    /// Asks the servers for what `media`'s sockets need, for a stream of this `patience`, and the
+    /// network for a way to IPv4 if they have none. `None` when nobody is to be asked. `far` is known
+    /// when we answer. Without ICE it is not told of a relay, unless we have no address of its
+    /// family, or there is nothing else: then a TURN server is only asked for the public address,
+    /// which it does not see over a connection.
+    pub(crate) fn gather(
+        &self,
+        media: &MediaSession,
+        patience: Patience,
+        far: Option<FarPlace>,
+    ) -> Option<Gathering> {
+        let plain = far.filter(|far| far.ice.is_none());
+        let mut servers = self.locked_servers().clone();
+        match self.ice {
+            Ice::Off => return None,
+            Ice::On if plain.is_some_and(|far| media.has(Family::of(far.remote.ip()))) => servers
+                .turn
+                .retain(|turn| servers.stun.is_none() && turn.transport == Transport::Udp),
+            Ice::On => {}
+            Ice::RelayOnly => servers.stun = None,
+        }
+        let nobody = servers == IceServers::default() && !media.lacks_ipv4();
+        // An address of IPv6 of the relay is for a far end that has nothing else. A call that we make
+        // may go to one. But over UDP some networks lose what does not fit in one packet, so there we
+        // do without it beside addresses of our own, unless we answer and none of those is of IPv6.
+        let short = self.driver.transport() == Transport::Udp && self.ice != Ice::RelayOnly;
+        let both = match far {
+            Some(far) => far.has_ipv6_only() && !(short && media.has(Family::V6)),
+            None => !short,
+        };
+        (!nobody || self.ice == Ice::RelayOnly).then(|| {
+            gather(
+                media.sockets(),
+                self.network.clone(),
+                servers,
+                both,
+                self.turn_tls.clone(),
+                patience,
+                self.leaving(),
+            )
+        })
     }
 
     /// Encrypt the media of every call as `encryption` says, with SRTP from `srtp` and keys of its
@@ -282,9 +447,21 @@ impl Client {
         Ok(self)
     }
 
+    /// The sockets of a stream of a call in which `ours` is our address. ICE has use for one of the
+    /// other family too.
+    pub(crate) async fn bind_media(&self, ours: std::net::IpAddr) -> io::Result<MediaSession> {
+        let mut media = MediaSession::bind(self.media_bind_address()).await?;
+        media.may_move = self.follow.is_some();
+        let beside = (self.ice != Ice::Off).then(|| self.network.beside(ours));
+        Ok(media.beside(beside.flatten()))
+    }
+
     /// The sockets of a call's audio, and our key for it when calls are encrypted.
-    pub(crate) async fn bind_audio(&self) -> io::Result<(MediaSession, Option<LocalKey>)> {
-        let media = MediaSession::bind(self.media_bind_address()).await?;
+    pub(crate) async fn bind_audio(
+        &self,
+        ours: std::net::IpAddr,
+    ) -> io::Result<(MediaSession, Option<LocalKey>)> {
+        let media = self.bind_media(ours).await?;
         Ok(match &self.srtp {
             Some(srtp) => {
                 let key = LocalKey {
@@ -309,11 +486,12 @@ impl Client {
     pub(crate) async fn bind_video(
         &self,
         video: &VideoOptions,
+        ours: std::net::IpAddr,
     ) -> io::Result<Option<(VideoSession, LocalVideo)>> {
         if !video.enabled() {
             return Ok(None);
         }
-        let session = VideoSession::bind(self.media_bind_address()).await?;
+        let session = VideoSession::of(self.bind_media(ours).await?);
         let (session, crypto) = match &self.srtp {
             Some(srtp) => (session.with_plugins(srtp.clone()), Some(srtp.inline_key()?)),
             None => (session, None),
@@ -321,6 +499,7 @@ impl Client {
         let local = LocalVideo {
             port: session.local_port(),
             crypto,
+            ice: None,
         };
         Ok(Some((session, local)))
     }
@@ -356,6 +535,12 @@ impl Client {
             target,
             expires,
             self.keepalive_interval,
+            self.follow.as_ref().map(|follow| Following {
+                driver: self.driver.clone(),
+                connection: self.driver.connection(),
+                parameters: self.contact_parameters(),
+                limit: follow.limit,
+            }),
         )
     }
 
@@ -446,6 +631,7 @@ impl Client {
         }
         let request = registration.register(Instant::now());
         let expires = cycle(&self.driver, &mut registration, request, target).await?;
+        self.driver.registration_granted();
         Ok((registration, target, expires))
     }
 }
@@ -480,6 +666,28 @@ impl RegisterWire for Driver {
     }
 }
 
+/// What the task of a registration needs to follow the client to another network.
+struct Following {
+    driver: Driver,
+    connection: watch::Receiver<Connection>,
+    /// See [`Client::contact_parameters`].
+    parameters: &'static str,
+    /// How long it tries while nothing goes out.
+    limit: Duration,
+}
+
+impl Following {
+    /// The next change of the connection. Never ready without one to follow.
+    async fn changed(following: &mut Option<Following>) -> Connection {
+        if let Some(following) = following
+            && following.connection.changed().await.is_ok()
+        {
+            return *following.connection.borrow_and_update();
+        }
+        std::future::pending().await
+    }
+}
+
 /// Hand a registered `registration` to the task that refreshes it over `wire`.
 fn keep_on<W: RegisterWire>(
     wire: W,
@@ -487,10 +695,12 @@ fn keep_on<W: RegisterWire>(
     target: SocketAddr,
     expires: u32,
     keepalive_every: Duration,
+    following: Option<Following>,
 ) -> RegistrationHandle {
     let (unregister, unregister_rx) = mpsc::channel(1);
     let (lost_tx, lost) = oneshot::channel();
     let loss: Arc<Loss> = Arc::default();
+    let (again_tx, again) = mpsc::unbounded_channel();
     let task = tokio::spawn(keep_alive(
         wire,
         registration,
@@ -498,12 +708,14 @@ fn keep_on<W: RegisterWire>(
         unregister_rx,
         (loss.clone(), lost_tx),
         keepalive_every,
+        (following, again_tx),
     ));
     RegistrationHandle {
         expires,
         unregister,
         lost: Some(lost),
         loss,
+        again: Some(again),
         task,
     }
 }
@@ -551,6 +763,7 @@ pub async fn keep_registered_on<W: RegisterWire>(
         target,
         expires,
         KEEPALIVE_INTERVAL,
+        None,
     ))
 }
 
@@ -631,6 +844,7 @@ pub struct RegistrationHandle {
     /// completed.
     lost: Option<oneshot::Receiver<RegisterError>>,
     loss: Arc<Loss>,
+    again: Option<mpsc::UnboundedReceiver<u32>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -645,6 +859,11 @@ impl RegistrationHandle {
     /// that has failed already has it done now.
     pub(crate) fn when_lost(&self, then: impl FnOnce() + Send + 'static) {
         self.loss.then(then);
+    }
+
+    /// Tells the lifetime that was granted each time the client has registered from another network.
+    pub(crate) fn registered_again(&mut self) -> Option<mpsc::UnboundedReceiver<u32>> {
+        self.again.take()
     }
 
     /// Resolves when a refresh failed: the registrar refused it or stopped answering. Never
@@ -689,11 +908,17 @@ impl Drop for RegistrationHandle {
 async fn keep_alive<W: RegisterWire>(
     wire: W,
     mut registration: Registration,
-    target: SocketAddr,
+    mut target: SocketAddr,
     mut unregister: mpsc::Receiver<oneshot::Sender<Result<(), RegisterError>>>,
     (loss, lost): (Arc<Loss>, oneshot::Sender<RegisterError>),
     keepalive_every: Duration,
+    (mut following, again): (Option<Following>, mpsc::UnboundedSender<u32>),
 ) {
+    // A registration that is due besides the refreshes, and since when it has not gone out.
+    let mut retry: Option<tokio::time::Instant> = None;
+    let mut failing: Option<tokio::time::Instant> = None;
+    // The moves there were, and those after which the registrar has the new address.
+    let (mut moves, mut again_due) = (0, 0);
     // The first keep-alive is due one interval after the registration was granted.
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + keepalive_every,
@@ -714,18 +939,72 @@ async fn keep_alive<W: RegisterWire>(
                 let _ = done.send(result.map(|_| ()));
                 return;
             }
-            () = sleep_until(refresh_at) => {
-                let Some(request) = registration.poll_refresh(Instant::now()) else {
+            now = Following::changed(&mut following) => {
+                // Whoever listens is told that there is no connection, and ends the registration.
+                if now.given_up {
+                    return;
+                }
+                let (Some(following), Some(server)) = (&following, now.server) else {
                     continue;
                 };
-                if let Err(e) = cycle(&wire, &mut registration, request, target).await {
-                    loss.happens();
-                    let _ = lost.send(e);
-                    return;
+                if now.lost || now.moves == moves {
+                    continue;
+                }
+                moves = now.moves;
+                target = server;
+                let contact = following.driver.contact_addr(server);
+                if registration.move_to(format!("{contact}{}", following.parameters)).is_ok() {
+                    retry = Some(tokio::time::Instant::now());
+                }
+            }
+            () = sleep_until(earlier(refresh_at, retry)) => {
+                let request = match retry.take() {
+                    Some(_) => registration.register(Instant::now()),
+                    None => match registration.poll_refresh(Instant::now()) {
+                        Some(request) => request,
+                        None => continue,
+                    },
+                };
+                match cycle(&wire, &mut registration, request, target).await {
+                    Ok(expires) => {
+                        failing = None;
+                        if again_due != moves {
+                            again_due = moves;
+                            let _ = again.send(expires);
+                        }
+                    }
+                    Err(RegisterError::Transport(e))
+                        if following.as_ref().is_some_and(|it| {
+                            let since = failing.get_or_insert_with(tokio::time::Instant::now);
+                            since.elapsed() < it.limit
+                        }) =>
+                    {
+                        // Without a connection the next one is waited for, and whoever waits for it
+                        // knows for how long.
+                        let lost = following.as_ref().is_some_and(|it| it.connection.borrow().lost);
+                        tracing::info!("cannot register now: {e}");
+                        if lost {
+                            failing = None;
+                        } else {
+                            retry = Some(tokio::time::Instant::now() + PAUSE);
+                        }
+                    }
+                    Err(e) => {
+                        loss.happens();
+                        let _ = lost.send(e);
+                        return;
+                    }
                 }
             }
         }
     }
+}
+
+fn earlier(
+    one: Option<tokio::time::Instant>,
+    other: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    one.into_iter().chain(other).min()
 }
 
 pub(crate) async fn sleep_until(at: Option<tokio::time::Instant>) {
@@ -842,6 +1121,20 @@ mod tests {
         let doing = late.clone();
         registration.when_lost(move || doing.store(true, Ordering::SeqCst));
         assert!(late.load(Ordering::SeqCst), "it is lost already");
+    }
+
+    /// Without ICE nothing has a use for a socket of the other family.
+    #[tokio::test]
+    async fn only_ice_binds_sockets_of_both_families() {
+        let v4 = std::net::IpAddr::from([127, 0, 0, 1]);
+        for (ice, families) in [(Ice::Off, 1), (Ice::On, 2), (Ice::RelayOnly, 2)] {
+            let sip = crate::UdpTransport::bind((v4, 0).into()).await.unwrap();
+            let client = Client::new(Driver::start(sip)).with_ice(ice);
+            // Both the audio's and the video's come from here.
+            let hosts = client.bind_media(v4).await.unwrap().hosts(v4);
+            assert_eq!(hosts.len(), families, "{ice:?}: {hosts:?}");
+            assert!(hosts[0].iter().all(|host| host.ip() == v4));
+        }
     }
 
     /// A wire that grants the registration for an hour and has nothing else to say.
@@ -989,6 +1282,46 @@ mod tests {
             port: 9,
             transport: Transport::Udp,
         }
+    }
+
+    /// Only a phone that is registered can wait for the next network with it.
+    #[tokio::test]
+    async fn without_a_route_a_first_registration_fails_at_once_and_a_later_one_waits() {
+        use crate::follow::Wire;
+        let registrar = tokio::net::UdpSocket::bind(V4).await.unwrap();
+        let at = registrar.local_addr().unwrap();
+        let account = || Account {
+            port: at.port(),
+            ..account("1001", "127.0.0.1")
+        };
+        let client = client().await.with_network_changes(None);
+        client.driver.replace(Wire::NoRoute, at).await;
+        let soon = Duration::from_millis(500);
+        let first = tokio::time::timeout(soon, client.register(account())).await;
+        assert!(
+            matches!(&first, Ok(Err(RegisterError::Transport(e))) if e.kind() == io::ErrorKind::NetworkUnreachable),
+            "{first:?}"
+        );
+
+        let wire = crate::UdpTransport::bind(V4.parse().unwrap()).await;
+        client.driver.replace(Wire::Udp(wire.unwrap()), at).await;
+        let answering = async {
+            let mut buf = [0u8; 4096];
+            let (n, from) = registrar.recv_from(&mut buf).await.unwrap();
+            let Ok(wisesip_sip::SipMessage::Request(register)) = wisesip_sip::parse(&buf[..n])
+            else {
+                panic!("not a request");
+            };
+            let mut ok = Response::for_request(&register, 200, "OK");
+            ok.headers.push("Expires", "300");
+            let ok = wisesip_sip::SipMessage::Response(ok).to_bytes();
+            registrar.send_to(&ok, from).await.unwrap();
+        };
+        let (granted, ()) = tokio::join!(client.register(account()), answering);
+        granted.unwrap();
+        client.driver.replace(Wire::NoRoute, at).await;
+        let later = tokio::time::timeout(soon, client.register(account())).await;
+        assert!(later.is_err(), "{later:?}");
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ fn local() -> LocalAudio {
         session_id: 77,
         formats: vec![AudioFormat::Pcmu, AudioFormat::Pcma],
         crypto: None,
+        ice: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn call_offer_lists_payload_type_101_after_the_audio_formats() {
         &LocalVideo {
             port: 40002,
             crypto: None,
+            ice: None,
         },
     ));
     assert!(offer.contains(AUDIO_WITH_EVENTS), "{offer}");
@@ -177,6 +179,7 @@ fn an_answer_that_keeps_the_event_format_gives_its_payload_type() {
         &LocalVideo {
             port: 40002,
             crypto: None,
+            ice: None,
         },
     );
     let answer = offer_with(

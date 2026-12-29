@@ -8,6 +8,17 @@ import Observation
 @MainActor @Observable public final class Call: Identifiable {
     public enum State: Sendable, Equatable { case calling, ringing, incoming, active, ended(CallEnd) }
     public enum Direction: Sendable, Equatable { case outgoing, incoming }
+    /// The way of a call's audio or video, for an account with ICE.
+    public enum MediaPath: Sendable, Equatable {
+        /// Nothing is known to be wrong: there is a way, it is still looked for, or the call goes without ICE.
+        case normal
+        /// The far end has not answered for 15 s: what is sent may be lost. After 30 s without an answer the phone stops
+        /// sending the stream for good; a call none of whose streams has a way then ends with `.mediaTimeout`.
+        case interrupted
+        /// No way was found in 15 s. The phone looks for about 25 s more, but a call in which nothing is heard ends with
+        /// `.mediaTimeout` 30 s after the answer.
+        case failed
+    }
 
     public let id: UInt64
     public let direction: Direction
@@ -19,6 +30,10 @@ import Observation
     public private(set) var hasVideo: Bool
     public private(set) var isOnHold = false
     public private(set) var isRemoteOnHold = false
+    /// The way of the audio; `.normal` again when there is one after an interruption or a failure.
+    public private(set) var audioPath = MediaPath.normal
+    /// The same for the pictures, which have a way of their own.
+    public private(set) var videoPath = MediaPath.normal
     /// The account of the phone this call belongs to; nil for a phone on a fake Core.
     public let account: Phone.Account?
     /// What the Bridge does with this call's audio; `.idle` for a call that is not active and for a phone that
@@ -100,6 +115,22 @@ import Observation
     func holdFailed() {
         holdFailures += 1
         waiters.wakeAll()
+    }
+
+    /// What the Core said about the way of one stream; a change of another kind says nothing about it.
+    func pathChanged(_ change: CoreCallChange, of stream: CoreStream) {
+        let next: MediaPath
+        switch change {
+        case .iceInterrupted: next = .interrupted
+        case .iceFailed: next = .failed
+        case .iceRestored: next = .normal
+        default: return
+        }
+        switch stream {
+        case .audio: audioPath = next
+        case .video: videoPath = next
+        case .unknown: break
+        }
     }
 
     /// Takes what the Core says the call is now.

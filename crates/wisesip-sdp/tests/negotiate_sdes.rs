@@ -29,6 +29,7 @@ fn local(crypto: Option<InlineKey>) -> LocalAudio {
             optional: false,
             dtls: None,
         }),
+        ice: None,
     }
 }
 
@@ -203,6 +204,7 @@ fn no_plain_video_beside_encrypted_audio() {
     let video = LocalVideo {
         port: 40002,
         crypto: None,
+        ice: None,
     };
     let offer = call_offer(&local(Some(key(0))), &video);
     assert_eq!(offer.media.len(), 1);

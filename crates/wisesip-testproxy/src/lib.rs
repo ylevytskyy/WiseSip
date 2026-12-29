@@ -10,7 +10,7 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-use wisesip_sip::{Method, Response, SipMessage, parse};
+use wisesip_sip::{Method, Response, SipMessage, Via, parse};
 
 /// A MESSAGE the proxy passed on to a registered user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,11 @@ fn user_of(uri: &str) -> &str {
     rest.split('@').next().unwrap_or(rest)
 }
 
+fn branch_of(via: &Via) -> Option<String> {
+    let (_, branch) = via.params.iter().find(|(name, _)| name == "branch")?;
+    branch.clone()
+}
+
 impl TestProxy {
     pub fn start(port: u16) -> std::io::Result<TestProxy> {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
@@ -57,6 +62,8 @@ impl TestProxy {
         );
         let thread = std::thread::spawn(move || {
             let mut buf = vec![0u8; 65535];
+            // Where the requests with `rport` came from, by the branch of their Via (RFC 3581).
+            let mut sources: HashMap<String, SocketAddr> = HashMap::new();
             while !halt.load(Ordering::SeqCst) {
                 let Ok((n, from)) = socket.recv_from(&mut buf) else {
                     continue;
@@ -69,6 +76,13 @@ impl TestProxy {
                 };
                 match message {
                     SipMessage::Request(req) => {
+                        let via = req.headers.via().unwrap_or_default();
+                        if let Some(via) = via.first()
+                            && via.params.iter().any(|(name, _)| name == "rport")
+                            && let Some(branch) = branch_of(via)
+                        {
+                            sources.insert(branch, from);
+                        }
                         log.lock()
                             .unwrap()
                             .push(String::from_utf8_lossy(&buf[..n]).into_owned());
@@ -128,7 +142,10 @@ impl TestProxy {
                         else {
                             continue;
                         };
-                        if let Ok(to) = format!("{}:{}", via.host, via.port.unwrap_or(5060))
+                        let source = branch_of(&via).and_then(|b| sources.get(&b));
+                        if let Some(source) = source {
+                            let _ = socket.send_to(&buf[..n], source);
+                        } else if let Ok(to) = format!("{}:{}", via.host, via.port.unwrap_or(5060))
                             .parse::<SocketAddr>()
                         {
                             let _ = socket.send_to(&buf[..n], to);

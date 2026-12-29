@@ -17,6 +17,9 @@ internal interface NativeListener {
      * E2E text, an E2E state), null when there are none; [date] the Date header, null when there is none;
      * [messageStatus] the SIP status (0 when there was none); [messageReason] why it failed; [safetyNumber] of an E2E
      * trusted or key-changed event, else null. The arrays and strings are the listener's to keep.
+     *
+     * [iceStream]: the stream whose way ICE has lost, not found or got back ([change] 10, 11 and 12): 1 audio, 2 video;
+     * 0 for every other change.
      */
     @Suppress("LongParameterList")
     fun onEvent(
@@ -48,6 +51,7 @@ internal interface NativeListener {
         messageStatus: Int,
         messageReason: String,
         safetyNumber: String?,
+        iceStream: Int,
     )
 
     /** 20 ms of received audio, mono, at [sampleRate]. The array is the listener's to keep. */
