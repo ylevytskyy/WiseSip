@@ -537,7 +537,10 @@ impl Protection {
         let datagram = datagram.or(kept.as_deref());
         let remote = if reach.ice { to } else { path.remote };
         let to_remote = |out: Vec<Vec<u8>>| out.into_iter().map(|d| (d, remote)).collect();
+        // With ICE the association lives on, in Asterisk too. It may be silent because the phone at its
+        // other side is, and at a hello that it does not expect it restarts the stream to that one.
         if arrived.is_none()
+            && !reach.ice
             && let Some(dtls) = &srtp.dtls
         {
             path.look_for_loss(dtls.as_ref(), now);
@@ -1014,6 +1017,18 @@ mod tests {
                 "{patience:?}: {first} ms, then every {step} ms"
             );
         }
+    }
+
+    /// With ICE the association lives on, in Asterisk too: the far end may be silent because the one
+    /// that it is in a call with changes its network, and our hello would disturb it.
+    #[test]
+    fn with_ice_silence_begins_no_handshake() {
+        let reach = Reach { ice: true, ..HERE };
+        let mut protection = reinvited(true);
+        let begin = Instant::now();
+        let times = (1..=250).map(|n| begin + Duration::from_millis(20) * n);
+        let quiet = times.take_while(|now| protection.handshake(None, reach, *now).is_empty());
+        assert_eq!(quiet.count(), 250);
     }
 
     #[test]

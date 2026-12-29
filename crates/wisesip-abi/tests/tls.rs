@@ -107,6 +107,8 @@ fn a_struct_size_that_ends_before_ca_file_reads_it_as_null() {
         ice_reserved: 0,
         ice_servers: std::ptr::null(),
         ice_server_count: 0,
+        network_changes: 0,
+        network_reserved: 0,
     };
     let seen: std::sync::Arc<Seen> = Default::default();
     let callbacks = WsCallbacks {

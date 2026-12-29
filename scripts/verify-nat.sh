@@ -42,6 +42,12 @@
 #     v6only-abi       a call to Asterisk from there by a program in C, on the C interface alone, with SIP over UDP
 #     relay-v6         a client with IPv4 only calls Asterisk, whose media works over IPv6 only: through the TURN server, from its
 #                      IPv6 address. Then through one that refuses to give an address of each family, with `--ice relay`
+#     move-plain       ten phones on the C interface, half of them over TCP, with a call each to or from Asterisk: their device
+#                      goes from one router's network to the other's and back. Each call goes on, with sound within 5 s of the
+#                      signal, new credentials and new ports; every phone is registered again and takes a call after that.
+#                      Then two phones lose their connection for good: one stops at once, and one that follows after 30 s
+#     move-dtls-video  the same over TLS with DTLS keys and video; the phones call each other, and in the first move one
+#                      of each call is told 1 s after the other
 #
 # Exit 0: all passed. 1: one failed. 2: a check could not run. Logs and captures: .logs/nat/<stage>/.
 # WISESIP_NAT_CLI: a Linux CLI to test instead of building one, as a path under the repository.
@@ -53,10 +59,10 @@ source scripts/lib/ice-rig.sh
 source scripts/lib/routers-rig.sh
 source scripts/lib/families-rig.sh
 
-usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|v6only-abi|relay-v6>..." >&2; exit 2; }
+usage() { echo "usage: scripts/verify-nat.sh <stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|v6only-abi|relay-v6|move-plain|move-dtls-video>..." >&2; exit 2; }
 (( $# )) || usage
 for STAGE in "$@"; do
-  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|v6only-abi|relay-v6) ;; *) usage ;; esac
+  case "$STAGE" in stun|ice-audio|ice-audio-nomux|ice-fallback|nat-pbx|nat-direct|nat-incoming|relay-udp|relay-only|relay-abi|relay-long|relay-tcp|relay-tls|relay-tls-badcert|nat-dtls-video|nat-sdes-video|relay-dtls-video|relay-tls-video|ice-hold|ice-dtls-hold|path-cut|dual-cut-v4|dual-cut-v6|v6only-relay|v6only-nat64|v6only-abi|relay-v6|move-plain|move-dtls-video) ;; *) usage ;; esac
 done
 LOGS=.logs/nat
 mkdir -p "$LOGS"
@@ -80,7 +86,7 @@ if [[ -n "${WISESIP_NAT_CLI:-}" ]]; then
 else
   build_linux_cli >"$LOGS/build.log" 2>&1 || setup_error "the Linux build failed: $(tail -n 1 "$LOGS/build.log")"
 fi
-if [[ " $* " == *"-abi "* ]]; then
+if [[ " $* " == *"-abi "* || " $* " == *" move-"* ]]; then
   build_linux_c >"$LOGS/build-c.log" 2>&1 || setup_error "the build for C failed: $(tail -n 1 "$LOGS/build-c.log")"
 fi
 
@@ -206,7 +212,7 @@ stage_ice_direct() {
 # record <container> <name> [tcp]: everything UDP, or TCP, in its network, on every interface, until `recorded <name>`.
 record() {
   docker run -d --rm --init --cap-add NET_ADMIN --network "container:$NAT-$1" --name "$NAT-$2" \
-    -v "$PWD/$LOG_DIR:/logs" "$NAT_IMAGE" tcpdump -i any -U -s 0 -w "/logs/$2.pcap" "${3:-udp}" >/dev/null
+    -v "$PWD/$LOG_DIR:/logs" "$NAT_IMAGE" tcpdump -i any -U -B 32768 -s 0 -w "/logs/$2.pcap" "${3:-udp}" >/dev/null
   docker logs -f "$NAT-$2" >"$LOG_DIR/$2-tcpdump.log" 2>&1 &
   wait_for "$LOG_DIR/$2-tcpdump.log" "listening on" "the capture did not start"
 }
@@ -888,6 +894,123 @@ stage_four_relay() {
     || fail "the second TURN server did not refuse to give an address of each family"
 }
 
+# move_client <from> <to> <its router>: the client's device leaves the one inner network, and 1 s later it is on the other.
+# WISESIP_NAT_BREAK=stays: it does not leave the first.
+move_client() {
+  local on
+  [[ "${WISESIP_NAT_BREAK:-}" == stays ]] || docker network disconnect "$NAT-$1" "$NAT-client"
+  sleep 1
+  docker network connect "$NAT-$2" "$NAT-client"
+  nat_tool -- ip route replace default via "$(nat_ip "$NAT-$3" "$NAT-$2")"
+  CLIENT_IP="$(nat_ip "$NAT-client" "$NAT-$2")"
+  on="$(nat_tool -- ip -o -4 addr show scope global | awk '{ print $4 }' | paste -sd' ' -)"
+  # Else the calls could go on over the network that they were to lose.
+  [[ "${on%/*}" == "$CLIENT_IP" ]] || fail "the client is not on $NAT-$2 alone, but at $on"
+  echo "  the client is on $NAT-$2 only: $on"
+  [[ "${WISESIP_NAT_BREAK:-}" != no-signal ]] || return 0
+  if [[ -n "${4:-}" ]]; then  # those that were called are there first, and hear nothing until the others come
+    docker exec "$NAT-client" pkill -USR1 -xf '[^ ]*relay-call listen .*'
+    sleep "$4"
+    docker exec "$NAT-client" pkill -USR1 -xf '[^ ]*relay-call call .*'
+  else
+    docker exec "$NAT-client" pkill -USR1 -x relay-call
+  fi
+}
+
+stage_move() {  # <plain|dtls>
+  local LINUX_BIN=/work/target/release/relay-call first=1271 user options running=() ok=0 before verdict=0 said kind=audio contacts own target=9001
+  [[ "$1" == plain ]] || { first=1281; kind=video; }
+  docker exec "$NAT-pbx" asterisk -rx 'pjsip set logger on' >/dev/null
+  before="$(pbx_lines)"
+  record client capture2 "udp or tcp"
+  # With video the first five call the others: Asterisk's own offer of video is none that a phone takes. Those register first.
+  for user in $(seq "$(( first + 9 ))" -1 "$first"); do
+    options=(--user "$user" --password "test$user" --domain "$PBX_NAME" --ice on --stun "$SERVER_IP" --audio-source tone:440
+      --audio-sink "file:/work/$LOG_DIR/$user.wav" --then-answer)
+    [[ "${WISESIP_NAT_BREAK:-}" == not-followed ]] || options+=(--follow-network)
+    if [[ "$1" == dtls ]]; then options+=(--port 5071 --transport tls --ca-file "/work/$TURN_TLS/ca.crt" --dtls --video)
+    elif (( user % 2 )); then options+=(--port 5070)
+    else options+=(--port 5070 --transport tcp); fi
+    if [[ "$1" == dtls ]] && (( user < first + 5 )); then
+      target=$(( user + 5 )); wait_for "$LOG_DIR/$target.out" ' REGISTERED' "$target was not registered"
+    fi
+    if (( user < first + 5 )); then stamped client "$user" call "$target" --duration 600 "${options[@]}" & running+=($!)
+    else stamped client "$user" listen "${options[@]}" & running+=($!); fi
+  done
+  for user in $(seq "$(( first + 5 ))" "$(( first + 9 ))"); do
+    wait_for "$LOG_DIR/$user.out" ' REGISTERED' "$user was not registered"
+    [[ "$1" == dtls ]] || docker exec "$NAT-pbx" asterisk -rx "channel originate PJSIP/$user extension 9001@default" >/dev/null
+  done
+  for user in $(seq "$first" "$(( first + 9 ))"); do wait_for "$LOG_DIR/$user.out" ' SOUND' "$user has no sound"; done
+  sleep 3
+  if [[ "$1" == dtls ]]; then move_client in in2 router2 1; else move_client in in2 router2; fi
+  sleep 8
+  move_client in2 in router
+  sleep 8
+  docker exec "$NAT-pbx" asterisk -rx 'pjsip show contacts' >"$LOG_DIR/contacts.txt"
+  own="(${first%?}[1-9]|$(( first + 9 )))"
+  contacts="$(grep -cE "^ *Contact: +$own/" "$LOG_DIR/contacts.txt" || true) $(grep -cE "^ *Contact: +$own/.*@$ROUTER_OUT:" "$LOG_DIR/contacts.txt" || true)"
+  docker exec "$NAT-pbx" asterisk -rx 'channel request hangup all' >/dev/null
+  sleep 1
+  for user in $(seq "$first" "$(( first + 9 ))"); do
+    docker exec "$NAT-pbx" asterisk -rx "channel originate PJSIP/$user application Milliwatt" >/dev/null
+  done
+  sleep 3
+  docker exec "$NAT-pbx" asterisk -rx 'channel request hangup all' >/dev/null
+  sleep 1
+  docker exec "$NAT-client" pkill -x relay-call || true  # one that waits for a call that did not come
+  for user in "${running[@]}"; do wait "$user" || true; done
+  recorded capture2
+  docker logs "$NAT-pbx" 2>&1 | tail -n +"$(( before + 1 ))" >"$LOG_DIR/asterisk.log"
+  said="$(python3 -I scripts/nat-move-check.py "$LOG_DIR/capture2.pcap" "$LOG_DIR" "$LOG_DIR/asterisk.log" "$kind" "$first" "$ROUTER_OUT" "$ROUTER2_OUT" "$ROUTER_OUT")" || verdict=$?
+  (( verdict != 2 )) || setup_error "$said"
+  sed 's/^/  /' <<<"$said"
+  [[ "$contacts" == "10 10" ]] || { ok=1; echo "  contacts at Asterisk, and those at the present address: $contacts, not 10 each"; }
+  for user in $(seq "$first" "$(( first + 9 ))"); do
+    said="$(python3 -I scripts/lib/tone-share.py "$LOG_DIR/$user.wav" 440 5 15 2>&1)" || { ok=1; echo "  $user: $said"; continue; }
+    (( said >= 90 )) || { ok=1; echo "  $user: $said % of the last 5 s is the tone"; }
+  done
+  (( verdict == 0 && ok == 0 )) || fail "not every phone went on in the other network"
+}
+
+# Two phones over TCP lose their connection in the middle of a call, and nobody tells them of a network: the one that does not follow
+# the device stops at once, the other after 30 s. WISESIP_NAT_BREAK=baseline: only the first, for a version that knows no other.
+stage_lost() {
+  local LINUX_BIN=/work/target/release/relay-call user running=() options ended stopped ok=0 users=(1271 1272)
+  [[ "${WISESIP_NAT_BREAK:-}" != baseline ]] || users=(1271)
+  for user in "${users[@]}"; do
+    options=(); [[ "$user" == 1271 ]] || options=(--follow-network)
+    stamped client "lost-$user" call 9001 --duration 5 --user "$user" --password "test$user" --domain "$PBX_NAME" --port 5070 \
+      --transport tcp --ice on --stun "$SERVER_IP" --audio-source tone:440 --then-answer ${options[@]+"${options[@]}"} & running+=($!)
+  done
+  for user in "${users[@]}"; do wait_for "$LOG_DIR/lost-$user.out" ' SOUND' "$user has no sound"; done
+  # A device closes the connections of a network that goes. Here the first message after this, the phone's BYE, gets a reset.
+  nat_tool -- iptables -I OUTPUT -p tcp --dport 5070 -j REJECT --reject-with tcp-reset
+  for user in "${users[@]}"; do wait_for "$LOG_DIR/lost-$user.out" ' ENDED' "the call of $user did not end"; done
+  docker network disconnect "$NAT-in" "$NAT-client"
+  docker network connect "$NAT-in2" "$NAT-client"
+  nat_tool -- ip route replace default via "$(nat_ip "$NAT-router2" "$NAT-in2")"
+  # Both lose it at the same moment, and the first tells its end of the call at once.
+  ended="$(awk '/ ENDED /{ print $1; exit }' "$LOG_DIR/lost-1271.out")"
+  for user in "${users[@]}"; do
+    for _ in $(seq 45); do ! grep -q ' STOPPED' "$LOG_DIR/lost-$user.out" || break; sleep 1; done
+    stopped="$(awk '/ STOPPED/{ print $1; exit }' "$LOG_DIR/lost-$user.out")"
+    if [[ -z "$stopped" ]]; then echo "  $user did not stop"; ok=1; continue; fi
+    stopped="$(awk -v a="$ended" -v b="$stopped" 'BEGIN { printf "%.1f", b - a }')"
+    echo "  $user, $([[ "$user" == 1271 ]] && echo "which does not follow the device" || echo "which is told of no network"): stopped $stopped s after it lost its connection"
+    if [[ "$user" == 1271 ]]; then awk -v t="$stopped" 'BEGIN { exit !(t < 3) }' || ok=1
+    else awk -v t="$stopped" 'BEGIN { exit !(t > 28 && t < 33) }' || ok=1; fi
+  done
+  docker exec "$NAT-client" pkill -x relay-call || true
+  for user in "${running[@]}"; do wait "$user" || true; done
+  nat_tool -- iptables -D OUTPUT -p tcp --dport 5070 -j REJECT --reject-with tcp-reset
+  docker network disconnect "$NAT-in2" "$NAT-client"
+  docker network connect "$NAT-in" "$NAT-client"
+  nat_tool -- ip route replace default via "$(nat_ip "$NAT-router" "$NAT-in")"
+  CLIENT_IP="$(nat_ip "$NAT-client" "$NAT-in")"
+  (( ok == 0 )) || fail "a phone without a connection did not stop when it had to"
+}
+
 for STAGE in "$@"; do
   LOG_DIR="$LOGS/$STAGE${WISESIP_NAT_BREAK:+-$WISESIP_NAT_BREAK}"
   rm -rf "$LOG_DIR"
@@ -986,6 +1109,11 @@ for STAGE in "$@"; do
     relay-v6)
       rig four
       stage_four_relay
+      echo "PASS $STAGE" ;;
+    move-plain|move-dtls-video)
+      rig routers
+      if [[ "$STAGE" == move-dtls-video ]]; then stage_move dtls
+      else [[ "${WISESIP_NAT_BREAK:-}" == baseline ]] || stage_move plain; stage_lost; fi
       echo "PASS $STAGE" ;;
     relay-tls-badcert)
       rig routers

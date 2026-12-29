@@ -53,6 +53,8 @@ fn start(
         ice_reserved: 0,
         ice_servers: ptr::null(),
         ice_server_count: 0,
+        network_changes: 0,
+        network_reserved: 0,
     };
     let seen: Arc<Seen> = Arc::default();
     let callbacks = WsCallbacks {

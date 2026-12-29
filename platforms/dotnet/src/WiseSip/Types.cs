@@ -212,6 +212,13 @@ namespace WiseSip
         /// running phone. Like every list in a record, two of them are equal only when they are the same object.
         /// </summary>
         public IReadOnlyList<IceServer> IceServers { get; init; } = Array.Empty<IceServer>();
+
+        /// <summary>
+        /// Whether the phone goes on when the device moves to another network. Without it a phone that loses its connection to the server
+        /// stops. With it the app calls <see cref="Phone.NetworkChanged"/> when there is another network, and a registered phone that
+        /// has lost its connection waits 30 s for that. The library does not watch the networks of the device itself.
+        /// </summary>
+        public bool FollowsNetworkChanges { get; init; }
     }
 
     /// <summary>The registration as it is now. <see cref="SipStatus"/> is the registrar's refusal, null when there is none.</summary>

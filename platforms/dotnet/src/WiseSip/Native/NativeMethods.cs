@@ -70,6 +70,9 @@ namespace WiseSip.Native
         internal static partial int ws_phone_set_ice_servers(PhoneHandle phone, WsIceServer** servers, nuint count);
 
         [LibraryImport(Library)]
+        internal static partial int ws_phone_network_changed(PhoneHandle phone);
+
+        [LibraryImport(Library)]
         internal static partial int ws_phone_push_audio(PhoneHandle phone, short* samples, nuint frames, uint sample_rate, uint channels);
 
         [LibraryImport(Library)]
@@ -124,8 +127,11 @@ namespace WiseSip.Native
         [LibraryImport(Library, EntryPoint = "ws_phone_set_ice_servers")]
         private static partial int set_ice_servers_of_null(nint phone, nint servers, nuint count);
 
+        [LibraryImport(Library, EntryPoint = "ws_phone_network_changed")]
+        private static partial int network_changed_of_null(nint phone);
+
         /// <summary>
-        /// The functions that an older library with the same <c>ws_abi_version</c> lacks. One without the last does not know the ICE of an
+        /// The functions that an older library with the same <c>ws_abi_version</c> lacks. One without <c>ws_phone_set_ice_servers</c> does not know the ICE of an
         /// account either: a phone of <see cref="Ice.RelayOnly"/> would call without ICE, past the relay. They are called, as only a call
         /// finds a function the way every later call does (also when the app resolves the library itself).
         /// </summary>
@@ -148,6 +154,7 @@ namespace WiseSip.Native
             Check("ws_bridge_hold_call", static () => hold_call_of_null(0, 0, 0));
             Check("ws_bridge_merge_calls", static () => merge_calls_of_null(0, 0, 0, 0));
             Check("ws_phone_set_ice_servers", static () => set_ice_servers_of_null(0, 0, 0));
+            Check("ws_phone_network_changed", static () => network_changed_of_null(0));
             return missing;
         }
 

@@ -50,7 +50,7 @@ internal object Native {
             "phoneStart" to {
                 phoneStart(
                     "", "", "", -1, 0, 0, null, 0, 0L, null, null, null, null, 0, 0,
-                    0, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray(), Nobody,
+                    0, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray(), 0, Nobody,
                 )
             },
             "phoneStop" to { phoneStop(0L) },
@@ -77,6 +77,7 @@ internal object Native {
             "setMuted" to { setMuted(0L, false) },
             "setCameraEnabled" to { setCameraEnabled(0L, false) },
             "setInputs" to { setInputs(0L, 0, 0) },
+            "networkChanged" to { networkChanged(0L) },
             "setIceServers" to { setIceServers(0L, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray()) },
             "stats" to { stats(0L, 0L) },
             "pushAudio" to { pushAudio(0L, ShortArray(0), -1, 0, 0) },
@@ -123,6 +124,8 @@ internal object Native {
      * TLS), host, port (0 for the usual one), and the user name and password of a TURN server ("" for STUN). A server
      * that cannot be, or arrays of different lengths, are refused with `WS_ERR_INVALID_ARGUMENT`; an unknown kind, and
      * a second STUN server, with `WS_ERR_UNSUPPORTED`.
+     * [networkChanges]: 0, the phone stops when it loses its connection; 1, it waits for [networkChanged] and goes on.
+     * Any other value is refused with `WS_ERR_UNSUPPORTED`.
      */
     @Suppress("LongParameterList")
     external fun phoneStart(
@@ -147,10 +150,11 @@ internal object Native {
         icePorts: IntArray,
         iceUsers: Array<String>,
         icePasswords: Array<String>,
+        networkChanges: Int,
         listener: NativeListener,
     ): Long
 
-    /** A phone without ICE. */
+    /** A phone without ICE that does not follow the device to another network. */
     @Suppress("LongParameterList")
     fun phoneStart(
         user: String,
@@ -172,7 +176,7 @@ internal object Native {
     ): Long = phoneStart(
         user, password, domain, port, transport, playbackRate, outboundProxy, toneHz, bridge, messageTypes, caFile,
         e2eKey, e2eState, mediaEncryption, keyExchange,
-        0, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray(), listener,
+        0, IntArray(0), emptyArray(), IntArray(0), emptyArray(), emptyArray(), 0, listener,
     )
 
     /** A phone without media encryption. */
@@ -288,6 +292,9 @@ internal object Native {
     external fun setMuted(phone: Long, muted: Boolean): Int
     external fun setCameraEnabled(phone: Long, enabled: Boolean): Int
     external fun setInputs(phone: Long, audio: Int, video: Int): Int
+
+    /** The device is on another network, and the phone goes on from there: `WS_ERR_WRONG_STATE` when it was not made to. */
+    external fun networkChanged(phone: Long): Int
 
     /**
      * Another list of servers for ICE, as in [phoneStart], in place of the phone's: for the calls that begin after it.

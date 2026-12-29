@@ -160,6 +160,7 @@ class Accounts:
             key_exchange=account.key_exchange,
             ice=account.ice,
             ice_servers=account.ice_servers,
+            follows_network_changes=account.follows_network_changes,
             _bridge=bridge.handle,
             _core_factory=self._core_factory,
         )

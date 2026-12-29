@@ -866,3 +866,18 @@ fn our_bye_while_the_reinvite_is_unanswered_hands_out_its_487_once() {
         );
     }
 }
+
+#[test]
+fn a_move_ends_the_wait_for_the_ack_of_the_reinvite() {
+    for side in SIDES {
+        let t0 = Instant::now();
+        let (mut f, _, _) = answered(side, t0);
+        f.call.moved(Uri::new("sip:1001@203.0.113.9:41000"));
+        let ctx = format!("{side:?}");
+        assert_eq!(f.call.next_timeout(), None, "{ctx}");
+        assert!(f.call.may_reinvite(), "{ctx}");
+        let later = t0 + Duration::from_secs(40);
+        assert_eq!(f.call.handle_timeout(later), None, "{ctx}");
+        assert!(f.call.bye().is_some(), "{ctx}: the call stands");
+    }
+}

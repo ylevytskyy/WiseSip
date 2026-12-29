@@ -131,13 +131,16 @@ internal class Server(
 internal class SipServer(
     private val answer: String? = null,
     val offers: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
-) : Udp({ packet -> listOfNotNull(replyTo(String(packet), answer, offers)?.toByteArray()) }) {
+    /** The Contact of every REGISTER. */
+    val contacts: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
+) : Udp({ packet -> listOfNotNull(replyTo(String(packet), answer, offers, contacts)?.toByteArray()) }) {
     private companion object {
-        fun replyTo(request: String, answer: String?, offers: MutableList<String>): String? {
+        fun replyTo(request: String, answer: String?, offers: MutableList<String>, contacts: MutableList<String>): String? {
             val lines = request.substringBefore("\r\n\r\n").split("\r\n")
             val method = lines[0].substringBefore(' ')
             if (method == "ACK" || method == "SIP/2.0" || method.isBlank()) return null
             fun of(name: String) = lines.filter { it.startsWith("$name:", ignoreCase = true) }
+            if (method == "REGISTER") contacts += of("Contact")
             var body = ""
             var status = "200 OK"
             if (method == "INVITE") {

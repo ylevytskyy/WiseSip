@@ -33,6 +33,8 @@ int main(void) {
   WsStatus (*set_ice_servers)(WsPhone *, const WsIceServer *const *, size_t) =
       (__typeof__(ws_phone_set_ice_servers) *)0;
   (void)set_ice_servers;
+  WsStatus (*network_changed)(WsPhone *) = (__typeof__(ws_phone_network_changed) *)0;
+  (void)network_changed;
   SIZE(WsRegistration);
   FIELD(WsRegistration, struct_size);
   FIELD(WsRegistration, state);
@@ -105,6 +107,8 @@ int main(void) {
   FIELD(WsPhoneConfig, ice_reserved);
   FIELD(WsPhoneConfig, ice_servers);
   FIELD(WsPhoneConfig, ice_server_count);
+  FIELD(WsPhoneConfig, network_changes);
+  FIELD(WsPhoneConfig, network_reserved);
   SIZE(WsIceServer);
   FIELD(WsIceServer, struct_size);
   FIELD(WsIceServer, kind);
@@ -171,6 +175,8 @@ int main(void) {
   CONSTANT(WS_MEDIA_ENCRYPTION_REQUIRED);
   CONSTANT(WS_KEY_EXCHANGE_SDES);
   CONSTANT(WS_KEY_EXCHANGE_DTLS);
+  CONSTANT(WS_NETWORK_CHANGES_OFF);
+  CONSTANT(WS_NETWORK_CHANGES_ON);
   CONSTANT(WS_ICE_OFF);
   CONSTANT(WS_ICE_ON);
   CONSTANT(WS_ICE_RELAY_ONLY);

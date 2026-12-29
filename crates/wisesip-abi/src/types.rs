@@ -38,6 +38,9 @@ pub const WS_MEDIA_ENCRYPTION_OPTIONAL: i32 = 1;
 pub const WS_MEDIA_ENCRYPTION_REQUIRED: i32 = 2;
 pub const WS_KEY_EXCHANGE_SDES: i32 = 0;
 pub const WS_KEY_EXCHANGE_DTLS: i32 = 1;
+pub const WS_NETWORK_CHANGES_OFF: i32 = 0;
+pub const WS_NETWORK_CHANGES_ON: i32 = 1;
+
 pub const WS_ICE_OFF: i32 = 0;
 pub const WS_ICE_ON: i32 = 1;
 pub const WS_ICE_RELAY_ONLY: i32 = 2;
@@ -220,6 +223,9 @@ pub struct WsPhoneConfig {
     pub ice_reserved: i32,
     pub ice_servers: *const *const WsIceServer,
     pub ice_server_count: usize,
+    // Appended for a device that changes its network: off.
+    pub network_changes: i32,
+    pub network_reserved: i32,
 }
 
 #[repr(C)]

@@ -709,7 +709,8 @@ internal class NativeCoreBridge private constructor(
                     account.user, account.password, account.domain, account.port,
                     account.transport.code, playbackRate, account.outboundProxy, toneHz, bridge, messageTypes?.joinToString(","),
                     account.caFile, endToEnd?.key, endToEnd?.state, encryption.mediaEncryption, encryption.keyExchange,
-                    account.ice.code, servers.kinds, servers.hosts, servers.ports, servers.users, servers.passwords, core.listener,
+                    account.ice.code, servers.kinds, servers.hosts, servers.ports, servers.users, servers.passwords,
+                    0, core.listener,
                 )
                 core.handle.open(phone)
             } catch (e: NativeException) {

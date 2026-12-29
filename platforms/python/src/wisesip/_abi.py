@@ -51,6 +51,8 @@ WS_MEDIA_ENCRYPTION_OPTIONAL = 1
 WS_MEDIA_ENCRYPTION_REQUIRED = 2
 WS_KEY_EXCHANGE_SDES = 0
 WS_KEY_EXCHANGE_DTLS = 1
+WS_NETWORK_CHANGES_OFF = 0
+WS_NETWORK_CHANGES_ON = 1
 WS_ICE_OFF = 0
 WS_ICE_ON = 1
 WS_ICE_RELAY_ONLY = 2
@@ -267,6 +269,9 @@ class WsPhoneConfig(Structure):
         ("ice_reserved", c_int32),
         ("ice_servers", POINTER(POINTER(WsIceServer))),
         ("ice_server_count", c_size_t),
+        # appended for a device that changes its network; 0: the phone stops with its connection
+        ("network_changes", c_int32),
+        ("network_reserved", c_int32),
     ]
 
 
@@ -361,6 +366,7 @@ def _declare(lib: ctypes.CDLL) -> None:
             WsStatus,
             [WsPhonePtr, POINTER(POINTER(WsIceServer)), c_size_t],
         ),
+        "ws_phone_network_changed": (WsStatus, [WsPhonePtr]),
         "ws_phone_push_audio": (
             WsStatus,
             [WsPhonePtr, c_void_p, c_size_t, c_uint32, c_uint32],

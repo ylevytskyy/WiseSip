@@ -16,6 +16,7 @@ use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, IceNews, IceWatch,
     KeysFailed, MediaHandle, SilenceGuard,
 };
+use crate::moving::Moves;
 use crate::state::CallId;
 use crate::video::{VideoHandle, VideoOptions, VideoReport, VideoSession};
 use std::{
@@ -690,6 +691,8 @@ impl Client {
         let mut dtmf_due = (!options.dtmf.is_empty())
             .then(|| tokio::time::Instant::from_std(answered_at + options.dtmf_at));
         let mut ice = IceWatch::new(&media, video_handle.as_ref());
+        let mut proxy = proxy;
+        let mut moves = Moves::new(&self.driver);
         let ended = loop {
             // Counted at the sockets of every stream; not while the far end holds the call.
             let silent_at = silence
@@ -745,6 +748,12 @@ impl Client {
                     media.end_sending();
                     let _ = self.hang_up_silent(&mut call, proxy).await;
                     break Ok(EndReason::NoMediaKeys);
+                }
+                news = moves.next() => {
+                    let video = video_handle.as_ref();
+                    self.move_call(
+                        news, &mut moves, &account.user, &mut call, &mut proxy, &mut reoffers, &media, video,
+                    );
                 }
                 news = ice.changed() => {
                     for news in news {

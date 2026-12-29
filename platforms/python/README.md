@@ -87,6 +87,8 @@ Phone("1001", "secret", "pbx.example.com", ice="on", ice_servers=servers)
   the default. `Account` takes both settings too.
 - `phone.set_ice_servers(servers)` replaces the servers while the phone runs, for the calls that begin afterwards.
 - `call.audio_path` and `call.video_path` are `MediaPath.INTERRUPTED` or `MediaPath.FAILED` when the way is lost or was not found.
+- With `follows_network_changes=True` the phone and its calls go on in another network: call `phone.network_changed()` when the device has one.
+  Without it the phone stops when its connection is lost.
 - More in [Calls through NAT](../../docs/nat.md#from-net-and-python).
 
 ## Several accounts

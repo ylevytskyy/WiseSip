@@ -8,7 +8,8 @@
  * the audio and video threads of the running call. Inside a callback only these may be called:
  * ws_frame_*, ws_status_text, ws_abi_version, ws_phone_push_audio, ws_phone_push_video,
  * ws_bridge_push_audio, ws_phone_set_muted, ws_phone_set_camera_enabled,
- * ws_phone_set_ice_servers, and the commands ws_phone_dial and ws_call_* except ws_call_stats.
+ * ws_phone_set_ice_servers, ws_phone_network_changed, and the commands ws_phone_dial and ws_call_*
+ * except ws_call_stats.
  * ws_phone_stop, ws_bridge_stop, ws_call_stats, ws_callbacks_close and the functions ws_e2e_*
  * called inside a callback do nothing and return WS_ERR_IN_CALLBACK.
  *
@@ -161,6 +162,12 @@ enum {
 enum {
   WS_KEY_EXCHANGE_SDES = 0, /* in the session description (RFC 4568): the SIP servers see them */
   WS_KEY_EXCHANGE_DTLS = 1  /* by a DTLS handshake on the media path (RFC 5763) */
+};
+
+/* WsPhoneConfig.network_changes: whether the phone goes on when the device changes its network */
+enum {
+  WS_NETWORK_CHANGES_OFF = 0,
+  WS_NETWORK_CHANGES_ON = 1
 };
 
 /* WsPhoneConfig.ice: whether calls look for a way through routers (ICE, RFC 8445) */
@@ -455,6 +462,17 @@ typedef struct {
    * WS_ICE_SERVER_STUN, WS_ICE_SERVER_TURN_TLS in a library built without TLS. */
   const WsIceServer *const *ice_servers;
   size_t ice_server_count;
+  /* What the phone does when the device moves to another network (Wi-Fi to mobile data), chosen when
+   * it starts; a struct_size that ends before the field reads it as Off. An unknown value makes
+   * ws_phone_start answer WS_ERR_UNSUPPORTED. Off: a phone that loses its connection to the server
+   * stops (WS_REG_LOST, WS_EVENT_STOPPED). On: the app says with ws_phone_network_changed when there is
+   * another network, and the phone goes on from there. A phone that has registered and then loses its
+   * connection waits 30 s for that, and stops when it does not come; the library does not watch
+   * the networks of the device itself. It works with and without ICE. A library older than this
+   * header does not know the field and stops as with Off; it does not export
+   * ws_phone_network_changed either. */
+  int32_t network_changes; /* WS_NETWORK_CHANGES_* */
+  int32_t network_reserved; /* 0 */
 } WsPhoneConfig;
 
 /* WsPicture.format */
@@ -545,6 +563,21 @@ WsStatus ws_phone_set_inputs(WsPhone *phone, int32_t audio, int32_t video);
  * It needs a library of the release of this header. ws_abi_version is 2 with and without it, so
  * it cannot tell: an older library does not export it. */
 WsStatus ws_phone_set_ice_servers(WsPhone *phone, const WsIceServer *const *servers, size_t count);
+
+/* The device is on another network now, and can reach the server from it: call it when the new network
+ * is there, not when the old one goes. The phone connects anew, also when its old connection still
+ * seems to work, and tries for 30 s. It registers again, which is told as another
+ * WS_EVENT_REGISTRATION with WS_REG_REGISTERED, and takes back the address it had before. An answered
+ * call goes on as the same call: the phone tells the far end its new address, with new ICE if it has
+ * ICE, and nothing is heard until the far end has agreed. A call that nothing repairs ends with
+ * WS_END_MEDIA_TIMEOUT. A call that has not been answered yet ends. Until the phone is connected
+ * again, ws_phone_dial gives a call that ends at once with WS_END_NETWORK; a hold or resume
+ * waits, and a hang-up ends the call at once.
+ * It waits for nothing. Several calls in a row are one move, to the last network. A phone that
+ * is still connecting or registering does it afterwards. WS_ERR_WRONG_STATE for a phone with
+ * WS_NETWORK_CHANGES_OFF, WS_ERR_STOPPED once the phone has stopped.
+ * It needs a library of the release of this header, as ws_phone_set_ice_servers does. */
+WsStatus ws_phone_network_changed(WsPhone *phone);
 
 /* WHAT IS SENT of what ws_phone_push_audio, ws_phone_push_video and ws_bridge_push_audio are given:
  * what counts is when the function is called, not when the sound or picture was captured. Old

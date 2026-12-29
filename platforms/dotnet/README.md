@@ -81,6 +81,8 @@ Account account = new("1001", "secret", "sip.example.com")
 - `phone.SetIceServers(servers)` replaces the servers while the phone runs, for the calls that begin afterwards.
 - `call.AudioPath` and `call.VideoPath` are `MediaPath.Interrupted` or `MediaPath.Failed` when the way is lost or was not found, and raise
   `PropertyChanged`.
+- With `FollowsNetworkChanges = true` in the account the phone and its calls go on in another network: call `phone.NetworkChanged()` when the
+  device has one. Without it the phone stops when its connection is lost.
 - More in [Calls through NAT](../../docs/nat.md#from-net-and-python).
 
 ## Several accounts

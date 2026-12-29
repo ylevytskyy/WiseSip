@@ -18,7 +18,7 @@ A phone behind a router gets media both ways if its server sends back to where m
 
 **Hold names the chosen pair alone (R7),** as RFC 8839 has it. Asterisk 22 takes the shorter list for a new session and starts ICE again. We had meant to go on listing every address, against the RFC, to keep it from that. An experiment decided otherwise: when our consent checks carry the nomination, Asterisk completes each new start (20 of 20 calls), and without it none (0 of 12). So the side that nominated repeats that in its consent checks.
 
-**Waiting for a new network is a setting of its own, off by default (R8).** This is decided and not built. A phone whose connection is lost stops at once today, and apps may rely on it. With the setting on it will wait up to 30 s to be told of a new network. It will not depend on ICE, since registering again helps every account.
+**Waiting for a new network is a setting of its own, off by default (R8).** A phone whose connection is lost stops at once without it, and apps may rely on that. With the setting on it waits up to 30 s to be told of a new network, connects from there, registers again and sends each call a new description. It does not depend on ICE, since registering again helps every account. The app gives the signal: C, .NET and Python have it, and iOS and Android, where the SDK is to notice the change itself, do not yet. Asterisk 22 takes the new description in the same call, and keeps the DTLS keys. A phone does not start ICE again while it still looks for a way, because Asterisk ignores that.
 
 **What we took on later,** each accepted on 2026-12-26 or 2026-12-28:
 
@@ -29,6 +29,6 @@ A phone behind a router gets media both ways if its server sends back to where m
 - **A TURN server that refuses to give both families** is asked again for one, and the call waits longer for that, up to 2 s for the relay in place of 1 s. A phone without IPv4 may have looked for the prefix of its NAT64 for a second before.
 - **Behind a NAT64 without a STUN or TURN server,** a call to a far end without ICE has sound both ways only if that end sends media back to where it came from.
 
-**Known limits.** No trickle ICE, no ICE over TCP and no TURN over DTLS. A call does not move to another network yet. We have tested with Linux routers, coturn 4.18 and Asterisk 22 only.
+**Known limits.** No trickle ICE, no ICE over TCP and no TURN over DTLS. On iOS and Android a call does not move to another network yet. We have tested with Linux routers, coturn 4.18 and Asterisk 22 only.
 
 **Enforcement.** `wisesip-ice` forbids `unsafe` code. Its messages are checked against the vectors of RFC 5769 and fuzzed. `scripts/verify-nat.sh` makes the calls through routers, relays and networks of one family in Docker; its stages are listed in [the guide](../nat.md#the-live-checks).

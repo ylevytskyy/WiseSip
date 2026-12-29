@@ -3,7 +3,7 @@
 //! Each phone has a tokio runtime of its own, on which the Core runs, and one thread that
 //! delivers its events. Nothing is deferred while the phone is still connecting: a dial is
 //! refused as not registered and a command on a call as no such call. Only the switches, the
-//! inputs and a new list of ICE servers are kept, and applied once the phone is up.
+//! inputs, a new list of ICE servers and another network are kept, and applied once the phone is up.
 
 use crate::{
     bridge::{self, Hub, Membership},
@@ -77,6 +77,8 @@ struct Inner {
     inputs: (AudioInput, VideoInput),
     /// The ICE servers that were set while the phone was still connecting.
     servers: Option<IceServers>,
+    /// The device changed its network while the phone was still connecting.
+    network_changed: bool,
     /// `ws_phone_stop` was called while the phone was still connecting.
     stop_requested: bool,
 }
@@ -94,6 +96,8 @@ pub struct WsPhone {
     events: Mutex<Option<JoinHandle<()>>>,
     /// The Bridge this phone's audio goes through, when its config named one.
     pub(crate) bridge: Option<Membership>,
+    /// The phone goes on in another network.
+    follows: bool,
     /// The tone of audio input 1 of ws_phone_set_inputs.
     tone_hz: u32,
     /// What the E2E functions use; `None` for a phone started without a key.
@@ -262,6 +266,22 @@ async fn connect(account: &Account, ca_file: Option<&str>) -> std::io::Result<Cl
     Ok(Client::new(driver))
 }
 
+/// `client`, which goes on when the device changes its network. Its new connections over TLS are
+/// verified as the first was.
+fn following(
+    client: Client,
+    transport: Transport,
+    ca_file: Option<&str>,
+) -> Result<Client, String> {
+    #[cfg(feature = "tls")]
+    if transport == Transport::Tls {
+        let provider = tls_provider(ca_file).map_err(|e| e.to_string())?;
+        return Ok(client.with_network_changes(Some(Arc::new(provider))));
+    }
+    let _ = (transport, ca_file);
+    Ok(client.with_network_changes(None))
+}
+
 /// Where the phone's events come from: the Core's phone, or its `SecurePhone`.
 enum Source {
     Plain(tokio_mpsc::UnboundedReceiver<PhoneEvent>),
@@ -364,6 +384,7 @@ async fn run(
     ca_file: Option<String>,
     encryption: Encryption,
     (ice, servers): (Ice, IceServers),
+    follows: bool,
     media: PhoneMedia,
     bridge: Option<Membership>,
     inner: Arc<Mutex<Inner>>,
@@ -380,6 +401,10 @@ async fn run(
                 Ok(Ok(client)) => encryption
                     .apply(client)
                     .and_then(|client| ice::apply(client, ice, servers, ca_file.as_deref()))
+                    .and_then(|client| match follows {
+                        true => following(client, config.account.transport, ca_file.as_deref()),
+                        false => Ok(client),
+                    })
                     .map_err(Some),
                 Ok(Err(e)) => Err(unreachable(&e)),
                 Err(_) => Err(unreachable(&"the connection timed out")),
@@ -445,6 +470,9 @@ async fn run(
         if let Some(servers) = inner.servers.take() {
             // It is refused only by a phone that has stopped.
             let _ = handle.set_ice_servers(servers);
+        }
+        if inner.network_changed {
+            let _ = handle.network_changed();
         }
         if inner.stop_requested {
             handle.stop();
@@ -669,6 +697,11 @@ unsafe fn build(
         setting(offset_of!(WsPhoneConfig, key_exchange)),
     )?;
     let ice = ice::setting(setting(offset_of!(WsPhoneConfig, ice)))?;
+    let follows = match setting(offset_of!(WsPhoneConfig, network_changes)) {
+        WS_NETWORK_CHANGES_OFF => false,
+        WS_NETWORK_CHANGES_ON => true,
+        _ => return Err(WS_ERR_UNSUPPORTED),
+    };
     let servers = unsafe {
         read_within(config, config_size, offset_of!(WsPhoneConfig, ice_servers)).zip(read_within(
             config,
@@ -798,6 +831,7 @@ unsafe fn build(
         link: Link::Starting,
         inputs: (AudioInput::Feed, VideoInput::Feed),
         servers: None,
+        network_changed: false,
         stop_requested: false,
     }));
     let (events_tx, events_rx) = std_mpsc::channel();
@@ -825,6 +859,7 @@ unsafe fn build(
         ca_file,
         encryption,
         (ice, servers),
+        follows,
         media,
         membership.clone(),
         inner.clone(),
@@ -841,6 +876,7 @@ unsafe fn build(
         stopping,
         events: Mutex::new(Some(events)),
         bridge: membership,
+        follows,
         tone_hz,
         e2e: e2e_shared,
     })
@@ -983,6 +1019,23 @@ pub unsafe extern "C" fn ws_phone_set_ice_servers(
         }
         Link::Running(handle) => answer(handle.set_ice_servers(servers)),
         Link::Gone => WS_ERR_STOPPED,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ws_phone_network_changed(phone_ptr: *mut WsPhone) -> WsStatus {
+    let Some(phone) = (unsafe { phone(phone_ptr) }) else {
+        return WS_ERR_INVALID_ARGUMENT;
+    };
+    let mut inner = locked(&phone.inner);
+    match &inner.link {
+        Link::Gone => WS_ERR_STOPPED,
+        Link::Starting if !phone.follows => WS_ERR_WRONG_STATE,
+        Link::Starting => {
+            inner.network_changed = true;
+            WS_OK
+        }
+        Link::Running(handle) => answer(handle.network_changed()),
     }
 }
 

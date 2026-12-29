@@ -160,6 +160,9 @@ class FakeCore(FakeHandle):
     def set_ice_servers(self, servers: tuple[IceServer, ...]) -> None:
         self.commands.append(("set_ice_servers", servers))
 
+    def network_changed(self) -> None:
+        self.commands.append(("network_changed",))
+
     async def stop(self) -> None:
         if self._stopped:
             return

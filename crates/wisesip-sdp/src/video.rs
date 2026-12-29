@@ -68,6 +68,32 @@ pub fn call_offer(local: &LocalAudio, video: &LocalVideo) -> SessionDescription 
     offer
 }
 
+/// Say in `description`, ours, that we receive at `audio` and `video` now, each at the address that
+/// suits a far end `far`, if that is known. A line with ICE gets their part of it, and one without
+/// stays so. Nothing else changes: the formats, directions, keys and the name of the session.
+pub fn move_to(
+    description: &mut SessionDescription,
+    audio: &LocalAudio,
+    video: Option<&LocalVideo>,
+    far: [Option<IpAddr>; 2],
+) {
+    let session = audio.receives_at(far[0]);
+    let sound = description.media.iter().position(is_live_audio);
+    description.connection = Some(Connection::new(session.ip()));
+    for (index, line) in description.media.iter_mut().enumerate() {
+        let (ours, part, at) = match (&line.kind, video) {
+            _ if Some(index) == sound => (session, &audio.ice, far[0]),
+            (MediaKind::Video, Some(video)) if line.port != 0 => {
+                (video.receives_at(audio, far[1]), &video.ice, far[1])
+            }
+            _ => continue,
+        };
+        line.port = ours.port();
+        line.connection = (ours.ip() != session.ip()).then(|| Connection::new(ours.ip()));
+        ice::move_to(line, part.as_ref(), at);
+    }
+}
+
 /// Our video line in `session`, which has the audio's address.
 fn video_line(
     ours: SocketAddr,

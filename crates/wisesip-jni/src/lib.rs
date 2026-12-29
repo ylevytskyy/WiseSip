@@ -35,9 +35,10 @@ use wisesip::{
     ws_call_decline, ws_call_hang_up, ws_call_hold, ws_call_resume, ws_call_send_dtmf,
     ws_call_stats, ws_e2e_accept_identity, ws_e2e_export, ws_e2e_reject_identity,
     ws_e2e_safety_number, ws_e2e_send_text, ws_frame_copy, ws_frame_height, ws_frame_release,
-    ws_frame_retain, ws_frame_width, ws_phone_dial, ws_phone_push_audio, ws_phone_push_video,
-    ws_phone_send_message, ws_phone_set_camera_enabled, ws_phone_set_ice_servers,
-    ws_phone_set_inputs, ws_phone_set_muted, ws_phone_start, ws_phone_stop, ws_status_text,
+    ws_frame_retain, ws_frame_width, ws_phone_dial, ws_phone_network_changed, ws_phone_push_audio,
+    ws_phone_push_video, ws_phone_send_message, ws_phone_set_camera_enabled,
+    ws_phone_set_ice_servers, ws_phone_set_inputs, ws_phone_set_muted, ws_phone_start,
+    ws_phone_stop, ws_status_text,
 };
 
 /// What a phone's callbacks need: the Kotlin listener. Its address is the callbacks' context, so
@@ -338,6 +339,7 @@ pub fn phone_start<'l>(
     ice_ports: JIntArray<'l>,
     ice_users: JObjectArray<'l, JString<'l>>,
     ice_passwords: JObjectArray<'l, JString<'l>>,
+    network_changes: i32,
     listener: JObject<'l>,
 ) -> i64 {
     unowned
@@ -444,6 +446,8 @@ pub fn phone_start<'l>(
                 ice_reserved: 0,
                 ice_servers: ice_servers.as_ptr(),
                 ice_server_count: ice_servers.len(),
+                network_changes,
+                network_reserved: 0,
             };
             let callbacks = WsCallbacks {
                 struct_size: size_of::<WsCallbacks>() as u32,
@@ -862,6 +866,13 @@ impl IceServers {
             })
             .collect()
     }
+}
+
+/// The device is on another network: the phone goes on from there.
+#[jni_mangle("org.wisesip.internal.Native")]
+pub fn network_changed<'l>(_env: EnvUnowned<'l>, _this: JObject<'l>, phone: i64) -> i32 {
+    // SAFETY: a live phone.
+    command(phone, |p| unsafe { ws_phone_network_changed(p) })
 }
 
 /// Another list of servers for ICE, for the calls that begin after it.

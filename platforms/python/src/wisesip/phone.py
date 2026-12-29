@@ -51,6 +51,7 @@ class Account:
     key_exchange: str = field(default="sdes", compare=False)
     ice: str = field(default="off", compare=False)
     ice_servers: Sequence[IceServer] = field(default=(), compare=False)
+    follows_network_changes: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ice_servers", tuple(self.ice_servers))
@@ -184,7 +185,12 @@ class Phone:
     have it), and without a relay there is no call: it ends with CallEndKind.MEDIA. It works over
     every `transport` and with every `media_encryption`. `ice_servers` has one "stun" at most and
     any number for TURN, one for each way to reach it. The list must be right with "off" too, but
-    has no effect then; `set_ice_servers` replaces it on a running phone."""
+    has no effect then; `set_ice_servers` replaces it on a running phone.
+
+    `follows_network_changes`: whether the phone goes on when the device moves to another network.
+    Without it a phone that loses its connection to the server stops. With it the app calls
+    `network_changed` when there is another network, and a registered phone that has lost its
+    connection waits 30 s for that. The library does not watch the networks of the device itself."""
 
     def __init__(
         self,
@@ -202,6 +208,7 @@ class Phone:
         key_exchange: str = "sdes",
         ice: str = "off",
         ice_servers: Sequence[IceServer] = (),
+        follows_network_changes: bool = False,
         _bridge: int | None = None,
         _core_factory: CoreFactory | None = None,
     ) -> None:
@@ -233,6 +240,7 @@ class Phone:
             key_exchange,
             ice,
             ice_servers,
+            follows_network_changes,
         )
         self._config = CoreConfig(
             user,
@@ -249,6 +257,7 @@ class Phone:
             key_exchange,
             ice,
             tuple(self.account.ice_servers),
+            follows_network_changes,
         )
         # Accounts listens here: (kind, call) with kind "registration", "incoming" or "call".
         self._observer: Callable[[str, Call | None], None] | None = None
@@ -396,6 +405,16 @@ class Phone:
         is neither an address nor a name, a port that is none, a text with a NUL, and a TURN server
         without a user or password; UNSUPPORTED for a second "stun"; STOPPED after a stop."""
         self._the_core().set_ice_servers(tuple(servers))
+
+    def network_changed(self) -> None:
+        """The device is on another network now and can reach the server from it: call it when the
+        new network is there, not when the old one goes. The phone connects anew and registers
+        again, and an answered call goes on as the same call; nothing is heard until the far end
+        has agreed. A call that has not been answered yet ends. Several calls in a row are one
+        move, to the last network.
+
+        Raises PhoneError: WRONG_STATE without `follows_network_changes`; STOPPED after a stop."""
+        self._the_core().network_changed()
 
     def start_call(self, target: str, *, video: bool = False) -> Call:
         """Dial `target`; the call rings in the background. Raises PhoneError when refused."""

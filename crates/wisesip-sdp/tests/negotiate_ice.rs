@@ -804,3 +804,78 @@ fn the_far_ends_side_of_a_choice_goes_with_its_ice() {
     assert!(text(&offer).contains("a=remote-candidates:1 192.0.2.9 7000\r\n"));
     assert!(!text(&without_ice(&offer, |_| false)).contains("candidate"));
 }
+
+/// `session` with one audio line and one video line, both with ICE.
+fn with_video(ip: &str, port: u16) -> (LocalAudio, LocalVideo) {
+    let video = LocalVideo {
+        port: port + 10,
+        crypto: None,
+        ice: Some(ice(ip, port + 10)),
+    };
+    (local(ip, port), video)
+}
+
+#[test]
+fn a_description_at_another_place_differs_in_nothing_else() {
+    let (audio, video) = with_video("192.0.2.1", 4000);
+    let before = call_offer(&audio, &video);
+    let (mut audio, mut video) = with_video("203.0.113.9", 6000);
+    for ice in [audio.ice.as_mut(), video.ice.as_mut()] {
+        ice.unwrap().ufrag = "nEw1".into();
+    }
+    let mut moved = before.clone();
+    move_to(&mut moved, &audio, Some(&video), [None; 2]);
+    let mut lines: Vec<_> = text(&moved).lines().map(str::to_string).collect();
+    let mut expected: Vec<_> = text(&call_offer(&audio, &video))
+        .lines()
+        .map(str::to_string)
+        .collect();
+    // The origin names the session, and that is the old one still.
+    assert_eq!(moved.origin, before.origin);
+    for all in [&mut lines, &mut expected] {
+        all.retain(|line| !line.starts_with("o="));
+        all.sort();
+    }
+    assert_eq!(lines, expected);
+}
+
+#[test]
+fn a_line_without_ice_moves_to_the_address_that_its_far_end_can_use() {
+    let (audio, video) = with_video("192.0.2.1", 4000);
+    let before = call_offer(&audio, &video);
+    let mut moved = without_ice(&before, |line| line.kind == MediaKind::Video);
+    let far = "198.51.100.7".parse().unwrap();
+    let (mut audio, video) = with_video("203.0.113.9", 6000);
+    // What a STUN server said: the far end can use nothing else.
+    let mut public = audio.ice.as_ref().unwrap().candidates.clone();
+    for candidate in &mut public {
+        candidate.related = Some(candidate.address);
+        candidate.address.set_ip("198.51.100.99".parse().unwrap());
+        candidate.kind = IceKind::ServerReflexive;
+    }
+    audio.ice.as_mut().unwrap().candidates.extend(public);
+    move_to(&mut moved, &audio, Some(&video), [Some(far), None]);
+    let [line, of_video] = &moved.media[..] else {
+        panic!("{}", text(&moved));
+    };
+    assert_eq!((line.port, of_video.port), (6000, 6010));
+    let names = |line: &Media, name: &str| line.attributes.iter().any(|a| a.name == name);
+    for name in ["ice-ufrag", "ice-pwd", "ice-options", "candidate"] {
+        assert!(!names(line, name), "{name}: {}", text(&moved));
+        assert!(names(of_video, name), "{name}: {}", text(&moved));
+    }
+    assert!(text(&moved).contains("c=IN IP4 198.51.100.99\r\n"));
+    assert!(!text(&moved).contains(" 192.0.2.1 4"), "{}", text(&moved));
+}
+
+#[test]
+fn a_declined_line_stays_declined_after_a_move() {
+    let (audio, video) = with_video("192.0.2.1", 4000);
+    let mut moved = call_offer(&audio, &video);
+    moved.media[1].port = 0;
+    moved.media[1].attributes.clear();
+    let (audio, video) = with_video("203.0.113.9", 6000);
+    move_to(&mut moved, &audio, Some(&video), [None; 2]);
+    assert_eq!((moved.media[0].port, moved.media[1].port), (6000, 0));
+    assert!(moved.media[1].attributes.is_empty());
+}

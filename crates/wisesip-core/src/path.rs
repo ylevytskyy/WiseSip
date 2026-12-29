@@ -3,7 +3,7 @@
 
 use crate::gate::SendGate;
 use crate::gather::{Act, Keeper, Kept, Out, Way};
-use crate::ice::{IcePair, Restart, Route, Turn, is_stun};
+use crate::ice::{IcePair, Moved, Restart, Route, Turn, is_stun};
 use crate::line::Came;
 use crate::media::{FarEnd, Mark, rtcp_address};
 use crate::socket::{MediaSocket, Waiting};
@@ -58,6 +58,22 @@ pub(crate) struct Standing {
     pub(crate) ice: bool,
     /// The far end has taken the stream out of the call.
     pub(crate) removed: bool,
+}
+
+impl Standing {
+    /// Of a stream that begins, with ICE or without.
+    pub(crate) fn begun(ice: bool) -> Standing {
+        Standing {
+            ice,
+            ..Standing::default()
+        }
+    }
+
+    /// ICE has not found a way, but may well do so.
+    pub(crate) fn is_looking(&self) -> bool {
+        let failed = self.stuck.is_some() || self.health == Health::Failed;
+        self.ice && self.pair.is_none() && !failed
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -427,10 +443,20 @@ impl Path {
     }
 
     /// Go on with what a re-INVITE says of the far end, or without a word of it, and what that means
-    /// for ICE.
-    pub(crate) async fn direct(&mut self, far: Option<FarEnd>, muxed: bool, turn: Option<Turn>) {
+    /// for ICE. What has come to new sockets of ours already is given back, as by
+    /// [`begin`](Self::begin).
+    pub(crate) async fn direct(
+        &mut self,
+        far: Option<FarEnd>,
+        muxed: bool,
+        turn: Option<Turn>,
+    ) -> Vec<(u8, Vec<u8>, SocketAddr)> {
         self.role = self.route.as_ref().map(Route::role).or(self.role);
-        let over = matches!(turn, Some(Turn::Over));
+        let over = match &turn {
+            Some(Turn::Over) => true,
+            Some(Turn::Moved(moved)) => moved.over,
+            _ => false,
+        };
         if over || far.is_some_and(|new| !new.ice) {
             // Where only the relay led to the far end, it still does.
             self.through_relay |= self.way(1).is_some_and(|way| way.relayed);
@@ -439,10 +465,20 @@ impl Path {
         self.removed = over || (self.removed && far.is_none());
         self.remote = far.map_or(self.remote, |new| new.remote);
         self.muxed = muxed;
-        if let Some(Turn::Again(restart)) = turn
+        let moves = matches!(turn, Some(Turn::Moved(_)));
+        let restart = match turn {
+            Some(Turn::Again(restart)) => Some(*restart),
+            Some(Turn::Moved(moved)) => {
+                let Moved { media, theirs, .. } = *moved;
+                let ours = media.take_over(self);
+                ours.zip(theirs)
+                    .map(|(ours, theirs)| Restart { ours, theirs })
+            }
+            _ => None,
+        };
+        if let Some(Restart { ours, theirs }) = restart
             && let Some(role) = self.role
         {
-            let Restart { ours, theirs } = *restart;
             match Route::new(&ours, role, &theirs, self.rtp.nat64().is_some()) {
                 Ok(new) => {
                     let old = self.route.replace(new);
@@ -455,9 +491,14 @@ impl Path {
                 Err(e) => tracing::warn!("no new start of ICE for {}: {e}", self.stream),
             }
         }
+        let early = match moves {
+            true => self.begin().await,
+            false => Vec::new(),
+        };
         self.affirm();
         self.take_stock(Instant::now());
         self.keep().await;
+        early
     }
 
     /// Send a packet of RTP that `make` gives, once and for all, unless `gate` is closed. Whether it
@@ -734,7 +775,9 @@ impl Driven {
             Order::Dtls(datagram, to) => self.path.send_dtls(datagram, to).await,
             Order::Affirm => self.path.affirm(),
             Order::Direct(far, muxed, turn, mark, applied) => {
-                self.path.direct(far, muxed, turn).await;
+                for (component, datagram, from) in self.path.direct(far, muxed, turn).await {
+                    self.give(component, datagram, from);
+                }
                 let sent = self.sent.load(Ordering::Acquire);
                 let _ = applied.send(Mark { sent, ..mark });
             }

@@ -123,11 +123,13 @@ def _refusal(request: bytes, code: int) -> bytes:
 
 class SipServer:
     """It registers the phone and answers its calls with the SDP `description`, or refuses them
-    with 486. `offers` has the call description of every INVITE."""
+    with 486. `offers` has the call description of every INVITE, `contacts` the Contact of every
+    REGISTER."""
 
     def __init__(self, description: str = "") -> None:
         self._description = description
         self.offers: list[str] = []
+        self.contacts: list[str] = []
 
     def answer(self, packet: bytes) -> bytes | None:
         head, _, body = packet.decode().partition("\r\n\r\n")
@@ -139,6 +141,8 @@ class SipServer:
         def of(name: str) -> list[str]:
             return [line for line in lines if line.lower().startswith(name.lower() + ":")]
 
+        if method == "REGISTER":
+            self.contacts += of("Contact")
         status, answer = "200 OK", ""
         if method == "INVITE":
             self.offers.append(body)

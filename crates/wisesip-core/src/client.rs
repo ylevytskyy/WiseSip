@@ -2,6 +2,7 @@
 
 use crate::driver::{Driver, TxError};
 use crate::dtls::DtlsProvider;
+use crate::follow::{Connection, Follow, LIMIT, PAUSE};
 use crate::gather::{Gathering, IceServers, TurnServer, TurnTls, gather};
 use crate::ice::Ice;
 use crate::line::Patience;
@@ -194,6 +195,8 @@ pub struct Client {
     servers: Mutex<IceServers>,
     turn_tls: Option<TurnTls>,
     network: Network,
+    /// The client goes on when the device moves to another network.
+    pub(crate) follow: Option<Follow>,
     /// How many calls are over for us and still have to send their BYE, or to get its answer.
     leaving: watch::Sender<usize>,
     /// Keeps the lookup for a call open until it is told (test hook).
@@ -261,6 +264,7 @@ impl Client {
             servers: Mutex::default(),
             turn_tls: None,
             network: Network::default(),
+            follow: None,
             leaving: watch::Sender::new(0),
             #[cfg(test)]
             lookup_gate: None,
@@ -322,6 +326,30 @@ impl Client {
     /// server may end while the client lives. A call that rings or runs keeps what it has.
     pub fn set_ice_servers(&self, servers: IceServers) {
         *self.locked_servers() = servers;
+    }
+
+    /// Have a phone go on when the device moves to another network, which the app tells it of with
+    /// [`PhoneHandle::network_changed`](crate::PhoneHandle::network_changed): it connects from there,
+    /// registers again and takes a running call along. A phone that has lost its connection waits for
+    /// that for 30 s; without this, or when they are over, it stops. `tls` makes the new connection of
+    /// an account over TLS.
+    pub fn with_network_changes(mut self, tls: Option<Arc<dyn TlsProvider>>) -> Client {
+        self.driver.may_follow();
+        self.follow = Some(Follow {
+            tls: tls.map(TurnTls),
+            limit: LIMIT,
+            towards: crate::network::towards,
+        });
+        self
+    }
+
+    /// Wait for another network for `limit` instead of 30 s.
+    #[doc(hidden)]
+    pub fn with_network_limit(mut self, limit: Duration) -> Client {
+        if let Some(follow) = &mut self.follow {
+            follow.limit = limit;
+        }
+        self
     }
 
     fn locked_servers(&self) -> MutexGuard<'_, IceServers> {
@@ -421,8 +449,9 @@ impl Client {
 
     /// The sockets of a stream of a call in which `ours` is our address. ICE has use for one of the
     /// other family too.
-    async fn bind_media(&self, ours: std::net::IpAddr) -> io::Result<MediaSession> {
-        let media = MediaSession::bind(self.media_bind_address()).await?;
+    pub(crate) async fn bind_media(&self, ours: std::net::IpAddr) -> io::Result<MediaSession> {
+        let mut media = MediaSession::bind(self.media_bind_address()).await?;
+        media.may_move = self.follow.is_some();
         let beside = (self.ice != Ice::Off).then(|| self.network.beside(ours));
         Ok(media.beside(beside.flatten()))
     }
@@ -506,6 +535,12 @@ impl Client {
             target,
             expires,
             self.keepalive_interval,
+            self.follow.as_ref().map(|follow| Following {
+                driver: self.driver.clone(),
+                connection: self.driver.connection(),
+                parameters: self.contact_parameters(),
+                limit: follow.limit,
+            }),
         )
     }
 
@@ -596,6 +631,7 @@ impl Client {
         }
         let request = registration.register(Instant::now());
         let expires = cycle(&self.driver, &mut registration, request, target).await?;
+        self.driver.registration_granted();
         Ok((registration, target, expires))
     }
 }
@@ -630,6 +666,28 @@ impl RegisterWire for Driver {
     }
 }
 
+/// What the task of a registration needs to follow the client to another network.
+struct Following {
+    driver: Driver,
+    connection: watch::Receiver<Connection>,
+    /// See [`Client::contact_parameters`].
+    parameters: &'static str,
+    /// How long it tries while nothing goes out.
+    limit: Duration,
+}
+
+impl Following {
+    /// The next change of the connection. Never ready without one to follow.
+    async fn changed(following: &mut Option<Following>) -> Connection {
+        if let Some(following) = following
+            && following.connection.changed().await.is_ok()
+        {
+            return *following.connection.borrow_and_update();
+        }
+        std::future::pending().await
+    }
+}
+
 /// Hand a registered `registration` to the task that refreshes it over `wire`.
 fn keep_on<W: RegisterWire>(
     wire: W,
@@ -637,10 +695,12 @@ fn keep_on<W: RegisterWire>(
     target: SocketAddr,
     expires: u32,
     keepalive_every: Duration,
+    following: Option<Following>,
 ) -> RegistrationHandle {
     let (unregister, unregister_rx) = mpsc::channel(1);
     let (lost_tx, lost) = oneshot::channel();
     let loss: Arc<Loss> = Arc::default();
+    let (again_tx, again) = mpsc::unbounded_channel();
     let task = tokio::spawn(keep_alive(
         wire,
         registration,
@@ -648,12 +708,14 @@ fn keep_on<W: RegisterWire>(
         unregister_rx,
         (loss.clone(), lost_tx),
         keepalive_every,
+        (following, again_tx),
     ));
     RegistrationHandle {
         expires,
         unregister,
         lost: Some(lost),
         loss,
+        again: Some(again),
         task,
     }
 }
@@ -701,6 +763,7 @@ pub async fn keep_registered_on<W: RegisterWire>(
         target,
         expires,
         KEEPALIVE_INTERVAL,
+        None,
     ))
 }
 
@@ -781,6 +844,7 @@ pub struct RegistrationHandle {
     /// completed.
     lost: Option<oneshot::Receiver<RegisterError>>,
     loss: Arc<Loss>,
+    again: Option<mpsc::UnboundedReceiver<u32>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -795,6 +859,11 @@ impl RegistrationHandle {
     /// that has failed already has it done now.
     pub(crate) fn when_lost(&self, then: impl FnOnce() + Send + 'static) {
         self.loss.then(then);
+    }
+
+    /// Tells the lifetime that was granted each time the client has registered from another network.
+    pub(crate) fn registered_again(&mut self) -> Option<mpsc::UnboundedReceiver<u32>> {
+        self.again.take()
     }
 
     /// Resolves when a refresh failed: the registrar refused it or stopped answering. Never
@@ -839,11 +908,17 @@ impl Drop for RegistrationHandle {
 async fn keep_alive<W: RegisterWire>(
     wire: W,
     mut registration: Registration,
-    target: SocketAddr,
+    mut target: SocketAddr,
     mut unregister: mpsc::Receiver<oneshot::Sender<Result<(), RegisterError>>>,
     (loss, lost): (Arc<Loss>, oneshot::Sender<RegisterError>),
     keepalive_every: Duration,
+    (mut following, again): (Option<Following>, mpsc::UnboundedSender<u32>),
 ) {
+    // A registration that is due besides the refreshes, and since when it has not gone out.
+    let mut retry: Option<tokio::time::Instant> = None;
+    let mut failing: Option<tokio::time::Instant> = None;
+    // The moves there were, and those after which the registrar has the new address.
+    let (mut moves, mut again_due) = (0, 0);
     // The first keep-alive is due one interval after the registration was granted.
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + keepalive_every,
@@ -864,18 +939,72 @@ async fn keep_alive<W: RegisterWire>(
                 let _ = done.send(result.map(|_| ()));
                 return;
             }
-            () = sleep_until(refresh_at) => {
-                let Some(request) = registration.poll_refresh(Instant::now()) else {
+            now = Following::changed(&mut following) => {
+                // Whoever listens is told that there is no connection, and ends the registration.
+                if now.given_up {
+                    return;
+                }
+                let (Some(following), Some(server)) = (&following, now.server) else {
                     continue;
                 };
-                if let Err(e) = cycle(&wire, &mut registration, request, target).await {
-                    loss.happens();
-                    let _ = lost.send(e);
-                    return;
+                if now.lost || now.moves == moves {
+                    continue;
+                }
+                moves = now.moves;
+                target = server;
+                let contact = following.driver.contact_addr(server);
+                if registration.move_to(format!("{contact}{}", following.parameters)).is_ok() {
+                    retry = Some(tokio::time::Instant::now());
+                }
+            }
+            () = sleep_until(earlier(refresh_at, retry)) => {
+                let request = match retry.take() {
+                    Some(_) => registration.register(Instant::now()),
+                    None => match registration.poll_refresh(Instant::now()) {
+                        Some(request) => request,
+                        None => continue,
+                    },
+                };
+                match cycle(&wire, &mut registration, request, target).await {
+                    Ok(expires) => {
+                        failing = None;
+                        if again_due != moves {
+                            again_due = moves;
+                            let _ = again.send(expires);
+                        }
+                    }
+                    Err(RegisterError::Transport(e))
+                        if following.as_ref().is_some_and(|it| {
+                            let since = failing.get_or_insert_with(tokio::time::Instant::now);
+                            since.elapsed() < it.limit
+                        }) =>
+                    {
+                        // Without a connection the next one is waited for, and whoever waits for it
+                        // knows for how long.
+                        let lost = following.as_ref().is_some_and(|it| it.connection.borrow().lost);
+                        tracing::info!("cannot register now: {e}");
+                        if lost {
+                            failing = None;
+                        } else {
+                            retry = Some(tokio::time::Instant::now() + PAUSE);
+                        }
+                    }
+                    Err(e) => {
+                        loss.happens();
+                        let _ = lost.send(e);
+                        return;
+                    }
                 }
             }
         }
     }
+}
+
+fn earlier(
+    one: Option<tokio::time::Instant>,
+    other: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    one.into_iter().chain(other).min()
 }
 
 pub(crate) async fn sleep_until(at: Option<tokio::time::Instant>) {
@@ -1153,6 +1282,46 @@ mod tests {
             port: 9,
             transport: Transport::Udp,
         }
+    }
+
+    /// Only a phone that is registered can wait for the next network with it.
+    #[tokio::test]
+    async fn without_a_route_a_first_registration_fails_at_once_and_a_later_one_waits() {
+        use crate::follow::Wire;
+        let registrar = tokio::net::UdpSocket::bind(V4).await.unwrap();
+        let at = registrar.local_addr().unwrap();
+        let account = || Account {
+            port: at.port(),
+            ..account("1001", "127.0.0.1")
+        };
+        let client = client().await.with_network_changes(None);
+        client.driver.replace(Wire::NoRoute, at).await;
+        let soon = Duration::from_millis(500);
+        let first = tokio::time::timeout(soon, client.register(account())).await;
+        assert!(
+            matches!(&first, Ok(Err(RegisterError::Transport(e))) if e.kind() == io::ErrorKind::NetworkUnreachable),
+            "{first:?}"
+        );
+
+        let wire = crate::UdpTransport::bind(V4.parse().unwrap()).await;
+        client.driver.replace(Wire::Udp(wire.unwrap()), at).await;
+        let answering = async {
+            let mut buf = [0u8; 4096];
+            let (n, from) = registrar.recv_from(&mut buf).await.unwrap();
+            let Ok(wisesip_sip::SipMessage::Request(register)) = wisesip_sip::parse(&buf[..n])
+            else {
+                panic!("not a request");
+            };
+            let mut ok = Response::for_request(&register, 200, "OK");
+            ok.headers.push("Expires", "300");
+            let ok = wisesip_sip::SipMessage::Response(ok).to_bytes();
+            registrar.send_to(&ok, from).await.unwrap();
+        };
+        let (granted, ()) = tokio::join!(client.register(account()), answering);
+        granted.unwrap();
+        client.driver.replace(Wire::NoRoute, at).await;
+        let later = tokio::time::timeout(soon, client.register(account())).await;
+        assert!(later.is_err(), "{later:?}");
     }
 
     #[tokio::test]

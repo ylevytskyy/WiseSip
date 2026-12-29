@@ -5,8 +5,9 @@
 
 use crate::client::sleep_until;
 use crate::driver::{Driver, ServerTx, TxError};
-use crate::ice::{Restart, Turn, renewed};
+use crate::ice::{Moved, Restart, Turn, renewed};
 use crate::media::{FarEnd, Mark, MediaHandle};
+use crate::moving::NewPlace;
 use crate::path::Standing;
 use crate::srtp::{AUDIO_LOST_AFTER, Srtp, StreamKeys, VIDEO_LOST_AFTER};
 use crate::video::{VideoHandle, VideoReport};
@@ -22,7 +23,7 @@ use wisesip_audio::stream::StreamStats;
 use wisesip_sdp::{
     AgreedKeys, CallNegotiated, Direction, IceChosen, IceDescription, InlineKey, LocalAudio,
     LocalVideo, MediaKind, SessionDescription, accept_call_answer, answer_call_limited, as_offer,
-    has_unusable_video_keys, reoffer, say_chosen, set_version, without_ice,
+    has_unusable_video_keys, move_to, reoffer, say_chosen, set_version, without_ice,
 };
 use wisesip_sip::{
     Method, Request, Response, SipMessage,
@@ -32,6 +33,8 @@ use wisesip_sip::{
 /// How long a hold or resume that cannot go out yet (a re-INVITE of the far end is unfinished)
 /// waits before it looks again.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
+/// How long a session refresh waits that is due while the far end does not know where we are.
+const REFRESH_LATER: Duration = Duration::from_secs(1);
 
 /// Whether `direction`, ours, lets us send.
 pub(crate) fn sends(direction: Direction) -> bool {
@@ -118,6 +121,28 @@ enum Sent {
     Own(Step),
     /// A session refresh (RFC 4028): the last description again, nothing changed.
     Refresh,
+    /// We are in another network.
+    Move,
+}
+
+/// Where we are, for the far end.
+enum Whereabouts {
+    /// Where it was told last.
+    Told,
+    /// Nowhere: no connection leads to it.
+    Away,
+    /// In another network, where the streams have no sockets yet.
+    Arrived,
+    /// There, and it is to be told at this time.
+    At(Box<NewPlace>, tokio::time::Instant),
+}
+
+/// What stays of our side of a call in another network, and where the far end receives each stream
+/// that has no ICE.
+pub(crate) struct Stays {
+    pub(crate) audio: LocalAudio,
+    pub(crate) video: Option<LocalVideo>,
+    pub(crate) far: [Option<SocketAddr>; 2],
 }
 
 /// Our re-INVITE that has no final response yet.
@@ -315,7 +340,7 @@ fn places_of(agreed: &CallNegotiated) -> [Option<Place>; 2] {
 type Pairs = [Option<IceChosen>; 2];
 
 /// ICE does not begin again.
-const NONE: [Option<Restart>; 2] = [None, None];
+const NONE: [Option<Turn>; 2] = [None, None];
 
 fn pairs_of(media: &MediaHandle, video: Option<&VideoHandle>) -> Pairs {
     let of = |standing: &watch::Receiver<Standing>| standing.borrow().chosen.clone();
@@ -377,6 +402,7 @@ pub(crate) struct Reoffers {
     refresh_after: Option<Instant>,
     remote: RemoteHolds,
     own: OwnHolds,
+    whereabouts: Whereabouts,
     /// The counters at the last resume, ours or the far end's.
     resumed: Option<Mark>,
 }
@@ -424,8 +450,53 @@ impl Reoffers {
                 ms: 0,
                 rtp_sent: 0,
             },
+            whereabouts: Whereabouts::Told,
             resumed: None,
         }
+    }
+
+    /// Nothing reaches the far end, and no answer comes any more. What we wanted of it waits, and is
+    /// asked for once it knows where we are.
+    pub(crate) fn lost(&mut self, media: &MediaHandle, video: Option<&VideoHandle>) {
+        self.whereabouts = Whereabouts::Away;
+        self.own.responses = None;
+        self.own.acknowledged = Acknowledged::default();
+        let wanted = self.own.wanted.take();
+        let Some(Sent::Own(step)) = self.own.inflight.take().map(|sent| sent.sent) else {
+            return;
+        };
+        if step == Step::Hold {
+            media.holding(false);
+            video.inspect(|video| video.holding(false));
+        }
+        // Else it is still what comes next: only its answer would have taken it from there.
+        if wanted.is_some_and(|wanted| wanted != step) {
+            self.drop_next();
+        }
+    }
+
+    /// There is a connection in another network. What the streams' new sockets are for.
+    pub(crate) fn arrived(&mut self, media: &MediaHandle, video: Option<&VideoHandle>) -> Stays {
+        self.lost(media, video);
+        self.whereabouts = Whereabouts::Arrived;
+        Stays {
+            audio: self.local.clone(),
+            video: self.local_video.clone(),
+            far: self.described(),
+        }
+    }
+
+    /// Tell the far end that we are at `place`.
+    pub(crate) fn go_to(&mut self, place: NewPlace) {
+        self.whereabouts = Whereabouts::At(Box::new(place), tokio::time::Instant::now());
+    }
+
+    /// Where the far end receives the streams that have no ICE.
+    fn described(&self) -> [Option<SocketAddr>; 2] {
+        [0, 1].map(|of| match &self.places[of] {
+            Some(Place::At(remote)) => Some(*remote),
+            _ => None,
+        })
     }
 
     /// Take new keys of ours from `srtp`, when the far end changes its own.
@@ -456,21 +527,22 @@ impl Reoffers {
 
     /// Ask for our hold or our resume now. Ignored, with `false`, while a re-INVITE of ours is
     /// in flight and when the call is already in that state. The re-INVITE goes out at the next
-    /// look at [`due`](Reoffers::due).
+    /// look at [`due`](Reoffers::due), and so after the one that tells of a new network.
     pub(crate) fn request(&mut self, step: Step) -> bool {
-        self.own.inflight.is_none() && self.ask(step)
+        let waits = matches!(&self.own.inflight, Some(i) if i.sent != Sent::Move);
+        !waits && self.ask(step)
     }
 
     /// The state a Bridge wants now: held, or not. The latest one wins. It is never refused:
-    /// - While a session refresh of ours is in flight the re-INVITE waits, and goes out as soon
-    ///   as the refresh has ended, answered or refused. (One never answered ends the call.)
+    /// - While a session refresh of ours is in flight, or what tells of a new network, the
+    ///   re-INVITE waits, and goes out as soon as that has ended, answered or refused. (One never answered ends the call.)
     /// - One that waits, for that or for its time (`not_before`, or after a 491), is replaced;
     ///   when the call is in the state already, it is dropped and nothing is sent.
     /// - A hold or resume of ours that has gone out is not taken back. What comes of it is told,
     ///   and the Bridge looks again; but it is not sent again after a 491 if it is not wanted.
     pub(crate) fn follow(&mut self, hold: bool, not_before: Option<Instant>) {
         let step = if hold { Step::Hold } else { Step::Resume };
-        if matches!(&self.own.inflight, Some(i) if i.sent != Sent::Refresh) {
+        if matches!(&self.own.inflight, Some(i) if matches!(i.sent, Sent::Own(_))) {
             self.own.wanted = Some(step);
         } else if self.own.held_since.is_some() == hold {
             self.drop_next();
@@ -513,10 +585,45 @@ impl Reoffers {
 
     /// When the next re-INVITE of ours is due, if there is one and none is in flight.
     pub(crate) fn due(&self) -> Option<tokio::time::Instant> {
-        self.own
-            .next
-            .filter(|_| self.own.inflight.is_none())
-            .map(|(_, at)| at)
+        if self.own.inflight.is_some() {
+            return None;
+        }
+        match &self.whereabouts {
+            Whereabouts::Told => self.own.next.map(|(_, at)| at),
+            Whereabouts::Away | Whereabouts::Arrived => None,
+            // First of all: nothing is heard before it.
+            Whereabouts::At(_, at) => Some(*at),
+        }
+    }
+
+    /// Send the re-INVITE that says where we are now.
+    fn start_move(&mut self, call: &mut Call, driver: &Driver, peer: SocketAddr) {
+        let far = self.described().map(|at| at.map(|at| at.ip()));
+        let Whereabouts::At(place, at) = &mut self.whereabouts else {
+            return;
+        };
+        let direction = match self.own.held_since {
+            Some(_) => Direction::SendOnly,
+            None => Direction::SendRecv,
+        };
+        let mut offer = reoffer(&self.whole, direction, None);
+        let video = place.video.as_ref().map(|(_, local)| local);
+        move_to(&mut offer, &place.audio.1, video, far);
+        let request = match call.may_reinvite() {
+            true => call.reinvite(offer.to_bytes().into()).ok(),
+            false => None,
+        };
+        let Some(request) = request else {
+            *at = tokio::time::Instant::now() + RETRY_EVERY;
+            return;
+        };
+        self.own.responses = Some(driver.send_invite(request, peer));
+        self.own.inflight = Some(Inflight {
+            sent: Sent::Move,
+            whole: offer.clone(),
+            offer,
+            unanswered_at: unanswered_at(driver),
+        });
     }
 
     /// Send our next re-INVITE to `peer` if `call` allows one now, else look again soon.
@@ -528,6 +635,9 @@ impl Reoffers {
         media: &MediaHandle,
         video: Option<&VideoHandle>,
     ) {
+        if matches!(self.whereabouts, Whereabouts::At(..)) {
+            return self.start_move(call, driver, peer);
+        }
         let Some((step, _)) = self.own.next else {
             return;
         };
@@ -601,6 +711,10 @@ impl Reoffers {
         if self.refresh_after.is_some_and(|after| now < after) || !call.session_refresh_due(now) {
             return;
         }
+        if !matches!(self.whereabouts, Whereabouts::Told) {
+            self.refresh_after = Some(now + REFRESH_LATER);
+            return;
+        }
         let (body, whole) = self.refresh_body(&pairs_of(media, video));
         let Ok(request) = call.reinvite(body.to_bytes().into()) else {
             return;
@@ -671,6 +785,10 @@ impl Reoffers {
                 return Own::Nothing;
             }
         };
+        if matches!(&update, Err(e) if driver.is_between(e)) {
+            self.lost(media, video);
+            return Own::Nothing;
+        }
         let event = match update {
             Ok(response) => call.handle_reinvite_response_at(&response, random(), at),
             Err(_) => call.reinvite_timed_out(),
@@ -697,6 +815,12 @@ impl Reoffers {
                         self.refresh_after = Some(at + wait);
                         Own::Nothing
                     }
+                    Some(Sent::Move) => {
+                        if let Whereabouts::At(_, again) = &mut self.whereabouts {
+                            *again = tokio::time::Instant::now() + wait;
+                        }
+                        Own::Nothing
+                    }
                     // The opposite has been asked for meanwhile, which is the state there is.
                     Some(Sent::Own(step)) if self.own.wanted.is_some_and(|w| w != step) => {
                         self.drop_next();
@@ -712,17 +836,17 @@ impl Reoffers {
                 }
             }
             ReinviteEvent::Rejected { status, .. } => {
-                let refresh = self
-                    .own
-                    .inflight
-                    .take()
-                    .is_some_and(|i| i.sent == Sent::Refresh);
-                // A refused refresh leaves our hold and resume as they were; the call tries
-                // the refresh again later.
-                if refresh {
-                    Own::Nothing
-                } else {
-                    self.give_up(status)
+                match self.own.inflight.take().map(|sent| sent.sent) {
+                    // A refused refresh leaves our hold and resume as they were; the call tries
+                    // the refresh again later.
+                    Some(Sent::Refresh) => Own::Nothing,
+                    // The call ends when it has been silent for too long.
+                    Some(Sent::Move) => {
+                        tracing::warn!("the far end refuses to go on in the new network: {status}");
+                        self.whereabouts = Whereabouts::Told;
+                        Own::Nothing
+                    }
+                    _ => self.give_up(status),
                 }
             }
             ReinviteEvent::Ended { status, bye } => {
@@ -730,7 +854,7 @@ impl Reoffers {
                     .own
                     .inflight
                     .take()
-                    .is_some_and(|i| i.sent == Sent::Refresh);
+                    .is_some_and(|i| !matches!(i.sent, Sent::Own(_)));
                 self.own.next = None;
                 Own::Ended {
                     status,
@@ -754,7 +878,7 @@ impl Reoffers {
                     .and_then(|answer| accept_call_answer(&sent.offer, &answer).ok())
                     // An encrypted call stays one: a plain answer is as good as none.
                     .filter(|new| self.crypto.is_none() || new.audio.crypto.is_some());
-                if sent.sent != Sent::Refresh {
+                if matches!(sent.sent, Sent::Own(_)) {
                     self.own.glared = false;
                 }
                 let own = match sent.sent {
@@ -762,6 +886,21 @@ impl Reoffers {
                         self.direct(agreed.as_ref(), false, NONE, media, video)
                             .await;
                         self.refreshes_sent += 1;
+                        Own::Nothing
+                    }
+                    Sent::Move => {
+                        let told = Whereabouts::Told;
+                        let turns = match std::mem::replace(&mut self.whereabouts, told) {
+                            Whereabouts::At(place, _) if agreed.is_some() => {
+                                self.settle_at(*place, agreed.as_ref())
+                            }
+                            _ => {
+                                tracing::warn!("no answer that says how to go on");
+                                NONE
+                            }
+                        };
+                        self.direct(agreed.as_ref(), false, turns, media, video)
+                            .await;
                         Own::Nothing
                     }
                     Sent::Own(Step::Hold) => {
@@ -804,6 +943,36 @@ impl Reoffers {
         }
     }
 
+    /// We receive at `place` from now on, as the far end has `agreed`: what that is for the streams.
+    fn settle_at(&mut self, place: NewPlace, agreed: Option<&CallNegotiated>) -> [Option<Turn>; 2] {
+        let (audio, local) = place.audio;
+        let (video, local_video) = place.video.unzip();
+        self.local = local;
+        self.local_video = local_video;
+        let video_agreed = agreed.and_then(|agreed| agreed.video.as_ref());
+        let theirs = [
+            agreed.and_then(|agreed| agreed.audio.ice.clone()),
+            video_agreed.and_then(|video| video.ice.clone()),
+        ];
+        // A video that the far end has declined keeps the name by which it may come back.
+        for (had, theirs) in self.ice.iter_mut().zip(&theirs) {
+            *had = theirs.as_ref().map(|ice| ice.ufrag.clone()).or(had.take());
+        }
+        let [sound, pictures] = theirs;
+        let turn = |media, theirs, over| {
+            Turn::Moved(Box::new(Moved {
+                media,
+                theirs,
+                over,
+            }))
+        };
+        let gone = video_agreed.is_none();
+        [
+            Some(turn(audio, sound, false)),
+            video.map(|video| turn(video, pictures, gone)),
+        ]
+    }
+
     /// Our hold or resume has failed for good: the session stays as it was.
     fn give_up(&mut self, status: u16) -> Own {
         self.drop_next();
@@ -814,13 +983,13 @@ impl Reoffers {
     /// holding, to the address it names. Without a description we could read, the streams keep
     /// their addresses and what the far end allowed before. Returns the counters (RTP sent,
     /// received and decoded) at the moment the changes took effect. `unacknowledged` says that this
-    /// is by an answer of ours, which has yet to go out. `restarts` has the streams whose ICE the far
-    /// end begins again.
+    /// is by an answer of ours, which has yet to go out. `turns` says what becomes of the ICE of each
+    /// stream.
     async fn direct(
         &mut self,
         agreed: Option<&CallNegotiated>,
         unacknowledged: bool,
-        [restart, video_restart]: [Option<Restart>; 2],
+        [turn, new_video_turn]: [Option<Turn>; 2],
         media: &MediaHandle,
         video: Option<&VideoHandle>,
     ) -> Mark {
@@ -843,9 +1012,10 @@ impl Reoffers {
             let back = std::mem::replace(&mut self.video_removed, video_agreed.is_none());
             // Video that is declined keeps its keys: it may come back with them. Its ICE begins as for
             // a new stream then, with the names that the descriptions have.
-            video_turn = match (video_agreed, video_restart) {
+            video_turn = match (video_agreed, new_video_turn) {
+                (_, Some(Turn::Moved(moved))) => Some(Turn::Moved(moved)),
                 (None, _) => Some(Turn::Over),
-                (_, Some(restart)) => Some(Turn::Again(Box::new(restart))),
+                (_, Some(turn)) => Some(turn),
                 (Some(video), None) if back => self.video_anew(video.ice.as_ref()),
                 _ => None,
             };
@@ -874,7 +1044,7 @@ impl Reoffers {
                         unacknowledged,
                     )
                 }),
-                restart.map(|restart| Turn::Again(Box::new(restart))),
+                turn,
             )
             .await
             .unwrap_or_default();
@@ -996,7 +1166,9 @@ impl Reoffers {
             .ok()?;
         let was_sending = self.sending;
         let agreed = Some(&negotiated);
-        let mark = self.direct(agreed, true, restarts, media, video).await;
+        let again = |restart| Turn::Again(Box::new(restart));
+        let turns = restarts.map(|restart| restart.map(again));
+        let mark = self.direct(agreed, true, turns, media, video).await;
         let change = match (was_sending, self.sending) {
             (true, false) => {
                 self.remote.count += 1;

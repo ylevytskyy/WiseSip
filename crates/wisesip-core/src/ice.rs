@@ -1,6 +1,7 @@
 //! ICE for a stream of a call (RFC 8445): our candidates and password, and the way to the far end.
 
 use crate::gather::{Gathered, Relayed, Way};
+use crate::media::MediaSession;
 use crate::network::NO_ADDRESS;
 use std::{
     fmt, io,
@@ -121,10 +122,22 @@ pub(crate) struct Restart {
     pub(crate) theirs: IceDescription,
 }
 
+/// A stream goes on from other sockets, and its ICE begins again.
+#[derive(Debug)]
+pub(crate) struct Moved {
+    /// With our side of ICE, whose role is not looked at: the stream has one.
+    pub(crate) media: MediaSession,
+    pub(crate) theirs: Option<IceDescription>,
+    /// The far end has taken the stream out of the call.
+    pub(crate) over: bool,
+}
+
 /// What a new description means for the ICE of a stream that has it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum Turn {
     Again(Box<Restart>),
+    /// We are in another network.
+    Moved(Box<Moved>),
     /// The far end has taken the stream out of the call.
     Over,
 }

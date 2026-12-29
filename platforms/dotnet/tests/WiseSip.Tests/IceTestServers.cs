@@ -133,14 +133,18 @@ internal sealed class TurnServer : UdpServer
 /// <summary>The SIP server of one phone: it registers the phone and answers its calls with an SDP, or refuses them with 486.</summary>
 internal sealed class SipServer : UdpServer
 {
-    private SipServer(string? answer, ConcurrentQueue<string> offers) : base(packet => Reply(Encoding.UTF8.GetString(packet), answer, offers)) => Offers = offers;
+    private SipServer(string? answer, ConcurrentQueue<string> offers, ConcurrentQueue<string> contacts)
+        : base(packet => Reply(Encoding.UTF8.GetString(packet), answer, offers, contacts)) => (Offers, Contacts) = (offers, contacts);
 
-    public SipServer(string? answer = null) : this(answer, new ConcurrentQueue<string>())
+    public SipServer(string? answer = null) : this(answer, new ConcurrentQueue<string>(), new ConcurrentQueue<string>())
     {
     }
 
     /// <summary>The call description of every INVITE.</summary>
     public ConcurrentQueue<string> Offers { get; }
+
+    /// <summary>The Contact of every REGISTER.</summary>
+    public ConcurrentQueue<string> Contacts { get; }
 
     /// <summary>The answer of a far end with ICE and one address, <c>127.0.0.1:port</c>.</summary>
     public static string AnswerWithIce(int port) => string.Concat(new[]
@@ -149,13 +153,14 @@ internal sealed class SipServer : UdpServer
         $"m=audio {port} RTP/AVP 0", "a=rtcp-mux", "a=sendrecv", $"a=candidate:1 1 UDP 2130706431 127.0.0.1 {port} typ host",
     }.Select(line => line + "\r\n"));
 
-    private static byte[]? Reply(string request, string? answer, ConcurrentQueue<string> offers)
+    private static byte[]? Reply(string request, string? answer, ConcurrentQueue<string> offers, ConcurrentQueue<string> contacts)
     {
         string[] parts = request.Split("\r\n\r\n", 2);
         string[] lines = parts[0].Split("\r\n");
         string method = lines[0].Split(' ')[0];
         if (method is "ACK" or "SIP/2.0" or "") return null;
         IEnumerable<string> Of(string name) => lines.Where(l => l.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase));
+        if (method == "REGISTER") contacts.Enqueue(Of("Contact").First());
         string status = "200 OK", body = "";
         if (method == "INVITE")
         {

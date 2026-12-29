@@ -269,7 +269,7 @@ What to know:
   than the 1,470 bytes or so that fit in one packet. It goes in fragments then, and some networks drop those, so that the call is never
   answered: take SIP over TCP or TLS there.
 - **SIP over UDP** takes an IPv6 socket when the phone starts and has no way to an IPv4 address of the server, and keeps the one it
-  took: a phone that moves between such networks needs TCP or TLS, or a new start.
+  took. Only a phone that [follows the device's network](#when-the-phone-changes-networks) chooses again.
 - **In Asterisk,** `rtp_ipv6=yes` on the endpoint makes it offer both.
 
 ## When the way is lost
@@ -281,10 +281,51 @@ Each side asks the other every 4 to 6 s whether it still wants the media, on hol
 - **After 30 s** the phone sends no more media on that stream, and answers that come later do not change that.
 - **The call ends** with `reason=media-timeout`: 30 s after the last sound, and 60 s after the last answer on hold, or when the
   far end is still heard but wants or gets nothing from us. The limit of 30 s is the one of `--media-timeout`; with `0` the call stays up. A video whose way alone is lost does not end the call.
-- **The phone does not start ICE again itself yet,** so one that moves to another network still loses the call.
+- **The phone starts ICE again** when the app says that it is [in another network](#when-the-phone-changes-networks), and only then. A way that
+  is lost in the network where the phone stays is not looked for again.
 
 An app gets these, with the stream, as `IceInterrupted`, `IceRestored` and `IceFailed` in the call's progress and among the events of
 the Core's phone, and [in C](#from-c) as changes of the call.
+
+## When the phone changes networks
+
+A phone that goes from Wi-Fi to mobile data has another address there, and its connection to the SIP server is gone. By default the phone
+stops then: `Stopped` is its last event, and its calls end. With the setting below it goes on, with ICE and without, over UDP, TCP and
+TLS, with every kind of keys.
+
+**What we tried:** calls with ICE through Asterisk from behind one router to behind another, over UDP and TCP without keys, and over TLS
+with DTLS keys and video. Calls without ICE and those with keys in the description moved only in tests on one machine. Not tried yet:
+a call that goes through a TURN server, one with DTLS keys but without ICE, and a move between a network with IPv4 and one that has IPv6
+only.
+
+**The app has to say it.** Nothing in WiseSip watches the networks of the device yet. Turn the setting on when the phone starts, and call the
+function each time the device can use another network. Don't wait for the phone to notice: over TCP and TLS it can take long until a
+connection to a network that is gone counts as lost.
+
+| | The setting | Another network is there |
+| --- | --- | --- |
+| C | `network_changes = WS_NETWORK_CHANGES_ON` in `WsPhoneConfig` | `ws_phone_network_changed(phone)` |
+| .NET | `FollowsNetworkChanges = true` in the `Account` | `phone.NetworkChanged()` |
+| Python | `follows_network_changes=True` for `Phone` or `Account` | `phone.network_changed()` |
+
+The Swift, Kotlin and Expo SDKs and the `wisesip` CLI do not have it yet.
+
+- **The phone connects anew,** from a new socket, and registers again: the app gets another "registered" event. It takes its old address back,
+  so that a new call does not ring there.
+- **Each call goes on:** the phone sends the far end a new description, with its new address and, with ICE, new credentials and candidates.
+  In our tests with Asterisk the sound was nearly always back within 0.3 s, with DTLS keys and video too, and the keys stayed the same.
+  Where the other phone of the call changed networks as well, and came back 1 s later, it took up to 1.5 s.
+- **Without a connection the phone waits 30 s** for the app to say so, or since the app last said so, and tries to connect until
+  then. After that it stops as without the setting. Over UDP there is no connection to lose: the phone stops when a registration gets no
+  answer for 32 s. Several networks in a row are one move, to the last.
+- **A call without sound still ends** after the time of its media timeout, 30 s by default, as [above](#when-the-way-is-lost). So does one whose far end
+  refuses the new description.
+- **In between,** a hang-up ends the call here at once, or within 2 s if it was already on its way, and the far end is told once there is a
+  connection (over UDP, if that is within 32 s). A hold or a resume waits for the new network. A new call or a message fails at once. A
+  call that rings here is told as missed. One of ours that nobody has answered yet ends here, while the far end may ring on until the
+  server gives up.
+- **While ICE still looks for a way** the phone waits until that is over, up to 15 s, and then moves the call.
+- **A phone that never was registered** does not wait: it fails as without the setting when its first connection or registration does.
 
 ## A call through a relay
 
@@ -485,7 +526,8 @@ async with Phone("1001", secret, "sip.example.com", ice="on", ice_servers=server
 
 ## Limits
 
-- **A call does not move to another network yet.** One that loses its way for good [ends](#when-the-way-is-lost).
+- **On iOS and Android a call does not move to another network yet,** nor with the CLI. In C, .NET and Python the app itself has to
+  [say when to](#when-the-phone-changes-networks).
 - **Tested with** Linux routers, coturn 4.18, Asterisk 22 and WiseSip itself at the far end. Other routers, TURN servers, PBXs and phones have not been tried.
 - **One address of each family:** a phone offers the address from which it reaches its SIP server and, of the other family, that of its default
   route. If the way to the SIP server is a VPN, the far end learns the phone's address in it. It offers none of any other network: two phones that
@@ -564,6 +606,8 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 | `relay-v6` | A client with IPv4 only calls an Asterisk whose media works over IPv6 only: the sound goes through coturn, from its IPv6 address (SIP over TCP). Then a call with `--ice relay` through a coturn that refuses to give an address of each family |
 | `v6only-nat64` | Like `v6only-relay` without a TURN server, in a network with a NAT64. A video call with DTLS keys goes on there after 35 s on hold |
 | `v6only-abi` | From the same network, a call by the C program with SIP over UDP |
+| `move-plain` | Ten phones on the C interface, over UDP and TCP, have a call with Asterisk each when their device leaves its network for one behind another router, and then goes back. Each time the sound of every call is back within 5 s, in the same call with new credentials and ports, and every phone is registered again. Afterwards each takes a new call. Two more phones lose their connection and are told of no network: the one without the setting stops at once, the other after 30 s |
+| `move-dtls-video` | The same over TLS with DTLS keys; the phones call each other through Asterisk, with video, which goes on as well. In the first move one phone of each call is told a second after the other |
 | `path-cut` | Calls that nobody holds, that we hold and that the far end holds go on after a break of 2 s. When the way is gone for good, each end is told once, sends no media after 30 s and ends its call by itself. A call begun then is told that ICE found no way |
 
 `scripts/verify-sdks.sh ice-swift ice-kotlin ice-expo-ios ice-expo-android` makes a video call from each sample app, on the iOS simulator and an
@@ -574,5 +618,5 @@ program on the .NET SDK, in Docker, and one on the Python SDK, on this machine. 
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
 `crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs`,
-`crates/wisesip-core/src/path.rs`, `crates/wisesip-core/src/line.rs`, `crates/wisesip-core/src/network.rs` and
+`crates/wisesip-core/src/path.rs`, `crates/wisesip-core/src/follow.rs`, `crates/wisesip-core/src/moving.rs`, `crates/wisesip-core/src/line.rs`, `crates/wisesip-core/src/network.rs` and
 `crates/wisesip-core/src/socket.rs`.

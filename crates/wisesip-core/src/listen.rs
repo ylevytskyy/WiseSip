@@ -15,6 +15,7 @@ use crate::media::{
     AudioSetupError, AudioSink, AudioSinkSpec, AudioSource, AudioSourceSpec, IceNews, IceWatch,
     KeysFailed, MediaHandle, MediaSession, SilenceGuard,
 };
+use crate::moving::Moves;
 use crate::peer::after_angle;
 use crate::state::CallId;
 use crate::video::{VideoHandle, VideoOptions, VideoSession};
@@ -743,8 +744,12 @@ impl Client {
         // The call that rings or runs, as the loop itself knows it: commands for any other are
         // dropped (by `Control::next`).
         let mut current: Option<CallId> = None;
+        let mut moves = Moves::new(&self.driver);
         tokio::pin!(shutdown);
         loop {
+            if active.is_none() {
+                moves.call_over();
+            }
             if active.is_none() && ringing.is_none() {
                 current = None;
                 inbox.call_over();
@@ -984,7 +989,9 @@ impl Client {
                         // The phone stops, and takes no call; or the connection that this one
                         // came over is gone, and nobody can answer it.
                         None if request.method == Method::Invite
-                            && (control.is_stopping() || inbox.listener.is_lost()) =>
+                            && (control.is_stopping()
+                                || inbox.listener.is_lost()
+                                || !self.driver.reaches(&tx)) =>
                         {
                             tx.respond(outside_dialog(&request));
                         }
@@ -1047,6 +1054,20 @@ impl Client {
                             }
                             None => ringing = Some(call),
                         }
+                    }
+                }
+                news = moves.next() => {
+                    if let Some(a) = &mut active {
+                        let video = a.video.as_ref();
+                        self.move_call(
+                            news, &mut moves, user, &mut a.call, &mut a.peer, &mut a.reoffers, &a.media, video,
+                        );
+                    } else if let Some(call) = ringing.take_if(|r| !self.driver.reaches(&r.tx)) {
+                        // The caller hears no answer to that INVITE any more.
+                        let _ = progress.send(ListenProgress::Cancelled {
+                            from: uri_of(call.call.caller()).to_string(),
+                        });
+                        ended += 1;
                     }
                 }
                 (news, ice) = ice_news(ice) => {

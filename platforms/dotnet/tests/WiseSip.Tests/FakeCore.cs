@@ -147,6 +147,8 @@ internal sealed class FakeCore : ICoreBridge, IPhoneKey
 
     public void SetIceServers(IReadOnlyList<IceServer> servers) => Receive("ice_servers", string.Join(",", servers.Select(s => s.Host)));
 
+    public void NetworkChanged() => Receive("network_changed", "");
+
     public Task StopAsync()
     {
         OnStopAsked?.Invoke();

@@ -112,6 +112,7 @@ class CoreConfig:
     key_exchange: str = "sdes"
     ice: str = "off"
     ice_servers: tuple[IceServer, ...] = ()
+    follows_network_changes: bool = False
 
 
 class CoreLike(Protocol):
@@ -133,6 +134,7 @@ class CoreLike(Protocol):
     def set_muted(self, muted: bool | ctypes.c_bool) -> None: ...
     def set_camera_enabled(self, enabled: bool | ctypes.c_bool) -> None: ...
     def set_ice_servers(self, servers: tuple[IceServer, ...]) -> None: ...
+    def network_changed(self) -> None: ...
     def push_audio(self, samples: np.ndarray, sample_rate: int) -> None: ...
     def push_video(self, rgba: np.ndarray) -> None: ...
     async def stop(self) -> None: ...
@@ -600,6 +602,10 @@ class Core(NativeHandle):
             ice_reserved=0,
             ice_servers=ice_servers,
             ice_server_count=len(ice_servers),
+            network_changes=_abi.WS_NETWORK_CHANGES_ON
+            if config.follows_network_changes
+            else _abi.WS_NETWORK_CHANGES_OFF,
+            network_reserved=0,
         )
         _check(
             _abi.lib.ws_phone_start(
@@ -760,6 +766,9 @@ class Core(NativeHandle):
     def set_ice_servers(self, servers: tuple[IceServer, ...]) -> None:
         native = _ice_servers(servers)
         _check(self._call("ws_phone_set_ice_servers", native, len(native)))
+
+    def network_changed(self) -> None:
+        _check(self._call("ws_phone_network_changed"))
 
     # A c_bool is read inside the call (see `Switch` in phone.py): hand it on as it is.
     def set_muted(self, muted: bool | ctypes.c_bool) -> None:

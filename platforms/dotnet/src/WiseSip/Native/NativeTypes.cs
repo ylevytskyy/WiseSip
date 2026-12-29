@@ -124,6 +124,9 @@ namespace WiseSip.Native
         public int ice_reserved;
         public WsIceServer** ice_servers;
         public nuint ice_server_count;
+        // appended for a device that changes its network; 0: the phone stops with its connection
+        public int network_changes;
+        public int network_reserved;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -221,6 +224,8 @@ namespace WiseSip.Native
         public const int WS_MEDIA_ENCRYPTION_REQUIRED = 2;
         public const int WS_KEY_EXCHANGE_SDES = 0;
         public const int WS_KEY_EXCHANGE_DTLS = 1;
+        public const int WS_NETWORK_CHANGES_OFF = 0;
+        public const int WS_NETWORK_CHANGES_ON = 1;
         public const int WS_ICE_OFF = 0;
         public const int WS_ICE_ON = 1;
         public const int WS_ICE_RELAY_ONLY = 2;

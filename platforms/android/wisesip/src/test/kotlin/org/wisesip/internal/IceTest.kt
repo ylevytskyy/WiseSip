@@ -62,7 +62,7 @@ class IceTest {
         "7", "pw", "127.0.0.1", port, transport = 0, playbackRate = 48_000, outboundProxy = null, toneHz = 0, bridge = 0,
         messageTypes = null, caFile = null, e2eKey = null, e2eState = null, mediaEncryption = 0, keyExchange = 0,
         ice = ice, iceKinds = servers.kinds, iceHosts = servers.hosts, icePorts = servers.ports, iceUsers = servers.users,
-        icePasswords = servers.passwords, listener = events,
+        icePasswords = servers.passwords, networkChanges = 0, listener = events,
     )
 
     private fun replace(phone: Long, servers: Servers): Int =

@@ -98,6 +98,9 @@ namespace WiseSip.Internal
         /// <summary>Replaces the servers for the calls that begin from now on; a list that is refused changes nothing.</summary>
         void SetIceServers(IReadOnlyList<IceServer> servers);
 
+        /// <summary>The device is on another network: the phone goes on from there.</summary>
+        void NetworkChanged();
+
         /// <summary>Ends any call, unregisters and waits for the stopped event; the commands are refused with <see cref="PhoneError.Stopped"/> meanwhile and afterwards. Idempotent.</summary>
         Task StopAsync();
     }

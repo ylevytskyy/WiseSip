@@ -71,6 +71,7 @@ namespace WiseSip.Internal
                     ice = (int)account.Ice,
                     ice_servers = iceServers.List,
                     ice_server_count = iceServers.Count,
+                    network_changes = account.FollowsNetworkChanges ? NativeConstants.WS_NETWORK_CHANGES_ON : NativeConstants.WS_NETWORK_CHANGES_OFF,
                 };
                 var callbacks = new WsCallbacks
                 {
@@ -268,6 +269,8 @@ namespace WiseSip.Internal
             using var native = new NativeIceServers(servers);
             Run(h => NativeMethods.ws_phone_set_ice_servers(h, native.List, native.Count));
         }
+
+        public void NetworkChanged() => Run(h => NativeMethods.ws_phone_network_changed(h));
 
         public CallStats GetStats(ulong call)
         {

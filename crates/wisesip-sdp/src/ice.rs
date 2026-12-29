@@ -269,6 +269,23 @@ fn add_rtcp(media: &mut Media, ours: &IceDescription, at: Option<IpAddr>) {
     }
 }
 
+/// Put `ours` on `media`, a line of ours that is somewhere else now, for what it said of ICE and of
+/// RTCP before. The far end is `at` this address.
+pub(crate) fn move_to(media: &mut Media, ours: Option<&IceDescription>, at: Option<IpAddr>) {
+    let had = |name| media.attributes.iter().any(|a| a.name == name);
+    let (with_ice, own_port) = (had("ice-ufrag"), had("rtcp"));
+    let muxed = crate::crypto::has_mux(media);
+    media.attributes.retain(|a| {
+        let name = a.name.as_str();
+        name != "rtcp" && name != CHOSEN_REMOTE && !ATTRIBUTES.contains(&name)
+    });
+    match ours {
+        Some(ours) if with_ice => add(media, ours, !own_port, at, false),
+        Some(ours) if !muxed => add_rtcp(media, ours, at),
+        _ => {}
+    }
+}
+
 /// `offer` as if the far end had ICE only for the lines that `keeps` names.
 pub fn without_ice(
     offer: &SessionDescription,

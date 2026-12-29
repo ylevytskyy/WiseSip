@@ -75,6 +75,7 @@ pub struct Given<'a> {
     pub ca_file: Option<&'a CStr>,
     pub ice: i32,
     pub servers: &'a [*const WsIceServer],
+    pub network_changes: i32,
     pub struct_size: usize,
 }
 
@@ -90,6 +91,7 @@ impl<'a> Given<'a> {
             ca_file: None,
             ice,
             servers,
+            network_changes: WS_NETWORK_CHANGES_OFF,
             struct_size: WHOLE,
         }
     }
@@ -118,6 +120,8 @@ impl<'a> Given<'a> {
             ice_reserved: 0,
             ice_servers: self.servers.as_ptr(),
             ice_server_count: self.servers.len(),
+            network_changes: self.network_changes,
+            network_reserved: 0,
         }
     }
 

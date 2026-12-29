@@ -314,6 +314,8 @@ fn a_list_that_is_not_there_is_refused() {
         let config = WsPhoneConfig {
             ice_servers: ptr::null(),
             ice_server_count: count,
+            network_changes: 0,
+            network_reserved: 0,
             ..given.config()
         };
         let (started, side) = start(&config);

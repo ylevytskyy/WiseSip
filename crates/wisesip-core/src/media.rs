@@ -405,6 +405,8 @@ pub struct MediaSession {
     keeper: Option<Keeper>,
     /// Nothing goes to the far end, or comes from it, but through the relay.
     relay_only: bool,
+    /// The stream may have to go on from other sockets.
+    pub(crate) may_move: bool,
 }
 
 impl MediaSession {
@@ -419,6 +421,7 @@ impl MediaSession {
             ice: None,
             keeper: None,
             relay_only: false,
+            may_move: false,
         })
     }
 
@@ -481,7 +484,7 @@ impl MediaSession {
 
     /// Whether the way to the far end may be another than its description says, or has to be kept.
     pub(crate) fn needs_path(&self) -> bool {
-        self.ice.is_some() || self.keeper.is_some() || self.relay_only
+        self.ice.is_some() || self.keeper.is_some() || self.relay_only || self.may_move
     }
 
     /// The way of this stream to `far`, whose side of ICE is `theirs`, and the pair that ICE chooses.
@@ -502,19 +505,8 @@ impl MediaSession {
             let remote = far.remote;
             tracing::info!("{stream} goes without ICE: the far end's is at {remote}");
         }
-        // Where the description names the relay because we have nothing of the far end's family, the
-        // media has to take it too.
-        let family = Family::of(far.remote.ip());
-        let relayed = |(ours, _): &(IceDescription, Role)| {
-            let mut relays = ours
-                .candidates
-                .iter()
-                .filter(|c| c.kind == IceKind::Relayed);
-            relays.any(|c| Family::of(c.address.ip()) == family)
-        };
-        let needs_relay = !self.rtp.has(family);
-        let has_relay = self.ice.as_ref().is_some_and(relayed);
-        let (standing, stands) = watch::channel(Standing::default());
+        let through_relay = self.leads_through_relay(far.remote);
+        let (standing, stands) = watch::channel(Standing::begun(route.is_some()));
         let path = Path {
             stream,
             rtp: self.rtp,
@@ -529,7 +521,7 @@ impl MediaSession {
             removed: false,
             role: None,
             described: None,
-            through_relay: self.relay_only || (needs_relay && has_relay),
+            through_relay,
             relay_only: self.relay_only,
             strays: Arc::default(),
             standing,
@@ -537,6 +529,38 @@ impl MediaSession {
             muxed: far.rtcp_mux,
         };
         (path, stands)
+    }
+
+    /// Whether the media takes the relay to a far end at `remote` that has no ICE. Where the
+    /// description names the relay because we have nothing of the far end's family, it has to.
+    fn leads_through_relay(&self, remote: SocketAddr) -> bool {
+        let family = Family::of(remote.ip());
+        let relayed = |(ours, _): &(IceDescription, Role)| {
+            let mut relays = ours
+                .candidates
+                .iter()
+                .filter(|c| c.kind == IceKind::Relayed);
+            relays.any(|c| Family::of(c.address.ip()) == family)
+        };
+        let needs_relay = !self.rtp.has(family);
+        let has_relay = self.ice.as_ref().is_some_and(relayed);
+        self.relay_only || (needs_relay && has_relay)
+    }
+
+    /// Have `path` go on from these sockets, as without ICE, and give back what it had. Our side of
+    /// ICE is returned.
+    pub(crate) fn take_over(self, path: &mut Path) -> Option<IceDescription> {
+        path.through_relay = self.leads_through_relay(path.remote);
+        path.relay_only = self.relay_only;
+        path.waiting = self.waiting;
+        path.keeper = self.keeper;
+        let rtp = std::mem::replace(&mut path.rtp, self.rtp);
+        let rtcp = std::mem::replace(&mut path.rtcp, self.rtcp);
+        let kept = std::mem::take(&mut path.kept);
+        tokio::spawn(kept.leave([rtp, rtcp]));
+        (path.route, path.previous, path.described) = (None, None, None);
+        (path.awaits_contact, path.without) = (false, false);
+        self.ice.map(|(ours, _)| ours)
     }
 
     /// The RTP port, for the session description.
@@ -872,7 +896,7 @@ struct Watched {
 
 impl Watched {
     fn new(stream: IceStream, standing: &watch::Receiver<Standing>) -> Watched {
-        let (standing, told) = (standing.clone(), Standing::default());
+        let (standing, told) = (standing.clone(), Standing::begun(standing.borrow().ice));
         Watched {
             stream,
             standing,
@@ -1111,12 +1135,16 @@ impl Run {
                         }
                         let other_port =
                             far.is_some_and(|new| self.protection.share_port(new.rtcp_mux));
-                        self.path.direct(far, self.protection.is_muxed(), turn).await;
+                        let muxed = self.protection.is_muxed();
+                        let early = self.path.direct(far, muxed, turn).await;
                         if moved || ended {
                             self.rtp_lock.release();
                         }
                         if moved || ended || other_port {
                             self.rtcp_lock.release();
+                        }
+                        for (component, datagram, from) in early {
+                            self.take(component, &datagram, from).await;
                         }
                         self.sending = sending;
                         self.flow();

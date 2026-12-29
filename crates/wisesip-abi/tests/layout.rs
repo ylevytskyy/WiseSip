@@ -30,7 +30,7 @@ fn expected() -> Vec<String> {
         WsPhoneConfig { struct_size, transport, user, password, domain, port, reserved,
             playback_rate, outbound_proxy, ca_file, bridge, tone_hz, message_types, e2e_key, e2e_state,
             e2e_state_len, media_encryption, key_exchange, ice, ice_reserved, ice_servers,
-            ice_server_count }
+            ice_server_count, network_changes, network_reserved }
         WsIceServer { struct_size, kind, host, port, reserved, username, password }
         WsBridgeConfig { struct_size, playback_rate, tone_hz }
         WsBridgeCallbacks { struct_size, reserved, context, on_audio, on_mode }
@@ -48,7 +48,7 @@ fn expected() -> Vec<String> {
         WS_TRANSPORT_UDP, WS_TRANSPORT_TCP, WS_TRANSPORT_TLS,
         WS_MEDIA_ENCRYPTION_OFF, WS_MEDIA_ENCRYPTION_OPTIONAL, WS_MEDIA_ENCRYPTION_REQUIRED,
         WS_KEY_EXCHANGE_SDES, WS_KEY_EXCHANGE_DTLS,
-        WS_ICE_OFF, WS_ICE_ON, WS_ICE_RELAY_ONLY,
+        WS_NETWORK_CHANGES_OFF, WS_NETWORK_CHANGES_ON, WS_ICE_OFF, WS_ICE_ON, WS_ICE_RELAY_ONLY,
         WS_ICE_SERVER_STUN, WS_ICE_SERVER_TURN_UDP, WS_ICE_SERVER_TURN_TCP, WS_ICE_SERVER_TURN_TLS,
         WS_STREAM_AUDIO, WS_STREAM_VIDEO,
         WS_REG_REGISTERING, WS_REG_REGISTERED, WS_REG_FAILED, WS_REG_LOST, WS_REG_STOPPED,

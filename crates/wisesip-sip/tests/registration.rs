@@ -305,3 +305,35 @@ fn a_refresh_is_never_due_sooner_than_one_second_after_the_200() {
     );
     assert_eq!(reg.next_refresh(), Some(t0 + Duration::from_secs(1)));
 }
+
+#[test]
+fn a_move_takes_back_the_address_that_was_given_and_the_one_that_was_seen() {
+    let contacts = |request: &Request| -> Vec<String> {
+        let all = request.headers.iter();
+        all.filter(|(name, _)| name.eq_ignore_ascii_case("Contact"))
+            .map(|(_, value)| value.to_string())
+            .collect()
+    };
+    let now = Instant::now();
+    let mut config = config();
+    config.contact_host = "192.0.2.10:40000;transport=tcp".into();
+    let mut registration = Registration::new(config).unwrap();
+    registration.register(now);
+    // Behind a router: the registrar saw the request come from elsewhere.
+    let via = "SIP/2.0/TCP 192.0.2.10:40000;branch=z9hG4bK1;received=203.0.113.7;rport=6123";
+    let granted = response(200, "OK", &[("Via", via), ("Expires", "300")]);
+    registration.handle_response(&granted, now);
+
+    let there = "198.51.100.4:41000;transport=tcp";
+    registration.move_to(there.into()).unwrap();
+    let taken_back = [
+        format!("<sip:1001@{there}>"),
+        "<sip:1001@192.0.2.10:40000;transport=tcp>;expires=0".into(),
+        "<sip:1001@203.0.113.7:6123;transport=tcp>;expires=0".into(),
+    ];
+    assert_eq!(contacts(&registration.register(now)), taken_back);
+
+    // Until the registrar has granted it; afterwards there is nothing to take back.
+    registration.handle_response(&granted, now);
+    assert_eq!(contacts(&registration.register(now)), taken_back[..1]);
+}
