@@ -58,9 +58,30 @@ registration, and the reason says why.
 - `Optional` and `Required` need `Transport.Tls`. Without it the phone does not start: `RegisterAsync`, `new Phone(…)` and
   `Accounts.Add` throw `PhoneException` with `PhoneError.Unsupported`.
 - `KeyExchange`: with `Sdes`, the default, the keys go in the signalling, so the SIP servers can read them. `Dtls` agrees them by a
-  handshake between the two ends of the media; there is no ICE, so through Asterisk it does not work from behind NAT: use `Sdes` there.
+  handshake between the two ends of the media. Through Asterisk, `Dtls` from behind NAT needs [ICE](#behind-a-router): without it use `Sdes` there.
   `KeyExchange` is for the calls you make: they ask for that one way only, so an `Optional` call to a far end that knows only
   the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](../../docs/srtp.md).
+
+## Behind a router
+
+```csharp
+Account account = new("1001", "secret", "sip.example.com")
+{
+    Ice = Ice.On,
+    IceServers =
+    [
+        new IceServer(IceServerKind.Stun, "stun.example.com"),
+        new IceServer(IceServerKind.TurnUdp, "turn.example.com", User: "anna", Password: "secret"),
+    ],
+};
+```
+
+- `Ice.On` lets a call find a way through the router, or go through a TURN server. `Ice.RelayOnly` always takes the TURN server, and `Ice.Off`
+  is the default. `CaFile` counts for a TURN server over TLS too.
+- `phone.SetIceServers(servers)` replaces the servers while the phone runs, for the calls that begin afterwards.
+- `call.AudioPath` and `call.VideoPath` are `MediaPath.Interrupted` or `MediaPath.Failed` when the way is lost or was not found, and raise
+  `PropertyChanged`.
+- More in [Calls through NAT](../../docs/nat.md#from-net-and-python).
 
 ## Several accounts
 

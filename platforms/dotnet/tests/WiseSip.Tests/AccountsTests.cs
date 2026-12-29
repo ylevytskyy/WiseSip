@@ -524,6 +524,7 @@ public sealed partial class AccountsTests
         public void SetMuted(bool muted) => _inner.SetMuted(muted);
         public void SetCameraEnabled(bool enabled) => _inner.SetCameraEnabled(enabled);
         public void SetInputs(int audio, int video) => _inner.SetInputs(audio, video);
+        public void SetIceServers(IReadOnlyList<IceServer> servers) => _inner.SetIceServers(servers);
 
         public async Task StopAsync()
         {

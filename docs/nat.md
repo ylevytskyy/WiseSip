@@ -3,8 +3,7 @@
 Back to the [README](../README.md).
 
 A phone behind a router has a private address, which the other side cannot send media to. WiseSip is getting its own STUN, TURN and
-ICE for this. **The work is under way:** what there is today is in the Core, the `wisesip` CLI, the C interface and the SDKs for Swift, Kotlin
-and Expo; those for .NET and Python have no setting for it yet. It takes calls through
+ICE for this. **The work is under way:** what there is today is in the Core, the `wisesip` CLI, the C interface and every SDK. It takes calls through
 a router that keeps one public port for a phone's socket; it has been tested with Linux routers only. Where nothing goes directly,
 such as behind a router that gives a phone another public port for every destination, or in a network that blocks UDP, a call can go
 through a TURN server.
@@ -16,7 +15,7 @@ through a TURN server.
 | TURN (a relay) | `--turn <server>` for the same calls, over UDP; `--turn-tcp` and `--turn-tls` for networks that block UDP. `--ice relay` sends all media that way |
 | C interface | `ice` and `ice_servers` of `WsPhoneConfig`: [below](#from-c) |
 | Swift, Kotlin and Expo | `ice` and `iceServers` of the account: [below](#from-swift-kotlin-and-expo) |
-| .NET and Python | No setting yet: their calls go without ICE |
+| .NET and Python | `Ice` and `IceServers`, `ice` and `ice_servers`: [below](#from-net-and-python) |
 
 Without these, a call from behind a router needs a server that sends media back to where it came from, as Asterisk does with
 `rtp_symmetric=yes`. Use SDES keys there, not DTLS: see [Encrypted media](srtp.md#limits). With ICE both work.
@@ -261,6 +260,56 @@ const id = await phone.add({
 - **An older native part of the Expo module** knows nothing of ICE: `setIceServers`, and `add` with `ice` other than `'off'`, are refused with
   `unsupported`, so a call never goes out without the relay that the app asked for.
 
+## From .NET and Python
+
+In .NET the setting and the servers are part of the account:
+
+```csharp
+Account account = new("1001", secret, "sip.example.com")
+{
+    Ice = Ice.On,
+    IceServers =
+    [
+        new IceServer(IceServerKind.Stun, "stun.example.com"),
+        new IceServer(IceServerKind.TurnUdp, "turn.example.com", User: "anna", Password: password),
+    ],
+};
+await using Phone phone = await Phone.RegisterAsync(account);
+```
+
+In Python they are arguments of `Phone`, and of `Account` for a phone of an `Accounts`:
+
+```python
+servers = [
+    IceServer("stun", "stun.example.com"),
+    IceServer("turn_udp", "turn.example.com", user="anna", password=password),
+]
+async with Phone("1001", secret, "sip.example.com", ice="on", ice_servers=servers) as phone:
+    call = await phone.dial("1002")
+```
+
+| | .NET | Python |
+| --- | --- | --- |
+| Off, the default | `Ice.Off` | `"off"` |
+| On | `Ice.On` | `"on"` |
+| Relay only | `Ice.RelayOnly` | `"relay_only"` |
+| TURN over UDP, TCP, TLS | `IceServerKind.TurnUdp`, `IceServerKind.TurnTcp`, `IceServerKind.TurnTls` | `"turn_udp"`, `"turn_tcp"`, `"turn_tls"` |
+| Replace the servers | `phone.SetIceServers(…)` | `phone.set_ice_servers(…)` |
+| The way of a call | `call.AudioPath`, `call.VideoPath` | `call.audio_path`, `call.video_path` |
+
+- **What cannot be is refused** as [in C](#from-c), when the phone starts and when the servers are replaced: .NET throws `PhoneException` with
+  `PhoneError.InvalidArgument` or `PhoneError.Unsupported`, Python raises `PhoneError` with the code `INVALID_ARGUMENT` or `UNSUPPORTED`. An unknown
+  setting or kind is a `ValueError` in Python, as soon as the `Phone` or the `IceServer` is made.
+- **Replacing the servers** is for calls that begin afterwards, and takes the whole list. The `Account` of the running phone stays as it was.
+- **The way of a call** is normal, interrupted or failed, for the audio and the video apart, [as above](#when-the-way-is-lost). It is normal for a
+  call without ICE as well, and while a way is still looked for. .NET raises `PropertyChanged` for it. In Python the phones of an `Accounts` tell a
+  change as a `call` event of `accounts.events()`; a `Phone` of its own tells none, so read the property when you need it.
+- **With "relay only" and no relay** a call ends with `CallEndKind.Media`, in Python `CallEndKind.MEDIA`: `DialAsync` throws `CallFailedException`
+  and `dial` raises `CallFailed`, whose end says so. Nothing tells the program why there was no relay, such as a wrong password.
+- **TURN over TLS** trusts the system's certificates. For a private CA name its file in `CaFile` of the .NET account, or for Python in the
+  environment variable [`SSL_CERT_FILE`](../platforms/python/README.md#tls-and-encrypted-media).
+- **The text that a server prints** has no password. That of an account has the password of the account itself, so keep it out of your logs.
+
 ## Try it
 
 Two phones on one machine, without a relay, through the small test proxy of this repository. The extensions for audio calls of the
@@ -328,7 +377,8 @@ target/release/wisesip call 1003 --duration 5 --user 1001 --password none --doma
 `scripts/verify-sdks.sh ice-swift ice-kotlin ice-expo-ios ice-expo-android` makes a video call from each sample app, on the iOS simulator and an
 Android emulator, with "relay only": through an Asterisk and a coturn of its own, in Docker. The descriptions that the app sends name the
 relay alone, all of its media goes through it, and each end gets the sound and the pictures of the other. The Expo app then makes a second call
-with a TURN server that its phone was given while it ran.
+with a TURN server that its phone was given while it ran. `scripts/verify-sdks.sh ice-dotnet ice-python` makes the same call from a small
+program on the .NET SDK, in Docker, and one on the Python SDK, on this machine. Each must also hear the tone of the other end.
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
 `crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs`,

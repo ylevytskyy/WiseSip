@@ -1,14 +1,16 @@
 # shellcheck shell=bash
 # The relay-only calls of the SDKs: what the ice-* stages of scripts/verify-sdks.sh share. Sourced by them.
 #
-# Each stage makes one call from a sample app whose account has ICE set to Relay only and a TURN server over UDP: the app is
+# Each stage makes one call from a sample app (.NET and Python: from a small program) whose account has ICE set to Relay only and a TURN server over UDP: the app is
 # 1271 and calls 1272, the CLI, with SIP over UDP and ICE too: of an extension that has ICE and a phone that answers without it,
 # this Asterisk drops the sound. The PBX and the TURN server are this run's own (scripts/lib/ice-rig.sh); the
-# app gets to them by ports that Docker forwards from 127.0.0.1, which an emulator knows as 10.0.2.2.
+# app gets to them by ports that Docker forwards from 127.0.0.1, which an emulator knows as 10.0.2.2; the .NET program runs in a
+# container on their network.
 # What the app sends is seen at the PBX and at the TURN server: its descriptions may name the relay alone, all of its media
 # goes in the TURN server's messages, and the server says that the app gave its relay back. Both ends must decode
 # SRTP_MIN_PICTURES pictures of the other's camera, and the far end must hear the app's tone. The app must get the far end's tone
-# through the relay (as captured there), and count its packets (the messengers) or its blocks that are not silent (the Kotlin sample).
+# through the relay (as captured there), and count its packets (the messengers, .NET and Python) or its blocks that are not silent
+# (the Kotlin sample). The .NET and Python programs also write what they hear to a file, which must be the far end's tone.
 # The Expo apps make a second call, named "later": their account has no TURN server, and gets it when it runs already.
 # Logs: .logs/verify-sdks-<stage>[-later]-<app|run|far|...>.log, the captures and what the far end heard beside them.
 # shellcheck disable=SC2034  # STAGE_REASON is read by scripts/verify-sdks.sh
@@ -98,7 +100,7 @@ ice_given_back() { docker logs "$NAT-server" 2>&1 | grep -cE 'allocation refresh
 ice_one_call() {
   local prefix="$3" before ticks=0
   SRTP_APP_LOG="$prefix-app.log"
-  rm -f "$SRTP_APP_LOG" "$prefix-far.wav"
+  rm -f "$SRTP_APP_LOG" "$prefix-far.wav" "$(ice_heard_wav)"
   before="$(ice_given_back)"
   docker exec "$NAT-far" "$LINUX_BIN" listen --user "$ICE_FAR" --password "test$ICE_FAR" --domain "$PBX_IP" --port 5070 \
     --ice on --auto-answer --max-calls 1 --audio-source tone:880 --audio-sink "file:$prefix-far.wav" --video-source camera \
@@ -161,8 +163,18 @@ ice_call() {
   ice_media "$prefix"
 }
 
-# What the app got of the far end's sound: RTP packets in the messengers' lines, blocks that are not silent in those of the Kotlin sample.
+# ice_heard_wav: where the .NET and Python programs write what they hear. ice_heard: whether that is the far end's tone.
+ice_heard_wav() { echo ".logs/verify-sdks-$CURRENT_STAGE-heard.wav"; }
+ice_heard() {
+  local share
+  share="$(python3 -I scripts/lib/tone-share.py "$(ice_heard_wav)" 880 2>&1)" || { STAGE_REASON="what the app heard: $share"; return 1; }
+  echo "NOTE $CURRENT_STAGE: $share % of what the app heard is the far end's tone"
+  (( share >= 90 )) || { STAGE_REASON="the app did not hear the far end's tone: $share %, want 90 % (what it heard: $(ice_heard_wav))"; return 1; }
+}
+
+# What the app got of the far end's sound: RTP packets in the lines of the messengers and of the .NET and Python programs, blocks that
+# are not silent in those of the Kotlin sample.
 ice_app_audio() {
-  { sed -n 's/.*MESSENGER audio stats .* rtp-received=\([0-9]*\).*/\1/p' "$1"; sed -n 's/.*QUICKSTART_CALL .* audio_frames=\([0-9]*\).*/\1/p' "$1"; } \
+  { sed -n 's/^STATS .* audio=\([0-9]*\).*/\1/p' "$1"; sed -n 's/.*MESSENGER audio stats .* rtp-received=\([0-9]*\).*/\1/p' "$1"; sed -n 's/.*QUICKSTART_CALL .* audio_frames=\([0-9]*\).*/\1/p' "$1"; } \
     | sort -n | tail -n 1 | grep . || echo 0
 }

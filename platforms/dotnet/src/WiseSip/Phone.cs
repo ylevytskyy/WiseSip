@@ -170,6 +170,19 @@ namespace WiseSip
             }
         }
 
+        /// <summary>
+        /// Replaces the servers for ICE, all of them (the passwords of TURN servers often expire). Calls that begin from now on ask the
+        /// new ones; a call that has begun keeps what it got from the old ones. An empty list leaves the phone without a server.
+        /// <see cref="Account"/> stays as the phone was started. No effect with <see cref="Ice.Off"/>.
+        /// </summary>
+        /// <exception cref="PhoneException">
+        /// <see cref="PhoneError.InvalidArgument"/>: a host that is neither an address nor a name, a port that is none, a TURN server
+        /// without a user or password, a text with a NUL, or a server that is null; <see cref="PhoneError.Unsupported"/>: an unknown kind or a second <see cref="IceServerKind.Stun"/>;
+        /// <see cref="PhoneError.Stopped"/>: the phone has stopped. The phone keeps the servers it has.
+        /// </exception>
+        /// <exception cref="ArgumentNullException">The list is null.</exception>
+        public void SetIceServers(IReadOnlyList<IceServer> servers) => _bridge.SetIceServers(servers);
+
         // The setter's PropertyChanged goes to the captured context, or, with none, is raised on the thread that set the value.
         private void Switched(ref bool field, bool value, string name)
         {
@@ -515,7 +528,7 @@ namespace WiseSip
                         }
                     }
                     changedCall = call;
-                    callNames = call.Apply(snapshot).ToList();
+                    callNames = call.Apply(snapshot, ev.Change, ev.Stream).ToList();
                 }
 
                 // A dial that comes late beside an active call (the Core ends it at once) does not take its place nor its mode.

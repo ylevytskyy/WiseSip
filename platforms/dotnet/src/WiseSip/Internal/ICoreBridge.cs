@@ -22,6 +22,17 @@ namespace WiseSip.Internal
         RemoteResumed = 7,
         HoldFailed = 8,
         Ended = 9,
+        IceInterrupted = 10,
+        IceFailed = 11,
+        IceRestored = 12,
+    }
+
+    /// <summary>The stream that an Ice* change is about (the header's WS_STREAM_*); <see cref="None"/> for every other event.</summary>
+    internal enum CoreStream
+    {
+        None = 0,
+        Audio = 1,
+        Video = 2,
     }
 
     /// <summary>A call as the Core said it is now, copied out of the callback.</summary>
@@ -38,7 +49,7 @@ namespace WiseSip.Internal
         string SipCallId);
 
     /// <summary>One event of the Core, copied out of the callback: the registration as it is now and, for a call event, the call.</summary>
-    internal sealed record CoreEvent(CoreEventKind Kind, CoreChange Change, Registration Registration, CallSnapshot? Call);
+    internal sealed record CoreEvent(CoreEventKind Kind, CoreChange Change, Registration Registration, CallSnapshot? Call, CoreStream Stream = CoreStream.None);
 
     /// <summary>
     /// What a phone's loop applies: an event of the Core, or a mode the Bridge gave the phone's leg; neither (<see cref="End"/>) when
@@ -83,6 +94,9 @@ namespace WiseSip.Internal
 
         /// <summary>What the next call sends: audio 0 feed, 1 tone, 2 silence; video 0 feed, 1 synthetic camera.</summary>
         void SetInputs(int audio, int video);
+
+        /// <summary>Replaces the servers for the calls that begin from now on; a list that is refused changes nothing.</summary>
+        void SetIceServers(IReadOnlyList<IceServer> servers);
 
         /// <summary>Ends any call, unregisters and waits for the stopped event; the commands are refused with <see cref="PhoneError.Stopped"/> meanwhile and afterwards. Idempotent.</summary>
         Task StopAsync();

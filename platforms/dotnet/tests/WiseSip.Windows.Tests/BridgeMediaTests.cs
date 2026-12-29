@@ -240,6 +240,7 @@ public sealed class BridgeMediaTests
         public void SetMuted(bool muted) => Inner.SetMuted(muted);
         public void SetCameraEnabled(bool enabled) => Inner.SetCameraEnabled(enabled);
         public void SetInputs(int audio, int video) => Inner.SetInputs(audio, video);
+        public void SetIceServers(IReadOnlyList<IceServer> servers) => Inner.SetIceServers(servers);
         public Task StopAsync() => Inner.StopAsync();
         public void PushAudio(ReadOnlySpan<short> samples, int sampleRate, int channels)
         {

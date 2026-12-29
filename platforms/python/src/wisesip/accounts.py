@@ -158,6 +158,8 @@ class Accounts:
             outbound_proxy=account.outbound_proxy,
             media_encryption=account.media_encryption,
             key_exchange=account.key_exchange,
+            ice=account.ice,
+            ice_servers=account.ice_servers,
             _bridge=bridge.handle,
             _core_factory=self._core_factory,
         )

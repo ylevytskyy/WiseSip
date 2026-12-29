@@ -107,7 +107,7 @@ namespace WiseSip.Native
         [LibraryImport(Library)]
         internal static partial int ws_bridge_hold_call(BridgeHandle bridge, nint phone, ulong call);
 
-        // The same four for the check below: a NULL bridge is refused and nothing else happens.
+        // The same four, and the one for the ICE servers, for the check below: a NULL bridge or phone is refused and nothing else happens.
 
         [LibraryImport(Library, EntryPoint = "ws_bridge_focus_call")]
         private static partial int focus_call_of_null(nint bridge, nint phone, ulong call);
@@ -121,9 +121,13 @@ namespace WiseSip.Native
         [LibraryImport(Library, EntryPoint = "ws_bridge_merge_calls")]
         private static partial int merge_calls_of_null(nint bridge, nint phones, nint calls, nuint count);
 
+        [LibraryImport(Library, EntryPoint = "ws_phone_set_ice_servers")]
+        private static partial int set_ice_servers_of_null(nint phone, nint servers, nuint count);
+
         /// <summary>
-        /// The functions that an older library with the same <c>ws_abi_version</c> lacks. They are called, as only a call finds a function
-        /// the way every later call does (also when the app resolves the library itself).
+        /// The functions that an older library with the same <c>ws_abi_version</c> lacks. One without the last does not know the ICE of an
+        /// account either: a phone of <see cref="Ice.RelayOnly"/> would call without ICE, past the relay. They are called, as only a call
+        /// finds a function the way every later call does (also when the app resolves the library itself).
         /// </summary>
         internal static IReadOnlyList<string> MissingFunctions()
         {
@@ -143,6 +147,7 @@ namespace WiseSip.Native
             Check("ws_bridge_split_call", static () => split_call_of_null(0, 0, 0));
             Check("ws_bridge_hold_call", static () => hold_call_of_null(0, 0, 0));
             Check("ws_bridge_merge_calls", static () => merge_calls_of_null(0, 0, 0, 0));
+            Check("ws_phone_set_ice_servers", static () => set_ice_servers_of_null(0, 0, 0));
             return missing;
         }
 

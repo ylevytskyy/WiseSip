@@ -65,8 +65,7 @@ That variable replaces the system's certificates for the whole process; see the 
 ## Limits
 
 - **DTLS and NAT.** Asterisk without ICE sends its side of the handshake only to the address in the phone's offer or answer, so a
-  phone behind NAT gets no keys and the call ends. Use ICE there
-  ([Calls through NAT](nat.md)), which the SDKs for .NET and Python do not have yet, or SDES.
+  phone behind NAT gets no keys and the call ends. Use ICE there ([Calls through NAT](nat.md)), or SDES.
 - **Suites.** `AES_CM_128_HMAC_SHA1_80` is what SDES offers name; `AES_CM_128_HMAC_SHA1_32` is taken too.
 - **SDES keys with a lifetime or an MKI are not taken.** A call with a phone that sends only such keys fails with Required. It mostly
   fails with Optional too: only an incoming call whose offer also allows plain media goes on, plain.

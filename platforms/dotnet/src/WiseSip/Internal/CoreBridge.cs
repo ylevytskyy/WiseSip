@@ -43,6 +43,7 @@ namespace WiseSip.Internal
                 // The Core would start the phone and fail its registration; it can never work, so it is refused at once.
                 throw new PhoneException(PhoneError.Unsupported, "media encryption needs SIP over TLS: set the account's Transport to Transport.Tls");
             }
+            using var iceServers = new NativeIceServers(account.IceServers);
             var self = new CoreBridge();
             self._self = GCHandle.Alloc(self);
             nint user = Marshal.StringToCoTaskMemUTF8(account.User);
@@ -67,6 +68,9 @@ namespace WiseSip.Internal
                     tone_hz = toneHz,
                     media_encryption = (int)account.MediaEncryption,
                     key_exchange = (int)account.KeyExchange,
+                    ice = (int)account.Ice,
+                    ice_servers = iceServers.List,
+                    ice_server_count = iceServers.Count,
                 };
                 var callbacks = new WsCallbacks
                 {
@@ -199,7 +203,7 @@ namespace WiseSip.Internal
                 call = new CallSnapshot(c->id, direction, state, c->video != 0, c->held != 0, c->remote_held != 0,
                     c->answered != 0, end, Text(c->remote), Text(c->sip_call_id));
             }
-            return new CoreEvent(kind, change, registration, call);
+            return new CoreEvent(kind, change, registration, call, (CoreStream)ev->ice_stream);
         }
 
         // ---- The commands ----------------------------------------------------------------------------
@@ -258,6 +262,12 @@ namespace WiseSip.Internal
         public void SetMuted(bool muted) => Run(h => NativeMethods.ws_phone_set_muted(h, muted));
         public void SetCameraEnabled(bool enabled) => Run(h => NativeMethods.ws_phone_set_camera_enabled(h, enabled));
         public void SetInputs(int audio, int video) => Run(h => NativeMethods.ws_phone_set_inputs(h, audio, video));
+
+        public void SetIceServers(IReadOnlyList<IceServer> servers)
+        {
+            using var native = new NativeIceServers(servers);
+            Run(h => NativeMethods.ws_phone_set_ice_servers(h, native.List, native.Count));
+        }
 
         public CallStats GetStats(ulong call)
         {

@@ -62,16 +62,32 @@ Phone("1001", "secret", "pbx.example.com", transport="tls", media_encryption="re
   `Account` keeps its port in `dataclasses.replace(account, transport=...)`, so give the new port there too. The server's certificate must name `domain` (or the host of `outbound_proxy`, when there is
   one) and be trusted by the system; otherwise the registration fails.
 - For a private CA, set the environment variable `SSL_CERT_FILE` to its PEM file before the phone starts: the library then trusts that
-  file (and the folders of `SSL_CERT_DIR`, if that is set) **instead of** the system's certificates. It counts for the whole process: Python's own
+  file (and the folders of `SSL_CERT_DIR`, if that is set) **instead of** the system's certificates, for a TURN server over TLS too. It counts for the whole process: Python's own
   `ssl` reads it too, so other TLS connections of your program may then fail.
 - `media_encryption` (SRTP) is `"off"` (the default: plain RTP), `"optional"` (encrypted when the far end can, else plain: the server, or a
   proxy on the way, can make a call plain) or `"required"` (encrypted, or no call). All but `"off"` raise `ValueError` without `transport="tls"`.
 - `key_exchange` is what the calls you make ask for: `"sdes"` (the default: the keys travel in the signalling, where the servers it passes can
   read them) or `"dtls"` (the two ends of the media agree on them). They ask for that one way only, so an `"optional"` call to a far end that
   knows only the other is plain or refused. A call that comes in is answered with the keys **it** asks for, so `"dtls"`
-  does not keep an incoming call from using SDES. There is no ICE, so through Asterisk `"dtls"` does not work from behind NAT: use `"sdes"` there.
+  does not keep an incoming call from using SDES. Through Asterisk, `"dtls"` from behind NAT needs [ICE](#behind-a-router): without it use `"sdes"` there.
 - `Account` takes the same settings for a phone of an `Accounts`. The package does not say whether an `"optional"` call is encrypted.
   More in [Encrypted media](../../docs/srtp.md).
+
+## Behind a router
+
+```python
+servers = [
+    IceServer("stun", "stun.example.com"),
+    IceServer("turn_udp", "turn.example.com", user="anna", password="secret"),
+]
+Phone("1001", "secret", "pbx.example.com", ice="on", ice_servers=servers)
+```
+
+- `ice="on"` lets a call find a way through the router, or go through a TURN server. `"relay_only"` always takes the TURN server, and `"off"` is
+  the default. `Account` takes both settings too.
+- `phone.set_ice_servers(servers)` replaces the servers while the phone runs, for the calls that begin afterwards.
+- `call.audio_path` and `call.video_path` are `MediaPath.INTERRUPTED` or `MediaPath.FAILED` when the way is lost or was not found.
+- More in [Calls through NAT](../../docs/nat.md#from-net-and-python).
 
 ## Several accounts
 

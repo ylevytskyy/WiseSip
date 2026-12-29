@@ -15,6 +15,7 @@ from wisesip import (
     CallState,
     CallStats,
     Direction,
+    IceServer,
     PhoneError,
     PhoneErrorCode,
     Registration,
@@ -27,6 +28,7 @@ from wisesip._core import (
     CoreEvent,
     EventKind,
     NativeHandle,
+    Stream,
 )
 
 REGISTERED = Registration(RegistrationState.REGISTERED, expires=300)
@@ -93,13 +95,14 @@ class FakeCore(FakeHandle):
         answered: bool = False,
         end: CallEnd | None = None,
         remote: str = "sip:1002@fake",
+        stream: Stream | None = None,
     ) -> None:
         snapshot = CallSnapshot(
             call_id, direction, state, video, held, remote_held, answered, end, remote, "cid"
         )
         if state is CallState.ENDED:
             self._live.discard(call_id)
-        self.post(CoreEvent(EventKind.CALL, self.registration, change, snapshot))
+        self.post(CoreEvent(EventKind.CALL, self.registration, change, snapshot, stream))
 
     # --- CoreLike
     def dial(self, target: str, video: bool) -> int:
@@ -153,6 +156,9 @@ class FakeCore(FakeHandle):
 
     def set_camera_enabled(self, enabled: bool | ctypes.c_bool) -> None:
         self.commands.append(("set_camera_enabled", bool(getattr(enabled, "value", enabled))))
+
+    def set_ice_servers(self, servers: tuple[IceServer, ...]) -> None:
+        self.commands.append(("set_ice_servers", servers))
 
     async def stop(self) -> None:
         if self._stopped:

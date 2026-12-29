@@ -7,7 +7,7 @@ import contextlib
 import ctypes
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import ClassVar, Self
@@ -27,6 +27,7 @@ from .call import Call
 from .types import (
     CallState,
     Direction,
+    IceServer,
     PhoneError,
     PhoneErrorCode,
     Registration,
@@ -48,8 +49,11 @@ class Account:
     outbound_proxy: str | None = field(default=None, compare=False)
     media_encryption: str = field(default="off", compare=False)
     key_exchange: str = field(default="sdes", compare=False)
+    ice: str = field(default="off", compare=False)
+    ice_servers: Sequence[IceServer] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "ice_servers", tuple(self.ice_servers))
         if self.port is None:  # not given: the transport's own; `port` is always a number
             object.__setattr__(self, "port", 5061 if self.transport == "tls" else 5060)
 
@@ -170,7 +174,17 @@ class Phone:
     "required" (encrypted, or no call); all but "off" need transport="tls". `key_exchange` is how
     the calls you make agree on the keys: "sdes" (in the signalling: the servers it passes can read
     them) or "dtls" (between the two ends of the media). A call that comes in is answered with the
-    keys it asks for."""
+    keys it asks for.
+
+    `ice` (RFC 8445) is how the media finds its way through routers, with `ice_servers`. "off":
+    media goes to the address in the far end's call description. "on": the best way that works:
+    direct, through routers, else by a TURN server; a far end without ICE is called as with "off",
+    but with the public address that a server told, if any. "relay_only": by a TURN server only: the
+    call description and the media show the far end no address of the phone (SIP's own headers still
+    have it), and without a relay there is no call: it ends with CallEndKind.MEDIA. It works over
+    every `transport` and with every `media_encryption`. `ice_servers` has one "stun" at most and
+    any number for TURN, one for each way to reach it. The list must be right with "off" too, but
+    has no effect then; `set_ice_servers` replaces it on a running phone."""
 
     def __init__(
         self,
@@ -186,6 +200,8 @@ class Phone:
         tone_hz: int = 0,
         media_encryption: str = "off",
         key_exchange: str = "sdes",
+        ice: str = "off",
+        ice_servers: Sequence[IceServer] = (),
         _bridge: int | None = None,
         _core_factory: CoreFactory | None = None,
     ) -> None:
@@ -199,6 +215,8 @@ class Phone:
             )
         if key_exchange not in ("sdes", "dtls"):
             raise ValueError(f"key_exchange is 'sdes' or 'dtls', not {key_exchange!r}")
+        if ice not in ("off", "on", "relay_only"):
+            raise ValueError(f"ice is 'off', 'on' or 'relay_only', not {ice!r}")
         if media_encryption != "off" and transport != "tls":
             raise ValueError(
                 f"media_encryption={media_encryption!r} needs SIP over TLS: transport='tls', "
@@ -213,6 +231,8 @@ class Phone:
             outbound_proxy,
             media_encryption,
             key_exchange,
+            ice,
+            ice_servers,
         )
         self._config = CoreConfig(
             user,
@@ -227,6 +247,8 @@ class Phone:
             _bridge,
             media_encryption,
             key_exchange,
+            ice,
+            tuple(self.account.ice_servers),
         )
         # Accounts listens here: (kind, call) with kind "registration", "incoming" or "call".
         self._observer: Callable[[str, Call | None], None] | None = None
@@ -364,6 +386,17 @@ class Phone:
     def camera_enabled(self, value: bool) -> None:
         self._camera.set(value, lambda: self._opened)
 
+    def set_ice_servers(self, servers: Sequence[IceServer]) -> None:
+        """Replace the servers for ICE, all of them (the passwords of TURN servers often expire).
+        Calls that begin from now on ask the new ones; a call that has begun keeps what it got
+        from the old ones. An empty list leaves the phone without a server. `account` stays as the
+        phone was started. No effect with ice="off".
+
+        Raises PhoneError, and the phone keeps the servers it has: INVALID_ARGUMENT for a host that
+        is neither an address nor a name, a port that is none, a text with a NUL, and a TURN server
+        without a user or password; UNSUPPORTED for a second "stun"; STOPPED after a stop."""
+        self._the_core().set_ice_servers(tuple(servers))
+
     def start_call(self, target: str, *, video: bool = False) -> Call:
         """Dial `target`; the call rings in the background. Raises PhoneError when refused."""
         call_id = self._the_core().dial(target, video)
@@ -435,7 +468,7 @@ class Phone:
                     self._incoming.put_nowait(call)
                     created_incoming = True
             else:
-                call._apply(snapshot)
+                call._apply(snapshot, event.change, event.stream)
             if snapshot.state is CallState.ENDED:
                 del self._calls[snapshot.id]
             if self._observer is not None:
