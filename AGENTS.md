@@ -10,7 +10,7 @@ Shared engineering core and task pipeline: `../../../agents/CORE.md`, `../../../
 is project facts only.
 
 ## Stack & tooling
-- Core: Cargo workspace `crates/wisesip-*` (SIP, SDP, RTP, STUN and ICE in `wisesip-ice`, H.264, audio, crypto, C ABI, JNI,
+- Core: Cargo workspace `crates/wisesip-*` (SIP, SDP, RTP, STUN, TURN and ICE in `wisesip-ice`, H.264, audio, crypto, C ABI, JNI,
   gateway, CLI); stable toolchain with clippy + rustfmt (`rust-toolchain.toml`); `cargo-deny`
   policy in `deny.toml`.
 - Platform SDKs over the C ABI: `platforms/swift` (SwiftPM + `WiseSipCore.xcframework`),

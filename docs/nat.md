@@ -2,13 +2,16 @@
 
 Back to the [README](../README.md).
 
-A phone behind a router has a private address, which the other side cannot send media to. WiseSip is getting its own STUN, TURN and
-ICE for this. **The work is under way:** what there is today is in the Core, the `wisesip` CLI, the C interface and every SDK. It takes calls through
-a router that keeps one public port for a phone's socket; it has been tested with Linux routers only. Where nothing goes directly,
+A phone behind a router has a private address, which the other side cannot send media to. WiseSip has its own STUN, TURN and
+ICE for this, in the Core, the `wisesip` CLI, the C interface and every SDK. They take calls through
+a router that keeps one public port for a phone's socket. Where nothing goes directly,
 such as behind a router that gives a phone another public port for every destination, or in a network that blocks UDP, a call can go
 through a TURN server.
 
-| | Today |
+[Set it up](#set-it-up) tells what an app and its servers need. The parts after it tell what happens in a call, and
+[Limits](#limits) what does not work.
+
+| | Where it is |
 | --- | --- |
 | STUN | `wisesip stun` asks a server for the public address. With `--stun <server>` a call offers that address |
 | ICE | `--ice on` for `wisesip call` and `wisesip listen`, off by default: audio and video, with SDES or DTLS keys or without, with the phone's own addresses, IPv4 and IPv6, and the public one |
@@ -23,6 +26,173 @@ Without these, a call from behind a router needs a server that sends media back 
 SIP itself needs a server that answers to where a request came from (`rport`, RFC 3581, which our requests ask for over UDP) and
 reaches the phone there, or a connection over TCP or TLS: the phone's `Contact` still has its private address. In Asterisk these are
 `force_rport=yes` and `rewrite_contact=yes`.
+
+## Set it up
+
+### What to turn on
+
+ICE is off until an account turns it on, and an account names its servers itself: WiseSip comes with none.
+
+| Where the phone is | ICE | Servers |
+| --- | --- | --- |
+| In the same network or VPN as everything it talks to | off | none |
+| Behind a router that keeps one public port for a phone's socket | on | STUN |
+| Behind one that takes another public port for every destination | on | TURN over UDP |
+| In a network that blocks UDP | on | TURN over TLS or TCP, and [SIP over TLS or TCP](#asterisk) |
+| Anywhere, but its media and call descriptions must not show its address (SIP headers [still do](#relay-only)) | relay only | TURN |
+
+**For an app that is used anywhere,** turn ICE on, give the account the same TURN server twice, over UDP and over TLS, and take SIP over TLS
+or TCP, which a network that blocks UDP needs. The phone takes a direct way where
+there is one, unless that is slow to answer, and otherwise the relay. A TURN server that is asked over UDP tells the public address too, so a STUN server
+of its own is needed only without one.
+
+**The far end needs ICE as well,** for the pair to be found: another WiseSip phone with the same setting, or a PBX, as [below](#asterisk).
+
+How to write it: [in C](#from-c), [in Swift, Kotlin and Expo](#from-swift-kotlin-and-expo), [in .NET and Python](#from-net-and-python). The rest of this part
+is about the servers.
+
+### The TURN server
+
+Any server that speaks TURN with a long-term user name and password should do. We have tried only [coturn](https://github.com/coturn/coturn) 4.18. This is a
+whole configuration for a server with a public address:
+
+```ini
+# turnserver.conf
+realm=turn.example.com
+lt-cred-mech
+user=anna:<password>
+listening-port=3478
+tls-listening-port=5349
+cert=/etc/coturn/fullchain.pem
+pkey=/etc/coturn/privkey.pem
+min-port=49152
+max-port=65535
+no-tcp-relay
+no-multicast-peers
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+```
+
+- **Let in** 3478 over UDP and TCP, 5349 over TCP, and 49152 to 65535 over UDP, where the relays are.
+- **Take port 443 for TLS** (`tls-listening-port=443`) if the phones may be in networks that let only web traffic out. The app then gives that port.
+  In coturn's Docker image this works as it is. Without Docker, a coturn that is not started as root needs the right to a port below 1024.
+  SIP has to get out of such a network as well, so its server needs a port that the network lets out too, at an address of its own if that is 443.
+- **The certificate** has to be for the name that the app gives, and coturn must be able to read both files as the user that it runs as.
+  On iOS and Android the app needs [`caFile`](#from-swift-kotlin-and-expo) as well.
+- **In coturn's Docker image** the configuration is `/etc/coturn/turnserver.conf` and the user is `nobody`. Start it with a command of its own,
+  such as `--log-file=stdout`: the default one adds an `external-ip` that it finds out by itself.
+- **The `denied-peer-ip` lines** keep whoever has a password from sending packets into your private network through the server. If that
+  network has public addresses, as is usual with IPv6, add them.
+- **One password for everybody,** as here, is for a first try. Whoever takes it out of the app can send traffic through your server to the internet:
+  use [passwords that expire](#passwords-that-expire).
+- **Relays:** a phone asks for two for a call with sound and four for one with video, and gives half of them back when RTCP shares
+  the port of the media. Count with that if you limit them (`user-quota`, `total-quota`).
+
+**When the PBX has a private address** behind the TURN server, let that one address through, or relayed calls to it have no sound:
+
+```ini
+allowed-peer-ip=10.0.0.7
+```
+
+**When the TURN server itself has a private address,** and its provider maps a public one to it, as most clouds do, name both, the public one first:
+
+```ini
+external-ip=203.0.113.5/10.0.0.5
+```
+
+coturn then passes packets on to its own private address too, whatever is denied. So let nothing else on that machine listen on UDP there.
+
+### Passwords that expire
+
+A password that is built into an app can be read out of it, and then others use your server. coturn also takes passwords that your own
+backend makes for each user. For that, these lines replace `lt-cred-mech` and `user`:
+
+```ini
+use-auth-secret
+static-auth-secret=<secret>
+user-quota=12
+total-quota=1200
+```
+
+The last two limit how many relays one name, and all of them together, can have at a time. Here one name has enough for three calls with video.
+
+The user name is then the time when it expires, in seconds since 1970, with a name after it. The password is made from that and the secret. In a shell, for a day:
+
+```bash
+user="$(( $(date +%s) + 86400 )):anna"
+password="$(printf %s "$user" | openssl dgst -sha1 -hmac "<secret>" -binary | base64)"
+```
+
+The secret stays on your servers. The app fetches the two when it signs in, and again before they expire, and gives them to the running
+phone: `setICEServers` in Swift, `setIceServers` in Kotlin and Expo, `SetIceServers` in .NET, `set_ice_servers` in Python,
+`ws_phone_set_ice_servers` in C. The new ones are for the calls that begin afterwards. A call that is up when its password expires keeps its relay.
+
+### Asterisk
+
+```ini
+; rtp.conf
+[general]
+icesupport=yes
+```
+
+```ini
+; pjsip.conf, in the endpoint of each account whose phone has ICE on
+ice_support=yes
+rtcp_mux=yes
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+direct_media=no
+```
+
+- **`ice_support` belongs to accounts whose phone has ICE on, and to no others.** When Asterisk 22 calls a phone that answers without ICE by an
+  account that has it, that phone hears the caller but is not heard: so it went in our test. This goes for a version of your app without ICE too. Expect the same of a desk phone without ICE, which we have not tried.
+- **`rtcp_mux`** puts RTCP on the port of the media, so that there is one pair to find instead of two.
+- **The next three** let SIP and media reach a phone behind a router also in a call without ICE. They suit the accounts without `ice_support` too.
+  `direct_media=no` keeps the media going through Asterisk.
+- **For phones in networks that block UDP** Asterisk needs a transport over TCP or TLS as well, and the app sets the same one. For
+  TLS ([SIP over TLS](tls.md)) the certificate has to be for the name that the app gives as its domain:
+
+  ```ini
+  ; pjsip.conf, beside the transport that you have
+  [transport-tls]
+  type=transport
+  protocol=tls
+  bind=0.0.0.0:5061
+  cert_file=/etc/asterisk/keys/fullchain.pem
+  priv_key_file=/etc/asterisk/keys/privkey.pem
+  method=tlsv1_2
+  ```
+- **An Asterisk that is itself behind a router** we have not tested. We test with Asterisk 22 at an address that the phone, or its TURN server, reaches.
+
+### See whether it works
+
+From the network that the phones will be in, with the [`wisesip` CLI](#try-it):
+
+```bash
+wisesip stun turn.example.com
+```
+
+prints the public address when the server can be reached over UDP. Then a call that can go through the relay only, to an extension that answers by itself (here an echo test):
+
+```bash
+wisesip call 9001 --user 1001 --password <password> --domain sip.example.com --duration 10 \
+  --ice relay --turn turn.example.com --turn-user anna --turn-password <password>
+```
+
+- **`ICE local=…`** with an address of the TURN server: the call goes through it. (Behind the `external-ip` line, the PBX and so this line may have its private address.)
+- **`FAILED relay: there is no relay`:** the server was not reached, did not take the user name and password, or had no relay left to give; or, over TLS, its certificate was not accepted. With
+  `verbose` in its configuration, coturn's log tells of a wrong password: `credentials are incorrect`.
+- **No `ICE` line, and `rtp_received=0` in the last one:** the server gave a relay, but nothing came back through it. If coturn's log has
+  `peer IP … denied`, it refuses to send to the PBX. If not, look at the firewalls between the two.
+- **No `ICE` line, but packets received:** the call has sound, without ICE. Usually the account has no `ice_support` in the PBX.
+
+Then the same with `--turn-tls` in place of `--turn`, and with `--transport tls`.
 
 ## The public address
 
@@ -43,7 +213,8 @@ which only the Core's log names.
   together: after that the call goes on with the phone's own address. An incoming call rings at once and is answered when the asking is done.
   While the phone rings and during the call, a small packet to the STUN server every 15 s keeps the router from forgetting the address.
 - **A server on the phone's own network or VPN** is given the public address as well. If the call goes without ICE, it sends the audio
-  there, and few routers take it back in: leave `--stun` out for such a server.
+  there, and few routers take it back in. For such a server leave out `--stun`, and a TURN server over UDP too, which tells the public address
+  as well, or turn ICE off.
 - **The far end needs ICE too.** Without it the call is an ordinary one, and the media goes to the address in the description. The same
   holds when a server on the way has rewritten the address in the offer. Audio and video are apart in this: one can have ICE and the
   other not.
@@ -126,9 +297,10 @@ wisesip call 1003 --ice on --stun stun.example.com --turn turn.example.com --tur
 - **The relay is the last choice.** ICE takes it when no direct pair works. A direct pair that is slow to answer can lose to it.
 - **The audio and the video have a relay each,** and one more each for RTCP when it has a port of its own.
 - **A relay costs its owner traffic**, so a phone asks for one only when a call begins, and gives it back when the call is over or
-  is refused, or when the far end has no ICE. It is held, without media, for the length of a call that goes directly. A far end
-  without ICE is told to send to the public address, or to the phone's own, not to the relay's; the offer of a call that goes out
-  still lists the relay for ICE.
+  is refused. It is held, without media, for the length of a call that goes directly.
+- **With a far end without ICE** the phone gives its relay back, and tells it to send to the public address, or to the phone's own; the offer
+  of a call that goes out still lists the relay for ICE. With ["relay only"](#relay-only), and where only the relay has an address
+  [of the family](#ipv4-and-ipv6) that the far end needs, it is the relay's address, and the phone keeps it.
 - **It lasts as long as the call:** the phone renews its hold on the relay before the server's limits end it.
 - **No relay in time, or a wrong password:** after a second at most the call goes on without one, and a warning in the Core's log says why.
   The CLI does not show that log.
@@ -146,8 +318,8 @@ wisesip call 1003 --transport tls --ice on --turn turn.example.com --turn-tls tu
 
 - **`--turn-tcp <server>`** uses port 3478 and **`--turn-tls <server>`** port 5349 when the port is left out. A network
   that lets only web traffic out needs a server on port 443: `--turn-tls <host>:443`.
-- **UDP comes first.** The phone connects over TCP and TLS only when no TURN server has answered over UDP within 0.2 s, or when none is
-  given, and takes the first relay that it gets. Without an answer over UDP the call begins 0.2 s later, and the time to connect. With
+- **UDP comes first.** The phone connects over TCP and TLS only when no TURN server has answered over UDP within 0.2 s, when all of
+  them have refused, or when none is given, and takes the first relay that it gets. Without an answer over UDP the call begins 0.2 s later, and the time to connect. With
   a `--stun` server too, which cannot answer there either, it begins a second later.
 - **SIP needs TCP or TLS too** there: `--transport tcp` or `--transport tls`.
 - **A far end without ICE needs `--ice relay`.** With `--ice on` it is told to send to the phone itself, which such a network blocks.
@@ -252,7 +424,8 @@ const id = await phone.add({
 - **An account that is saved** (`Codable` in Swift, the push store in Kotlin) keeps the setting and the servers with their passwords. One that
   was saved by an earlier version has ICE off. The text that an account or a server prints has no password.
 - **The way of a call** is `normal`, `interrupted` or `failed`, for the audio and the video apart, [as above](#when-the-way-is-lost). It says
-  `normal` for a call without ICE as well, and while a way is still looked for. When the call ends for want of one, its end reason says so.
+  `normal` for a call without ICE as well, and while a way is still looked for. A call that ends for want of one has the same end reason as a
+  call that has gone silent.
 - **With "relay only" and no relay** a call ends with the reason `media` (Swift `.media`, Kotlin `CallEndKind.Media`, Expo `'media'`). As in C,
   nothing tells the app why there was no relay, such as a wrong password.
 - **TURN over TLS on iOS and Android needs `caFile`** in the account: the system's own roots are [not found](tls.md#ios-and-android) there yet,
@@ -309,6 +482,25 @@ async with Phone("1001", secret, "sip.example.com", ice="on", ice_servers=server
 - **TURN over TLS** trusts the system's certificates. For a private CA name its file in `CaFile` of the .NET account, or for Python in the
   environment variable [`SSL_CERT_FILE`](../platforms/python/README.md#tls-and-encrypted-media).
 - **The text that a server prints** has no password. That of an account has the password of the account itself, so keep it out of your logs.
+
+## Limits
+
+- **A call does not move to another network yet.** One that loses its way for good [ends](#when-the-way-is-lost).
+- **Tested with** Linux routers, coturn 4.18, Asterisk 22 and WiseSip itself at the far end. Other routers, TURN servers, PBXs and phones have not been tried.
+- **One address of each family:** a phone offers the address from which it reaches its SIP server and, of the other family, that of its default
+  route. If the way to the SIP server is a VPN, the far end learns the phone's address in it. It offers none of any other network: two phones that
+  share only such a one take the way through the router or the relay.
+- **ICE itself goes over UDP only.** TCP and TLS lead to the TURN server, not to the far end (no RFC 6544), and there is no TURN over DTLS. All addresses are in the
+  offer and the answer: none come later (no trickle ICE, RFC 8840).
+- **Nothing tells the app why it got no relay,** such as a wrong password or a certificate that is refused.
+- **On iOS and Android, TURN over TLS needs `caFile`,** also for a server with a public certificate. The push store on Android does not keep
+  `caFile`, so a phone that a push has started there goes without such a server.
+- **With SIP over UDP** a long offer may not arrive, and [some ways over IPv6](#ipv4-and-ipv6) are left out. SIP over TCP or TLS has neither limit.
+- **A relay over TCP or TLS that stalls** can deliver [sound late](#where-udp-is-blocked).
+- **STUN and TURN are signed with our own HMAC-SHA1 and MD5,** which nobody outside has audited. They never protect the sound or the
+  picture: that is what [encrypted media](srtp.md) is for.
+
+Why it is built this way is in [ADR 0012](adr/0012-nat-traversal.md).
 
 ## Try it
 
