@@ -63,6 +63,15 @@ class StoredSignInTest {
     }
 
     @Test
+    fun aSavedAccountKeepsWhetherItFollowsTheNetwork() {
+        for (follows in listOf(true, false)) {
+            val signIn = StoredSignIn(Account("1", "pw", "d", followsNetworkChanges = follows), "dev", "s")
+            assertEquals(signIn, StoredSignIn.fromJson(signIn.toJson()))
+        }
+        assertEquals(false, StoredSignIn.fromJson(saved.format("")).account.followsNetworkChanges)
+    }
+
+    @Test
     fun anAccountSavedBeforeIceIsOffWithoutServers() {
         val account = StoredSignIn.fromJson(saved.format("")).account
         assertEquals(Ice.Off, account.ice)

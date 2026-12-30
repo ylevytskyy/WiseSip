@@ -63,6 +63,15 @@ import WiseSip
         #expect(accountPayload(made)["caFile"] as? String == "/ca.pem")
     }
 
+    @Test(arguments: [true, false]) func whetherItFollowsNetworkChangesGoesBothWays(_ follows: Bool) throws {
+        let made = try accountOf(
+            user: "u", password: "pw", domain: "d", port: 5070, transport: "udp", outboundProxy: nil, caFile: nil,
+            followsNetworkChanges: follows)
+        #expect(made.followsNetworkChanges == follows)
+        #expect(accountPayload(made)["followsNetworkChanges"] as? Bool == follows)
+        #expect(try !account().followsNetworkChanges)
+    }
+
     // MARK: ICE
 
     private let servers: [(kind: String, server: Phone.ICEServer)] = [

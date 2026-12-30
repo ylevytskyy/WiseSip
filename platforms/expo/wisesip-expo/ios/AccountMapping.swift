@@ -37,7 +37,8 @@ let iceUnlessNamed = "off"
 /// one, in silence.
 func accountOf(
     user: String, password: String, domain: String, port: Int, transport: String, outboundProxy: String?, caFile: String?,
-    mediaEncryption: String = "off", keyExchange: String = "sdes", ice: String = iceUnlessNamed, iceServers: [Phone.ICEServer] = []
+    mediaEncryption: String = "off", keyExchange: String = "sdes", ice: String = iceUnlessNamed, iceServers: [Phone.ICEServer] = [],
+    followsNetworkChanges: Bool = false
 ) throws(PhoneError) -> Phone.Account {
     let mapped: Phone.Transport = switch transport {
     case "tls": .tls
@@ -52,7 +53,7 @@ func accountOf(
     return Phone.Account(
         user: user, password: password, domain: domain, port: UInt16(clamping: port), transport: mapped,
         outboundProxy: outboundProxy, caFile: caFile, mediaEncryption: encryption, keyExchange: keys,
-        ice: ice, iceServers: iceServers)
+        ice: ice, iceServers: iceServers, followsNetworkChanges: followsNetworkChanges)
 }
 
 /// An account as `list` gives it to JavaScript.
@@ -61,6 +62,7 @@ func accountPayload(_ account: Phone.Account) -> [String: Any] {
      "transport": transportName(account.transport), "outboundProxy": account.outboundProxy as Any? ?? NSNull(),
      "caFile": account.caFile as Any? ?? NSNull(), "mediaEncryption": account.mediaEncryption.rawValue,
      "keyExchange": account.keyExchange.rawValue, "ice": account.ice.rawValue,
+     "followsNetworkChanges": account.followsNetworkChanges,
      "iceServers": account.iceServers.map { server -> [String: Any] in
          ["kind": iceServerKindName(server.kind), "host": server.host, "port": Int(server.port), "user": server.user,
           "password": server.password]

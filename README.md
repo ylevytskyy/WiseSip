@@ -209,7 +209,7 @@ are in [conformance/](conformance/README.md) (its chat scenarios run on Swift an
 
 Planned for v1:
 
-- **NAT traversal:** calls on iOS and Android that go on when the phone moves to another network ([what works today](docs/nat.md)).
+- **NAT traversal:** calls that go on from Wi-Fi to mobile data, tried on real phones ([what works today](docs/nat.md)).
 - **More codecs:** Opus; VP8 and H.265 later; hardware codecs (VideoToolbox, MediaCodec, Media Foundation, VA-API).
 - **Call transfer:** blind and attended (REFER).
 - **More platforms:** a Web SDK (wasm Core for signalling, browser WebRTC for media, [ADR 0003](docs/adr/0003-web-uses-browser-webrtc.md)),

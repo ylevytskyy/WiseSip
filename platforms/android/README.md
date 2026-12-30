@@ -67,6 +67,7 @@ phone.acceptIdentity(peer, safetyNumber); phone.rejectIdentity(peer, safetyNumbe
 
 - Encrypted media: `Account(…, transport = Transport.Tls, mediaEncryption = MediaEncryption.Required, keyExchange = KeyExchange.Sdes)`. `Optional` encrypts when the far end can and is plain otherwise; `Off` is the default. Without `Transport.Tls` the registration fails with "media encryption needs SIP over TLS". `KeyExchange.Dtls` agrees the keys between the two ends; through Asterisk it works from behind NAT only with `ice`: use `Sdes` without it. The SDK does not say whether an `Optional` call is encrypted. `keyExchange` is for the calls you make: they ask for that one way only, so an `Optional` call to a far end that knows only the other is plain or refused. An incoming call is answered with the keys it asks for. More in [Encrypted media](../../docs/srtp.md).
 - Behind a router: `Account(…, ice = Ice.On, iceServers = listOf(IceServer(IceServer.Kind.Stun, host), IceServer(IceServer.Kind.TurnUdp, host, user = …, password = …)))` lets a call find a way through it, or go through a TURN server; `Ice.RelayOnly` always takes the server, and `Ice.Off` is the default. `phone.setIceServers(…)` replaces the servers while the phone runs, and `call.audioPath` and `call.videoPath` say when the way is lost. More in [Calls through NAT](../../docs/nat.md#from-swift-kotlin-and-expo).
+- From Wi-Fi to mobile data: with `Account(…, followsNetworkChanges = true)` the phone watches the networks of the device, registers anew from each new one and takes its calls there. It needs the `Context` of `Phone.register` or `Accounts`. Off by default: then a phone whose connection is lost stops, and its calls end. More in [When the phone changes networks](../../docs/nat.md#when-the-phone-changes-networks).
 - With `Accounts`, pass `endToEnd` to `add(account, endToEnd = …)` and send with `sendMessage(from, to, text)`.
 - The `save` callback runs on a Core thread inside its callback, and the Core waits for it. Keep the blob before you return, and don't call the phone from it.
 - The SDK saves and logs neither the key nor the state; `EndToEnd.toString` shows only their lengths.
@@ -242,6 +243,7 @@ The SDK never asks; the app does. `phone.missingPermissions()` names the ones mi
 - `POST_NOTIFICATIONS` (runtime, Android 13 and up): without it the incoming call shows no notification
   (`phone.incomingCallUiProblems(context)` says what is in the way, including the full-screen intent of Android 14), and
   Android may hide the "Call in progress" notification of an `Accounts` (its service runs all the same).
-- Declared by the libraries' manifests, no prompt: `INTERNET`, `MODIFY_AUDIO_SETTINGS`, `MANAGE_OWN_CALLS`,
+- Declared by the libraries' manifests, no prompt: `INTERNET`, `ACCESS_NETWORK_STATE` (used only for
+  an account with `followsNetworkChanges`), `MODIFY_AUDIO_SETTINGS`, `MANAGE_OWN_CALLS`,
   `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_PHONE_CALL` (`:wisesip` declares these three itself for the service of an
   `Accounts`), `USE_FULL_SCREEN_INTENT`, `VIBRATE`.

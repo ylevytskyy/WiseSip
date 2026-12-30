@@ -3,7 +3,7 @@
 //   - the deep link `wisesip-messenger://launch?<query>` (Android and iOS),
 //   - iOS launch arguments, `-name value` pairs read by name (`xcrun simctl launch <device> <bundle> -lang uk`),
 //   - the web query `?<query>`.
-// The names are Swift's without the dashes: data-dir, account, transport, ca-file, ca-pem, media-encryption, key-exchange, ice, turn, turn-later, synthetic, seed,
+// The names are Swift's without the dashes: data-dir, account, transport, ca-file, ca-pem, media-encryption, key-exchange, ice, turn, turn-later, follow-network, synthetic, seed,
 // shots-dir, appearance, lang, script. They carry passwords, so they are honoured only when `automationAllowed` is true (the
 // softphone's rule: `__DEV__ || EXPO_PUBLIC_WISESIP_AUTOMATION === '1'`); otherwise everything is ignored.
 
@@ -158,6 +158,8 @@ export interface LaunchOptions {
   turn?: LaunchAccount;
   /** `turn-later`, as `turn`: the server that each running account gets with `setIceServers`, as an app does when a TURN password has expired. */
   turnLater?: LaunchAccount;
+  /** `follow-network`: every account of this run follows network changes; not stored. */
+  followNetwork: boolean;
   synthetic: boolean;
   /** `seed`: fill an empty store with the sample chats and calls (`DemoSeed`). */
   seed: boolean;
@@ -170,7 +172,7 @@ export interface LaunchOptions {
 }
 
 export function defaultLaunchOptions(): LaunchOptions {
-  return { synthetic: false, seed: false, script: [] };
+  return { followNetwork: false, synthetic: false, seed: false, script: [] };
 }
 
 export function isEmpty(options: LaunchOptions): boolean {
@@ -178,13 +180,14 @@ export function isEmpty(options: LaunchOptions): boolean {
     options.dataDir === undefined && options.account === undefined && options.transport === undefined &&
     options.caFile === undefined && options.caPem === undefined && options.mediaEncryption === undefined &&
     options.keyExchange === undefined && options.ice === undefined && options.turn === undefined && options.turnLater === undefined &&
-    !options.synthetic && !options.seed && options.shotsDir === undefined && options.appearance === undefined && options.lang === undefined && options.script.length === 0
+    !options.followNetwork && !options.synthetic && !options.seed && options.shotsDir === undefined && options.appearance === undefined && options.lang === undefined && options.script.length === 0
   );
 }
 
 /** The names the options are read by, in every source. */
 export const launchOptionNames: readonly string[] = [
-  'data-dir', 'account', 'transport', 'ca-file', 'ca-pem', 'media-encryption', 'key-exchange', 'ice', 'turn', 'turn-later', 'synthetic', 'seed',
+  'data-dir', 'account', 'transport', 'ca-file', 'ca-pem', 'media-encryption', 'key-exchange', 'ice', 'turn', 'turn-later', 'follow-network',
+  'synthetic', 'seed',
   'shots-dir', 'appearance', 'lang', 'script',
 ];
 
@@ -195,11 +198,12 @@ function readPairs(pairs: readonly Pair[]): LaunchOptions {
   const o = defaultLaunchOptions();
   pairs.forEach(([name, raw], position) => {
     if (!launchOptionNames.includes(name)) throw new LaunchOptionsError('unknownOption', undefined, position);
-    const isFlag = name === 'synthetic' || name === 'seed';
+    const isFlag = name === 'follow-network' || name === 'synthetic' || name === 'seed';
     if (isFlag) {
       const on = raw === undefined || raw === '' || raw === '1' || raw === 'true';
       if (!on && raw !== '0' && raw !== 'false') throw new LaunchOptionsError('badValue', name);
-      if (name === 'synthetic') o.synthetic = on;
+      if (name === 'follow-network') o.followNetwork = on;
+      else if (name === 'synthetic') o.synthetic = on;
       else o.seed = on;
       return;
     }

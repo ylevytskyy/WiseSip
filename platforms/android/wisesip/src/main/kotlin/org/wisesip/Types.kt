@@ -116,6 +116,10 @@ enum class Direction { Outgoing, Incoming }
  * [iceServers]: the STUN and TURN servers the phone asks when a call begins; no effect with [Ice.Off]. At most one is a
  * [IceServer.Kind.Stun]. Of the TURN servers the first that gives a relay has the call; those over UDP are asked first.
  * [Phone.setIceServers] replaces them while the phone runs. A server that cannot be makes the start throw.
+ * [followsNetworkChanges]: whether a call goes on when the device changes its network, as from Wi-Fi to mobile data. The
+ * phone then watches the networks of the device, registers anew from each new one and moves its calls there; without any
+ * network it waits up to 30 s for one. It needs a [android.content.Context]: a [Phone] or an [Accounts] made without one
+ * throws. With false a phone whose connection is lost stops, and its calls end.
  */
 data class Account(
     val user: String,
@@ -129,11 +133,13 @@ data class Account(
     val keyExchange: KeyExchange = KeyExchange.Sdes,
     val ice: Ice = Ice.Off,
     val iceServers: List<IceServer> = emptyList(),
+    val followsNetworkChanges: Boolean = false,
 ) {
     /** Never prints the password, nor that of a server. */
     override fun toString(): String =
         "Account(user=$user, domain=$domain, port=$port, transport=$transport, outboundProxy=$outboundProxy, caFile=$caFile, " +
-            "mediaEncryption=$mediaEncryption, keyExchange=$keyExchange, ice=$ice, iceServers=$iceServers)"
+            "mediaEncryption=$mediaEncryption, keyExchange=$keyExchange, ice=$ice, iceServers=$iceServers, " +
+            "followsNetworkChanges=$followsNetworkChanges)"
 }
 
 /** Where the phone's audio and pictures come from. */

@@ -166,4 +166,7 @@ func texting(key: Data, savedState: Data?, stateFile: URL) async throws {
   find a way through it, or go through a TURN server; `.relayOnly` always takes the server, and `.off` is the default. `phone.setICEServers(_:)`
   replaces the servers while the phone runs, and `call.audioPath` and `call.videoPath` say when the way is lost. More in
   [Calls through NAT](nat.md#from-swift-kotlin-and-expo).
+- **From Wi-Fi to mobile data:** with `Account(…, followsNetworkChanges: true)` the phone watches the networks of the device, registers anew
+  from each new one and takes its calls there. Off by default: then a phone whose connection is lost stops, and its calls end. More in
+  [When the phone changes networks](nat.md#when-the-phone-changes-networks).
 - Printing an `Account`, an `EndToEnd` or a message shows no password, key, state or body.

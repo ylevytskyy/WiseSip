@@ -141,19 +141,24 @@ final class ICETestServer: UDPServer, @unchecked Sendable {
 final class SIPTestServer: UDPServer, @unchecked Sendable {
     /// The descriptions of the calls the phone made.
     let offers: Seen<String>
+    /// The Contact of each registration, in order.
+    let contacts: Seen<String>
 
     init(answer: String? = nil) throws {
         let offers = Seen<String>()
         self.offers = offers
-        try super.init { Self.reply(to: String(decoding: $0, as: UTF8.self), answer: answer, offers: offers) }
+        let contacts = Seen<String>()
+        self.contacts = contacts
+        try super.init { Self.reply(to: String(decoding: $0, as: UTF8.self), answer: answer, offers: offers, contacts: contacts) }
     }
 
-    private static func reply(to request: String, answer: String?, offers: Seen<String>) -> [UInt8]? {
+    private static func reply(to request: String, answer: String?, offers: Seen<String>, contacts: Seen<String>) -> [UInt8]? {
         guard let end = request.range(of: "\r\n\r\n") else { return nil }
         let lines = request[..<end.lowerBound].components(separatedBy: "\r\n")
         let start = lines[0].components(separatedBy: " ")
         guard start.count > 1, start[0] != "ACK", start[0] != "SIP/2.0" else { return nil }
         func of(_ name: String) -> [String] { lines.filter { $0.lowercased().hasPrefix(name.lowercased() + ":") } }
+        if start[0] == "REGISTER" { of("Contact").forEach(contacts.add) }
         var status = "200 OK", body = ""
         if start[0] == "INVITE" {
             offers.add(String(request[end.upperBound...]))

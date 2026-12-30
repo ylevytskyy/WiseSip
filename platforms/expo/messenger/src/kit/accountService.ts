@@ -80,6 +80,7 @@ const sameAccount = (a: Account, b: Account): boolean =>
   a.user === b.user && a.password === b.password && a.domain === b.domain && a.port === b.port &&
   a.transport === b.transport && a.outboundProxy === b.outboundProxy && a.caFile === b.caFile &&
   a.mediaEncryption === b.mediaEncryption && a.keyExchange === b.keyExchange && a.ice === b.ice &&
+  a.followsNetworkChanges === b.followsNetworkChanges &&
   sameServers(a.iceServers ?? [], b.iceServers ?? []);
 
 /** The SDK's reason for a refused start: a `PhoneException`'s code, else the error's message. */
@@ -104,6 +105,8 @@ export class AccountService {
   keyExchange?: KeyExchange;
   ice?: Ice;
   iceServers?: IceServer[];
+  /** Whether those accounts follow network changes (absent: they do not). */
+  followsNetworkChanges?: boolean;
   /** What each account's ICE servers are replaced with once it runs (absent: they stay). */
   laterIceServers?: IceServer[];
 
@@ -261,6 +264,7 @@ export class AccountService {
     if (this.keyExchange !== undefined) account.keyExchange = this.keyExchange;
     if (this.ice !== undefined) account.ice = this.ice;
     if (this.iceServers !== undefined) account.iceServers = this.iceServers;
+    if (this.followsNetworkChanges !== undefined) account.followsNetworkChanges = this.followsNetworkChanges;
     const caFiles = this.options.caFiles;
     if (profile.caFileName !== null && caFiles) account.caFile = caFiles.path(profile.caFileName);
     return account;

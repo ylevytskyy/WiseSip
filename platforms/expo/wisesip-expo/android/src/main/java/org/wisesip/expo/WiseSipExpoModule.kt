@@ -29,9 +29,11 @@ class AccountRecord : Record {
     @Field var keyExchange: String = "sdes"
     @Field var ice: String = "off"
     @Field var iceServers: List<IceServerRecord> = emptyList()
+    @Field var followsNetworkChanges: Boolean = false
 
     fun account() = accountOf(
         user, password, domain, port, transport, outboundProxy, caFile, mediaEncryption, keyExchange, ice, iceServers.map { it.server() },
+        followsNetworkChanges,
     )
 }
 
@@ -45,6 +47,9 @@ class WiseSipExpoModule : Module() {
 
     override fun definition() = ModuleDefinition {
         Name("WiseSipExpo")
+
+        // JavaScript asks it before it gives an account the setting: an older module would drop it in silence.
+        Constant("followsNetworkChanges") { true }
 
         Events("onRegistrationChanged", "onCallEvent", "onMessageEvent")
 

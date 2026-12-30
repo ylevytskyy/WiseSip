@@ -14,7 +14,7 @@ ice_swift_launch() {
   xcrun simctl terminate "$SRTP_UDID" com.wisesip.messenger >/dev/null 2>&1 || true
   # simctl ends with the app, which ends itself after its script.
   xcrun simctl launch --console "$SRTP_UDID" com.wisesip.messenger --data-dir "$SRTP_DIR/swift-$name" \
-    --account "$me:test$me@127.0.0.1:$ICE_SIP_PORT" --transport udp --ice relayOnly \
+    --account "$me:test$me@127.0.0.1:$ICE_SIP_PORT" --transport udp --ice relayOnly --follow-network \
     --turn "$TURN_USER:$TURN_PASSWORD@127.0.0.1:$ICE_TURN_PORT" --synthetic --script "$(srtp_script "$far")" >"$log" 2>&1 &
   SRTP_APP_PID=$!
 }

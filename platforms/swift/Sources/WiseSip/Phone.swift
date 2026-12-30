@@ -63,6 +63,10 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
         /// TURN servers the first that gives a relay has the call; those over UDP are asked first. `Phone.setICEServers`
         /// replaces them while the phone runs.
         public var iceServers: [ICEServer]
+        /// Whether a call goes on when the device changes its network, as from Wi-Fi to mobile data. The phone then watches
+        /// the networks of the device, registers anew from each new one and moves its calls there; without any network it
+        /// waits up to 30 s for one. With `false` a phone whose connection is lost stops, and its calls end.
+        public var followsNetworkChanges: Bool
 
         /// `port`: nil takes the default of the transport, 5061 for `.tls` and 5060 for `.udp` and `.tcp`; the stored `port` is
         /// always a number. A port you give is kept as it is, 0 and (for `.tls`) 5060 included: 0 asks the Core for its own
@@ -70,7 +74,8 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
         public init(
             user: String, password: String, domain: String, port: UInt16? = nil, transport: Transport = .udp,
             outboundProxy: String? = nil, caFile: String? = nil, mediaEncryption: MediaEncryption = .off,
-            keyExchange: KeyExchange = .sdes, ice: ICE = .off, iceServers: [ICEServer] = []
+            keyExchange: KeyExchange = .sdes, ice: ICE = .off, iceServers: [ICEServer] = [],
+            followsNetworkChanges: Bool = false
         ) {
             self.user = user
             self.password = password
@@ -83,9 +88,10 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             self.keyExchange = keyExchange
             self.ice = ice
             self.iceServers = iceServers
+            self.followsNetworkChanges = followsNetworkChanges
         }
 
-        /// An account saved before the settings of encryption or ICE existed has none of them: they are `.off`.
+        /// An account saved before the settings of encryption, ICE or network changes existed has none of them: they are off.
         public init(from decoder: any Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             user = try values.decode(String.self, forKey: .user)
@@ -99,6 +105,7 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             keyExchange = try values.decodeIfPresent(KeyExchange.self, forKey: .keyExchange) ?? .sdes
             ice = try values.decodeIfPresent(ICE.self, forKey: .ice) ?? .off
             iceServers = try values.decodeIfPresent([ICEServer].self, forKey: .iceServers) ?? []
+            followsNetworkChanges = try values.decodeIfPresent(Bool.self, forKey: .followsNetworkChanges) ?? false
         }
     }
 
@@ -687,7 +694,8 @@ extension Phone.Account: CustomStringConvertible, CustomDebugStringConvertible, 
     public var description: String {
         "Account(user: \(user), domain: \(domain), port: \(port), transport: \(transport), "
             + "outboundProxy: \(outboundProxy ?? "nil"), caFile: \(caFile ?? "nil"), "
-            + "mediaEncryption: \(mediaEncryption), keyExchange: \(keyExchange), ice: \(ice), iceServers: \(iceServers))"
+            + "mediaEncryption: \(mediaEncryption), keyExchange: \(keyExchange), ice: \(ice), iceServers: \(iceServers), "
+            + "followsNetworkChanges: \(followsNetworkChanges))"
     }
 
     public var debugDescription: String { description }
@@ -699,6 +707,7 @@ extension Phone.Account: CustomStringConvertible, CustomDebugStringConvertible, 
                 "user": user, "domain": domain, "port": port, "transport": transport,
                 "outboundProxy": outboundProxy as Any, "caFile": caFile as Any,
                 "mediaEncryption": mediaEncryption, "keyExchange": keyExchange, "ice": ice, "iceServers": iceServers,
+                "followsNetworkChanges": followsNetworkChanges,
             ],
             displayStyle: .struct)
     }

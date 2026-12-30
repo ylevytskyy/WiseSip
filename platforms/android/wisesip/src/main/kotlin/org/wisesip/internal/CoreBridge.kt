@@ -425,6 +425,10 @@ internal class NativeCoreBridge private constructor(
 
     private val handle = NativeHandle()
 
+    /** Tells the Core of the device's networks; null: the account does not ask for it. */
+    @Volatile
+    private var follower: NetworkFollower? = null
+
     @Volatile
     override var onAudio: ((call: Long, samples: ShortArray, sampleRate: Int) -> Unit)? = null
 
@@ -551,6 +555,15 @@ internal class NativeCoreBridge private constructor(
         withPhone { check(Native.setIceServers(it, all.kinds, all.hosts, all.ports, all.users, all.passwords)) }
     }
 
+    /** On a thread of the system, which nothing may throw into. */
+    private fun networkChanged() {
+        try {
+            withPhone { Native.networkChanged(it) }
+        } catch (_: PhoneException) {
+            // The phone is stopped.
+        }
+    }
+
     override fun e2eSendText(to: String, text: String): Long = withPhone { phone ->
         try {
             Native.e2eSendText(phone, to, text)
@@ -630,6 +643,7 @@ internal class NativeCoreBridge private constructor(
 
     /** Begins the stop, or gives the one that has begun. Throws when no thread can be had for it, as do those that wait. */
     private fun beginStop(): Deferred<Unit> {
+        follower?.close()
         val mine = Stop()
         while (!stopping.compareAndSet(null, mine)) stopping.get()?.let { return it.result }
         try {
@@ -685,7 +699,8 @@ internal class NativeCoreBridge private constructor(
          * Starts a phone on the Core; throws [PhoneException] when the Core refuses. [toneHz] non-zero:
          * the phone's microphone is that tone; [bridge]: a [BridgeCore.handle] to join, or 0. [messageTypes]: the
          * Content-Types of the messages the phone accepts; null or empty is "text/plain". [endToEnd]: the phone's
-         * end-to-end text, null for none.
+         * end-to-end text, null for none. [networks]: the networks of the device, for an account that follows them, which
+         * does not start without ([PhoneError.InvalidArgument]).
          * [abiVersion], [nativeStop] and [stopOn] (where the native stop runs) are seams for tests.
          */
         @Suppress("LongParameterList")
@@ -696,11 +711,13 @@ internal class NativeCoreBridge private constructor(
             bridge: Long = 0L,
             messageTypes: List<String>? = null,
             endToEnd: EndToEnd? = null,
+            networks: NetworkSource? = null,
             abiVersion: () -> Int = Native::abiVersion,
             nativeStop: (Long) -> Int = Native::phoneStop,
             stopOn: CoroutineDispatcher = OwnThread,
         ): NativeCoreBridge {
             if (abiVersion() != ABI_VERSION) throw PhoneException(PhoneError.AbiMismatch)
+            if (account.followsNetworkChanges && networks == null) throw PhoneException(PhoneError.InvalidArgument)
             val core = NativeCoreBridge(nativeStop, stopOn, endToEnd?.save)
             try {
                 val encryption = account.encryptionCodes
@@ -710,11 +727,19 @@ internal class NativeCoreBridge private constructor(
                     account.transport.code, playbackRate, account.outboundProxy, toneHz, bridge, messageTypes?.joinToString(","),
                     account.caFile, endToEnd?.key, endToEnd?.state, encryption.mediaEncryption, encryption.keyExchange,
                     account.ice.code, servers.kinds, servers.hosts, servers.ports, servers.users, servers.passwords,
-                    0, core.listener,
+                    if (account.followsNetworkChanges) 1 else 0, core.listener,
                 )
                 core.handle.open(phone)
             } catch (e: NativeException) {
                 throw PhoneException(PhoneError.ofStatus(e.status))
+            }
+            if (account.followsNetworkChanges && networks != null) {
+                try {
+                    core.follower = NetworkFollower(networks, core::networkChanged)
+                } catch (e: Throwable) { // an app that took the permission out of the manifest, or has too many callbacks
+                    core.requestStop()
+                    throw e
+                }
             }
             return core
         }

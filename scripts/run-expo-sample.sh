@@ -105,10 +105,11 @@ newer_than() {
 build_ios_app() {
   local log="$LOGS/build-ios.log" pid waited=0
   echo "==> ios (log: $log)" >&2
-  # expo run:ios installs the pods again when their versions change, not when the module has a new source file.
+  # expo run:ios installs the pods again when their versions change, not when the module, or the Swift SDK that it is built from,
+  # has a new source file.
   local source note pods
-  for source in platforms/expo/wisesip-expo/ios/*.swift; do
-    [[ ! -d "$SAMPLE/ios/Pods" ]] || grep -q "$(basename "$source")" "$SAMPLE/ios/Pods/Pods.xcodeproj/project.pbxproj" \
+  for source in platforms/expo/wisesip-expo/ios/*.swift $(find platforms/swift/Sources/WiseSip -name "*.swift"); do
+    [[ ! -d "$SAMPLE/ios/Pods" ]] || grep -qF "/* $(basename "$source") */" "$SAMPLE/ios/Pods/Pods.xcodeproj/project.pbxproj" \
       || { build_logged pods bash -c "cd '$SAMPLE/ios' && LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pod install"
         # The build unpacks the Debug or the Release archives of React Native, Hermes and Expo's modules by a note beside each. The
         # install drops the notes or writes "debug" over what a Release build left there: a Debug build then does not link, or the
@@ -123,8 +124,9 @@ build_ios_app() {
   pid=$!
   until grep -q 'Logs for your project will appear below' "$log"; do
     if ! kill -0 "$pid" 2>/dev/null; then
+      local rc=0; wait "$pid" || rc=$?
       tail -n 30 "$log" >&2
-      echo "run-expo-sample: the iOS build failed (log: $log)" >&2
+      echo "run-expo-sample: the iOS build failed with exit $rc (log: $log)" >&2
       exit 1
     fi
     (( waited >= 2400 )) && { kill "$pid" 2>/dev/null || true; echo "run-expo-sample: the iOS build took over 40 min (log: $log)" >&2; exit 1; }

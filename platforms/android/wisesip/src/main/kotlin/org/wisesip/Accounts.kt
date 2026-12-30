@@ -26,6 +26,7 @@ import org.wisesip.internal.BridgeCore
 import org.wisesip.internal.CoreBridge
 import org.wisesip.internal.NativeBridgeCore
 import org.wisesip.internal.NativeCoreBridge
+import org.wisesip.internal.SystemNetworks
 import org.wisesip.media.AudioIo
 import org.wisesip.media.BridgeMedia
 import org.wisesip.media.AudioDriver
@@ -109,14 +110,17 @@ class Accounts internal constructor(
         microphoneToneHz: Int = 0,
     ) : this(
         media, context, NativeBridgeCore.start(PLAYBACK_RATE, microphoneToneHz),
-        { account, handle -> NativeCoreBridge.start(account, PLAYBACK_RATE, bridge = handle) },
+        { account, handle -> NativeCoreBridge.start(account, PLAYBACK_RATE, bridge = handle, networks = context?.let(::SystemNetworks)) },
         Dispatchers.Default,
         { onMicrophone -> if (media == MediaOptions.Custom) null else context?.let { AudioIo(it, onMicrophone) } },
         { permission -> context?.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED },
         { onPicture -> if (media == MediaOptions.Automatic) context?.let { CameraCapture(it, onPicture) } else null },
         context?.let { CallKeepAlive(it) },
         startPhoneWith = { account, handle, messageTypes, endToEnd ->
-            NativeCoreBridge.start(account, PLAYBACK_RATE, bridge = handle, messageTypes = messageTypes, endToEnd = endToEnd)
+            NativeCoreBridge.start(
+                account, PLAYBACK_RATE, bridge = handle, messageTypes = messageTypes, endToEnd = endToEnd,
+                networks = context?.let(::SystemNetworks),
+            )
         },
     )
 

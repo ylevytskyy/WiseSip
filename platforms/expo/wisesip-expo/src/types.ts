@@ -87,6 +87,12 @@ export interface Account {
    * `invalidArgument`, a second `stun` with `unsupported`.
    */
   iceServers?: IceServer[];
+  /**
+   * Whether a call goes on when the device changes its network, as from Wi-Fi to mobile data (absent: `false`). The phone then
+   * watches the networks of the device, registers anew from each new one and moves its calls there; without any network it waits
+   * up to 30 s for one. With `false` a phone whose connection is lost stops, and its calls end.
+   */
+  followsNetworkChanges?: boolean;
 }
 
 /** `user@domain`: the identity of an account. */
