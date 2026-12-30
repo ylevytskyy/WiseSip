@@ -96,7 +96,7 @@ private final class TestNetworks: @unchecked Sendable {
         Phone.Account(user: "7", password: "pw", domain: "127.0.0.1", port: port, followsNetworkChanges: follows)
     }
 
-    private func until(_ what: String, _ condition: () -> Bool) async throws {
+    private func until(_ what: String, _ condition: @Sendable () -> Bool) async throws {
         let end = ContinuousClock.now + .seconds(20)
         while !condition() {
             guard ContinuousClock.now < end else {
@@ -126,6 +126,20 @@ private final class TestNetworks: @unchecked Sendable {
         await core.stop()
     }
 
+    @Test(.timeLimit(.minutes(1))) func aPhoneThatDoesNotFollowStopsWhenItsConnectionIsLost() async throws {
+        let server = try TCPServerThatHangsUp()
+        var account = account(server.port, follows: false)
+        account.transport = .tcp
+        let core = try CoreBridge(config: CoreConfig(account: account))
+        // The events end when the phone has stopped, and not before. One that waits for another network stops after 30 s.
+        let start = ContinuousClock.now
+        var registered = false
+        for await event in core.events where event.registration.state == .registered { registered = true }
+        #expect(registered)
+        #expect(ContinuousClock.now - start < .seconds(20))
+        await core.stop()
+    }
+
     @Test func aDroppedPhoneStopsWatching() async throws {
         let sip = try SIPTestServer(), networks = TestNetworks()
         do {
@@ -137,6 +151,19 @@ private final class TestNetworks: @unchecked Sendable {
     }
 
     // MARK: Accounts
+
+    @Test @MainActor func aPhoneOfSeveralAccountsRegistersFromItsNewNetwork() async throws {
+        let sip = try SIPTestServer(), networks = TestNetworks()
+        let accounts = try Accounts(media: .synthetic, networks: networks.source)
+        try accounts.add(account(sip.port, follows: true))
+        networks.now(home)
+        try await until("a registration") { !sip.contacts.all.isEmpty }
+        let before = sip.contacts.all.last
+        networks.now(mobile)
+        try await until("a registration from another port") { sip.contacts.all.last != before }
+        _ = await accounts.stop()
+        #expect(networks.stopCount == 1)
+    }
 
     @Test func anAccountThatDoesNotSayStaysWhereItIs() throws {
         #expect(!Phone.Account(user: "7", password: "pw", domain: "d").followsNetworkChanges)

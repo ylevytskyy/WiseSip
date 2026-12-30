@@ -168,7 +168,8 @@ run_ios() {
     sleep 1
     waited=$((waited + 1))
   done
-  follow xcrun simctl launch --console "$UDID" "$IOS_BUNDLE" "${args[@]}"
+  # After a build expo run:ios starts the app too, on a slow Mac only now: that one has not got the arguments.
+  follow xcrun simctl launch --terminate-running-process --console "$UDID" "$IOS_BUNDLE" "${args[@]}"
   echo "LAUNCHED ios $UDID" >>"$log_file"
 }
 

@@ -282,7 +282,8 @@ class MainActivity : ComponentActivity() {
         phone = p
         status = "Registered as ${account.user}"
         scope.launch {
-            p.incomingCalls.collect { call ->
+            // The state, not `incomingCalls`: a call may ring before this starts, and that flow keeps none.
+            p.incomingCall.filterNotNull().collect { call ->
                 report("incoming")
                 if (flag("auto_answer")) try { call.answer() } catch (e: PhoneException) { Log.w(TAG, "QUICKSTART_ERROR answer ${e.error}") }
             }
@@ -327,7 +328,7 @@ class MainActivity : ComponentActivity() {
                 status = "Registered as ${account.user}"
                 Log.i(TAG, "QUICKSTART_REGISTERED")
                 scope.launch {
-                    p.incomingCalls.collect { call ->
+                    p.incomingCall.filterNotNull().collect { call ->
                         report("incoming")
                         if (flag("auto_answer")) try { call.answer() } catch (e: PhoneException) { Log.w(TAG, "QUICKSTART_ERROR answer ${e.error}") }
                     }

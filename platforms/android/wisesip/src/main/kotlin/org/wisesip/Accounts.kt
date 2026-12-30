@@ -26,6 +26,7 @@ import org.wisesip.internal.BridgeCore
 import org.wisesip.internal.CoreBridge
 import org.wisesip.internal.NativeBridgeCore
 import org.wisesip.internal.NativeCoreBridge
+import org.wisesip.internal.NetworkSource
 import org.wisesip.internal.SystemNetworks
 import org.wisesip.media.AudioIo
 import org.wisesip.media.BridgeMedia
@@ -108,9 +109,12 @@ class Accounts internal constructor(
         media: MediaOptions = MediaOptions.Automatic,
         context: Context? = null,
         microphoneToneHz: Int = 0,
-    ) : this(
+    ) : this(media, context, microphoneToneHz, context?.let(::SystemNetworks))
+
+    /** Its phones watch [networks]; null: an account that follows the device's networks is refused. */
+    internal constructor(media: MediaOptions, context: Context?, microphoneToneHz: Int, networks: NetworkSource?) : this(
         media, context, NativeBridgeCore.start(PLAYBACK_RATE, microphoneToneHz),
-        { account, handle -> NativeCoreBridge.start(account, PLAYBACK_RATE, bridge = handle, networks = context?.let(::SystemNetworks)) },
+        { account, handle -> NativeCoreBridge.start(account, PLAYBACK_RATE, bridge = handle, networks = networks) },
         Dispatchers.Default,
         { onMicrophone -> if (media == MediaOptions.Custom) null else context?.let { AudioIo(it, onMicrophone) } },
         { permission -> context?.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED },
@@ -119,7 +123,7 @@ class Accounts internal constructor(
         startPhoneWith = { account, handle, messageTypes, endToEnd ->
             NativeCoreBridge.start(
                 account, PLAYBACK_RATE, bridge = handle, messageTypes = messageTypes, endToEnd = endToEnd,
-                networks = context?.let(::SystemNetworks),
+                networks = networks,
             )
         },
     )

@@ -1,8 +1,12 @@
 package org.wisesip.internal
 
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -15,6 +19,8 @@ import org.wisesip.MediaOptions
 import org.wisesip.Phone
 import org.wisesip.PhoneError
 import org.wisesip.PhoneException
+import org.wisesip.Registration
+import org.wisesip.Transport
 
 /** A device that changes its network: how often the Core hears of it, and the registration that a phone sends from there. */
 class NetworkFollowerTest {
@@ -131,6 +137,41 @@ class NetworkFollowerTest {
     }
 
     @Test
+    fun aPhoneThatDoesNotFollowStopsWhenItsConnectionIsLost() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            // It accepts the registration, and then closes the connection.
+            thread(isDaemon = true) {
+                server.accept().use { connection ->
+                    val request = StringBuilder()
+                    while (!request.endsWith("\r\n\r\n")) {
+                        val byte = connection.getInputStream().read()
+                        if (byte < 0) return@thread
+                        request.append(byte.toChar())
+                    }
+                    val reply = SipServer.replyTo(request.toString(), null, mutableListOf(), mutableListOf())
+                    connection.getOutputStream().write(reply!!.toByteArray())
+                }
+            }
+            val core = start(account(server.localPort, false).copy(transport = Transport.Tcp), null)
+            try {
+                var registered = false
+                runBlocking {
+                    // One that waits for another network stops after 30 s.
+                    withTimeout(20_000) {
+                        core.events.first {
+                            if (it is CoreEvent.RegistrationChanged && it.registration is Registration.Registered) registered = true
+                            it == CoreEvent.Stopped
+                        }
+                    }
+                }
+                assertTrue(registered)
+            } finally {
+                runBlocking { core.stop() }
+            }
+        }
+    }
+
+    @Test
     fun aPhoneThatCannotWatchDoesNotStart() {
         SipServer().use { sip ->
             val refused = assertThrows(PhoneException::class.java) { start(account(sip.port, true), null) }
@@ -160,6 +201,21 @@ class NetworkFollowerTest {
     }
 
     // Accounts
+
+    @Test
+    fun aPhoneOfSeveralAccountsRegistersFromItsNewNetwork() {
+        SipServer().use { sip ->
+            val networks = TestNetworks()
+            Accounts(MediaOptions.Synthetic, null, 0, networks).use { accounts ->
+                accounts.add(account(sip.port, true))
+                networks.now(home)
+                await("a registration") { sip.contacts.isNotEmpty() }
+                val before = sip.contacts.last()
+                networks.now(mobile)
+                await("a registration from another port", { sip.contacts }) { sip.contacts.last() != before }
+            }
+        }
+    }
 
     @Test
     fun anAccountThatDoesNotSayStaysWhereItIs() {

@@ -192,6 +192,9 @@ class MappingTest {
             assertEquals(follows, accountPayload(account)["followsNetworkChanges"])
         }
         assertEquals(false, accountOf("u", "pw", "d", 5070, "udp", null).followsNetworkChanges)
+        // What JavaScript gives, on its way to the mapping.
+        assertEquals(false, AccountRecord().account().followsNetworkChanges)
+        assertEquals(true, AccountRecord().apply { followsNetworkChanges = true }.account().followsNetworkChanges)
     }
 
     @Test fun ice_and_its_servers_go_both_ways() {
