@@ -7,6 +7,9 @@
 //! invocation interface first; the crate then finds the thread attached), and a Java exception
 //! thrown by the listener is cleared and logged, never left pending.
 
+#[cfg(target_os = "android")]
+mod android_roots;
+
 use jni::{
     Env, EnvUnowned, JValue, JavaVM,
     errors::{Error, Result, ThrowRuntimeExAndDefault},
@@ -457,6 +460,8 @@ pub fn phone_start<'l>(
                 on_audio: Some(on_audio),
                 on_video: Some(on_video),
             };
+            #[cfg(target_os = "android")]
+            wisesip_tls_rustls::android::read_roots_with(android_roots::read);
             let mut phone: *mut WsPhone = ptr::null_mut();
             // SAFETY: the config and callbacks are filled as the header says (the Core copies the
             // key, the state and the ICE servers before it returns); the listener the callbacks

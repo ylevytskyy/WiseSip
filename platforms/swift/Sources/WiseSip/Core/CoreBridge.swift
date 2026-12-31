@@ -16,7 +16,7 @@ struct CoreConfig: @unchecked Sendable, Equatable {
     /// The rate of `onAudio`: 8000, 16000 or 48000.
     var playbackRate: UInt32 = 48000
     var outboundProxy: String?
-    /// For TLS: a PEM file of the CAs to trust; on macOS besides the system's roots, which are not found on iOS.
+    /// For TLS: a PEM file of the CAs to trust besides those of the system.
     var caFile: String?
     var mediaEncryption: Phone.MediaEncryption = .off
     var keyExchange: Phone.KeyExchange = .sdes

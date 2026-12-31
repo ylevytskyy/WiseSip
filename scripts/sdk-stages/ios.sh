@@ -36,7 +36,9 @@ ios_xcodebuild_test() {
     cd platforms/swift || exit 1
     export TEST_RUNNER_WISESIP_TEST_SERVER="$WISESIP_TEST_SERVER" TEST_RUNNER_WISESIP_TEST_SERVER_KIND="$WISESIP_TEST_SERVER_KIND" \
       TEST_RUNNER_WISESIP_TEST_USERS="$WISESIP_TEST_USERS"
-    xcodebuild test -scheme WiseSip-Package -destination "platform=iOS Simulator,id=$udid" "$@"
+    # SystemTrustTests needs the internet and a registrar of its own: scripts/verify-mobile-tls.sh runs it.
+    xcodebuild test -scheme WiseSip-Package -destination "platform=iOS Simulator,id=$udid" \
+      -skip-testing:WiseSipTests/SystemTrustTests "$@"
   )
 }
 
