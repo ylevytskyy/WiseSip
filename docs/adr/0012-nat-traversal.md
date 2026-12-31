@@ -29,6 +29,6 @@ A phone behind a router gets media both ways if its server sends back to where m
 - **A TURN server that refuses to give both families** is asked again for one, and the call waits longer for that, up to 2 s for the relay in place of 1 s. A phone without IPv4 may have looked for the prefix of its NAT64 for a second before.
 - **Behind a NAT64 without a STUN or TURN server,** a call to a far end without ICE has sound both ways only if that end sends media back to where it came from.
 
-**Known limits.** No trickle ICE, no ICE over TCP and no TURN over DTLS. From Wi-Fi to mobile data a call has moved on an Android emulator only, not yet on real phones. We have tested with Linux routers, coturn 4.18 and Asterisk 22 only.
+**Known limits.** No trickle ICE, no ICE over TCP and no TURN over DTLS. From Wi-Fi to mobile data a call has moved on one real iPhone and one real Android phone. We have tested with Linux routers, coturn 4.18 and Asterisk 22 only.
 
 **Enforcement.** `wisesip-ice` forbids `unsafe` code. Its messages are checked against the vectors of RFC 5769 and fuzzed. `scripts/verify-nat.sh` makes the calls through routers, relays and networks of one family in Docker; its stages are listed in [the guide](../nat.md#the-live-checks).

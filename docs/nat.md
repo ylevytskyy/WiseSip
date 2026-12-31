@@ -295,8 +295,12 @@ TLS, with every kind of keys.
 
 **What we tried:** calls with ICE through Asterisk from behind one router to behind another, over UDP and TCP without keys, and over TLS
 with DTLS keys and video. On an Android emulator, a video call through a TURN server over UDP went on from Wi-Fi to the mobile network and back.
-Calls without ICE and those with keys in the description moved only in tests on one machine. Not tried yet: real phones, a call with DTLS
-keys but without ICE, and a move between a network with IPv4 and one that has IPv6 only.
+On a real iPhone and a real Samsung phone, calls with ICE over TLS without media keys went on when Wi-Fi was switched off by hand, with less
+than 10 s without sound; with the setting off they died. Those were our sample apps, open on the screen, with made-up sound instead of the
+microphone, and each kind of call was made only once or twice. Calls without ICE and those with keys in the description moved only in tests on one
+machine. Not tried yet: a call with DTLS keys but without ICE; on real phones also a call with media keys, the way back to Wi-Fi, and
+Expo on Android. A move between a network with IPv4 and one that has IPv6 only was not tested as such. The iPhone's mobile network may have
+been one: there it reached the server by a host name, but not by its IPv4 address.
 
 **In Swift, Kotlin and Expo the setting is all.** The SDK watches the networks of the device itself, for as long as the phone runs:
 
@@ -330,8 +334,9 @@ The `wisesip` CLI does not have it.
 - **The phone connects anew,** from a new socket, and registers again: the app gets another "registered" event. It takes its old address back,
   so that a new call does not ring there.
 - **Each call goes on:** the phone sends the far end a new description, with its new address and, with ICE, new credentials and candidates.
-  In our tests with Asterisk the sound was nearly always back within 0.3 s, with DTLS keys and video too, and the keys stayed the same.
-  Where the other phone of the call changed networks as well, and came back 1 s later, it took up to 1.5 s.
+  In our tests between routers with Asterisk the sound was nearly always back within 0.3 s, with DTLS keys and video too, and the keys
+  stayed the same. Where the other phone of the call changed networks as well, and came back 1 s later, it took up to 1.5 s.
+  On the two real phones the sound was away for up to about 2 s at a time.
 - **Without a connection the phone waits 30 s** for the word of another network, or since the last one, and tries to connect until
   then. After that it stops as without the setting. Over UDP there is no connection to lose: the phone stops when a registration gets no
   answer for 32 s. Several networks in a row are one move, to the last.
@@ -544,7 +549,7 @@ async with Phone("1001", secret, "sip.example.com", ice="on", ice_servers=server
 ## Limits
 
 - **With the CLI a call does not move to another network.** In C, .NET and Python the app itself has to
-  [say when to](#when-the-phone-changes-networks). On iOS and Android it has not been tried on real phones yet.
+  [say when to](#when-the-phone-changes-networks). On iOS and Android it has been tried on one real phone each, from Wi-Fi to mobile data.
   On iOS the SDK does not notice a change to another Wi-Fi network where the device has the same address as before, unless iOS reports
   mobile data, or no network at all, in between.
 - **Tested with** Linux routers, coturn 4.18, Asterisk 22 and WiseSip itself at the far end. Other routers, TURN servers, PBXs and phones have not been tried.
