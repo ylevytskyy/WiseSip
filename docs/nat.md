@@ -83,7 +83,7 @@ denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
   In coturn's Docker image this works as it is. Without Docker, a coturn that is not started as root needs the right to a port below 1024.
   SIP has to get out of such a network as well, so its server needs a port that the network lets out too, at an address of its own if that is 443.
 - **The certificate** has to be for the name that the app gives, and coturn must be able to read both files as the user that it runs as.
-  On iOS and Android the app needs [`caFile`](#from-swift-kotlin-and-expo) as well.
+  If it comes from a private CA, the app names that CA in [`caFile`](#from-swift-kotlin-and-expo).
 - **In coturn's Docker image** the configuration is `/etc/coturn/turnserver.conf` and the user is `nobody`. Start it with a command of its own,
   such as `--log-file=stdout`: the default one adds an `external-ip` that it finds out by itself.
 - **The `denied-peer-ip` lines** keep whoever has a password from sending packets into your private network through the server. If that
@@ -491,8 +491,8 @@ const id = await phone.add({
   call that has gone silent.
 - **With "relay only" and no relay** a call ends with the reason `media` (Swift `.media`, Kotlin `CallEndKind.Media`, Expo `'media'`). As in C,
   nothing tells the app why there was no relay, such as a wrong password.
-- **TURN over TLS on iOS and Android needs `caFile`** in the account: the system's own roots are [not found](tls.md#ios-and-android) there yet,
-  so without it even a server with a public certificate is refused, and the app is not told.
+- **TURN over TLS needs `caFile`** in the account only for a server whose certificate comes from a [private CA](tls.md#ios-and-android).
+  Without it such a server is refused, and the app is not told.
 - **An older native part of the Expo module** knows nothing of ICE: `setIceServers`, and `add` with `ice` other than `'off'`, are refused with
   `unsupported`, so a call never goes out without the relay that the app asked for.
 
@@ -559,8 +559,8 @@ async with Phone("1001", secret, "sip.example.com", ice="on", ice_servers=server
 - **ICE itself goes over UDP only.** TCP and TLS lead to the TURN server, not to the far end (no RFC 6544), and there is no TURN over DTLS. All addresses are in the
   offer and the answer: none come later (no trickle ICE, RFC 8840).
 - **Nothing tells the app why it got no relay,** such as a wrong password or a certificate that is refused.
-- **On iOS and Android, TURN over TLS needs `caFile`,** also for a server with a public certificate. The push store on Android does not keep
-  `caFile`, so a phone that a push has started there goes without such a server.
+- **The push store on Android does not keep `caFile`,** so a phone that a push has started there goes without a TURN server over TLS whose
+  certificate comes from a private CA.
 - **With SIP over UDP** a long offer may not arrive, and [some ways over IPv6](#ipv4-and-ipv6) are left out. SIP over TCP or TLS has neither limit.
 - **A relay over TCP or TLS that stalls** can deliver [sound late](#where-udp-is-blocked).
 - **STUN and TURN are signed with our own HMAC-SHA1 and MD5,** which nobody outside has audited. They never protect the sound or the

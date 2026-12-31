@@ -2163,6 +2163,7 @@ version = "0.0.0"
 dependencies = [
  "jni",
  "wisesip-abi",
+ "wisesip-tls-rustls",
 ]
 
 [[package]]
@@ -2222,10 +2223,12 @@ name = "wisesip-tls-rustls"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "core-foundation",
  "rcgen",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "security-framework",
  "tokio",
  "tokio-rustls",
  "wisesip-core",

@@ -53,7 +53,7 @@ builds it, installs it and starts it; its log is `adb logcat -s WiseSipQuickstar
 
 ## TLS and messages
 
-`Transport.Tls` registers over SIP over TLS; the registrar's certificate is verified against `Account.caFile`, a PEM file the app can read. Android's own roots are [not found](../../docs/tls.md#ios-and-android), so TLS needs that file for a public certificate too. Text goes as SIP MESSAGE, plain or end-to-end encrypted:
+`Transport.Tls` registers over SIP over TLS; the registrar's certificate is verified against [Android's own roots](../../docs/tls.md#ios-and-android) and the private CAs in `Account.caFile`, a PEM file the app can read. A server with a public certificate needs no file. Text goes as SIP MESSAGE, plain or end-to-end encrypted:
 
 ```kotlin
 val account = Account("1223", "secret", "pbx.example.com", port = 5071, transport = Transport.Tls, caFile = caPath)

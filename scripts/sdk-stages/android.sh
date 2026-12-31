@@ -359,7 +359,9 @@ android_stage_body() {
   run_logged android-emulator scripts/android-emulator.sh || return 1
   android_pick_emulator || return 1
   rm -rf "$results"
+  # SystemTrustInstrumentedTest needs the internet and a registrar of its own: scripts/verify-mobile-tls.sh runs it.
   run_logged android-tests "$gradle" -p platforms/android :wisesip:connectedDebugAndroidTest \
+    "$prefix.class=org.wisesip.MediaInstrumentedTest" \
     "$prefix.WISESIP_TEST_SERVER=10.0.2.2:5070" "$prefix.WISESIP_TEST_SERVER_KIND=pbx" \
     "$prefix.WISESIP_TEST_USERS=1045:test1045,1047:test1047" || return 1
   local tests failed skipped

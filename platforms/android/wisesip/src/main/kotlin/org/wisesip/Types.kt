@@ -76,7 +76,7 @@ data class IceServer(
         /** Relays media; reached over TCP, for networks that block UDP. */
         TurnTcp(3),
 
-        /** Relays media; reached over TLS. The server's certificate is verified, which needs [Account.caFile]. */
+        /** Relays media; reached over TLS. The server's certificate is verified, as the registrar's is. */
         TurnTls(4),
     }
 
@@ -107,9 +107,9 @@ enum class Direction { Outgoing, Incoming }
 /**
  * Where a phone registers and as whom. [outboundProxy] ("host:port" or "host"), when set, is
  * where the phone sends its requests instead of resolving [domain]. [caFile], for [Transport.Tls]
- * and for an [IceServer.Kind.TurnTls] server: the path of a PEM file with the certificate(s) of the CAs to trust.
- * The Core does not find Android's own roots, so with null it trusts no server, not even one with a public
- * certificate. A file that cannot be read or holds no certificate fails the registration of a phone that needs it, not the start.
+ * and for an [IceServer.Kind.TurnTls] server: the path of a PEM file with the certificate(s) of private CAs, trusted
+ * besides those that Android came with. A server with a public certificate needs none; a CA that the owner of the phone
+ * has added is not trusted without it. A file that cannot be read or holds no certificate fails the registration of a phone that needs it, not the start.
  * [mediaEncryption]: whether calls carry encrypted media; anything but
  * [MediaEncryption.Off] needs [Transport.Tls], and fails the registration without it. [keyExchange] counts only then.
  * [ice]: whether calls look for a way through routers; it works over every transport and with every encryption.

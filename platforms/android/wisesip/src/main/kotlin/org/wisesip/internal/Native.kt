@@ -113,7 +113,7 @@ internal object Native {
     /**
      * Starts a phone; throws [NativeException] when the Core refuses. [playbackRate]: 8000, 16000 or 48000. [outboundProxy]: "host:port" or "host", null for none. [toneHz] non-zero: the phone's microphone is that tone. [bridge]: 0 for none, else a live [bridgeStart] handle (any other is refused with `WS_ERR_INVALID_ARGUMENT`).
      * [messageTypes]: the Content-Types of the messages the phone accepts, comma-separated; null or "" is "text/plain".
-     * [caFile]: for TLS, the path of a PEM file of the CAs to trust; null or "" for none, as Android's own roots are not found.
+     * [caFile]: for TLS, the path of a PEM file of the CAs to trust besides Android's own; null or "" for none.
      * [e2eKey]: 32 bytes for end-to-end text, null for none (then [e2eState] is ignored); [e2eState]: a blob [e2eExport]
      * or an `E2E_STATE_CHANGED` event gave, null for a new identity. Another key length, or an empty state, is refused
      * with `WS_ERR_INVALID_ARGUMENT`, as is a state the Core cannot open with the key.

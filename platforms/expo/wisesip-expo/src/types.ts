@@ -45,7 +45,7 @@ export type Ice = 'off' | 'on' | 'relayOnly';
 
 /**
  * `stun` tells the phone its public address, over UDP. The others relay media and are reached over UDP, over TCP (for networks that
- * block UDP) or over TLS (the certificate is verified, which needs `Account.caFile`).
+ * block UDP) or over TLS (the certificate is verified, as the registrar's is).
  */
 export type IceServerKind = 'stun' | 'turnUdp' | 'turnTcp' | 'turnTls';
 
@@ -70,8 +70,8 @@ export interface Account {
   transport: Transport;
   outboundProxy: string | null;
   /**
-   * Path of a PEM file with the certificates of the CAs to trust, for `tls` and for a `turnTls` server. The system's own roots are not
-   * found on iOS and Android, so without it no server is trusted, not even one with a public certificate.
+   * Path of a PEM file with the certificates of private CAs, for `tls` and for a `turnTls` server. They are trusted besides those that
+   * the phone trusts, so a server with a public certificate needs none.
    */
   caFile?: string;
   /** Absent: `off`. A value that is not known is refused with `invalidArgument`. */

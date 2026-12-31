@@ -48,10 +48,9 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
         public var port: UInt16
         public var transport: Transport
         public var outboundProxy: String?
-        /// The path of a PEM file with the certificate(s) of the CAs to trust, for `.tls` and for a `.turnTLS` server. On
-        /// iOS the Core does not find the system's roots, so there it trusts this file alone, and with nil no server, not
-        /// even one with a public certificate. On macOS the system's roots count too. A file that cannot be read fails the
-        /// registration of a phone that needs it.
+        /// The path of a PEM file with the certificate(s) of private CAs, for `.tls` and for a `.turnTLS` server. They are
+        /// trusted besides those that the system trusts, so a server with a public certificate needs no file. One that
+        /// cannot be read fails the registration of a phone that needs it.
         public var caFile: String?
         /// Whether calls carry encrypted media (SRTP). Anything but `.off` needs `.tls`: without it the registration fails.
         public var mediaEncryption: MediaEncryption
@@ -151,7 +150,7 @@ public enum MediaOptions: Sendable { case automatic, synthetic, custom }
             case turnUDP
             /// Relays media; reached over TCP, for networks that block UDP.
             case turnTCP
-            /// Relays media; reached over TLS. The server's certificate is verified; on iOS that needs `Account.caFile`.
+            /// Relays media; reached over TLS. The server's certificate is verified, as the registrar's is.
             case turnTLS
         }
 

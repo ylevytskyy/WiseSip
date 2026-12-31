@@ -31,7 +31,7 @@ scripts/run-expo-messenger.sh --android
 - **iOS:** a debug build on the project's own simulator (`ws-sim wise-sip`), with Metro on port 8192 (`WISESIP_METRO_PORT`).
 - **Android:** a release APK on the running emulator, which reaches the PBX at `10.0.2.2`.
 - The ports differ from the softphone's, so both samples can run at once.
-- Add accounts in Settings. A TLS account needs the CA file, picked in the account editor.
+- Add accounts in Settings. A TLS account at a server with a private CA needs that CA's file, picked in the account editor.
 
 ## Launch options
 
@@ -64,5 +64,5 @@ The live stages, `restart`, `release` and `shots` need the PBX, an unlocked Mac 
 The app doesn't protect the following, by decision; they match the Swift Messenger's limits:
 - **Chat history at rest.** Texts are end-to-end encrypted on the wire, but every text sent and received is stored as plain text in the app's SQLite store (`messenger.db` in the data directory). Only the OS protects it.
 - **Keys.** Passwords are in `expo-secure-store`: the iOS Keychain (readable after the first unlock, on this device only) and Keystore-backed storage on Android. The end-to-end key is in the iOS Keychain and, on Android, in a file wrapped with an Android Keystore key (AES-GCM). The end-to-end state is a file in the app's data, sealed with the end-to-end key.
-- **Imported CA.** Over TLS the app trusts the CAs in this file alone: the system's roots are [not found](../../../docs/tls.md#ios-and-android) on iOS and Android, so a PBX with a public certificate needs the file too.
+- **Imported CA.** Over TLS the app trusts the CAs in this file besides the [phone's own](../../../docs/tls.md#ios-and-android): only a PBX with a certificate from a private CA needs it.
 - **Android launch links.** Android's own system log may record the link that opened the app, password included. Use test accounts only in links.

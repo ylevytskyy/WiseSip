@@ -156,7 +156,7 @@ func texting(key: Data, savedState: Data?, stateFile: URL) async throws {
 - **Cancelling** a `sendMessage` cancels only the wait; the message goes out.
 - **`messages` holds what is not read yet**, without a limit, until the phone stops: read it. Under an `Accounts` the
   messages are `Accounts.events` (`.message`), and `Accounts.sendMessage(from:to:…)` sends them.
-- **TLS:** `port` left out (nil) is 5061 for `.tls` and 5060 for `.udp` and `.tcp`; the stored `port` is always a number. A port you give is kept as it is (0 asks the Core for its default, 5061). `caFile` names the CAs to trust; [on iOS](tls.md#ios-and-android) TLS needs it for a public certificate too.
+- **TLS:** `port` left out (nil) is 5061 for `.tls` and 5060 for `.udp` and `.tcp`; the stored `port` is always a number. A port you give is kept as it is (0 asks the Core for its default, 5061). `caFile` names private CAs, trusted besides those of the [system](tls.md#ios-and-android): a server with a public certificate needs none.
 - **Encrypted media:** `Account(…, transport: .tls, mediaEncryption: .required, keyExchange: .sdes)`. `.optional` encrypts when the far
   end can and is plain otherwise; `.off` is the default. Without `.tls` the registration fails with "media encryption needs SIP over
   TLS". `.dtls` agrees the keys between the two ends; through Asterisk it works from behind NAT only with `ice`: use `.sdes`

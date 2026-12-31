@@ -403,9 +403,9 @@ typedef struct {
   const char *outbound_proxy;
   /* For WS_TRANSPORT_TLS, and with ICE for WS_ICE_SERVER_TURN_TLS: path of a PEM file with the
    * certificate(s) of a CA to trust besides the operating system's roots (a private CA). NULL or
-   * "": the OS roots alone. On iOS and Android those are not found, so a server is trusted by this
-   * file alone. A file that cannot be read or holds no certificate fails the registration of a phone
-   * that needs it, not ws_phone_start. */
+   * "": the OS roots alone. On Android those are read through WiseSip's JNI library: an app without
+   * it needs this file. A file that cannot be read or holds no certificate fails the registration of
+   * a phone that needs it, not ws_phone_start. */
   const char *ca_file;
   /* NULL: the phone's own audio, as before. Set: its audio goes through the Bridge,
    * ws_phone_push_audio answers WS_ERR_WRONG_STATE, the audio of ws_phone_set_inputs is ignored

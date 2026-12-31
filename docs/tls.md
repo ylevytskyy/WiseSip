@@ -25,10 +25,22 @@ PBX's certificate names `localhost`, `127.0.0.1` and `10.0.2.2`, so an Android e
 
 ## iOS and Android
 
-WiseSip does not find the operating system's roots on iOS and Android yet. An app there trusts only the CAs in the file that `caFile`
-(in C: `ca_file`) names. Without that file no server is trusted, not even one with a certificate from a public CA: the connection fails
-with "unknown issuer". So ship a PEM file with the root of your server's CA and name it in the account. This is so for SIP over TLS and
-for a [TURN server over TLS](nat.md#from-swift-kotlin-and-expo). On macOS, Linux and Windows the system's roots are used.
+A server with a certificate from a public CA needs no `caFile` (in C: `ca_file`) on a phone either: iOS and Android say whom to
+trust, as macOS, Linux and Windows do. `caFile` names a private CA, which is trusted besides those. This is so for SIP over TLS and for a
+[TURN server over TLS](nat.md#from-swift-kotlin-and-expo). Why the two systems are asked in different ways is in
+[ADR 0013](adr/0013-system-trust-on-phones.md).
+
+- **iOS** gives apps no list of its roots, so Apple's own check judges the certificate. It asks more than ours: a public certificate that is
+  valid for too long, for example, is refused, with "the TLS handshake failed" and Apple's reason. A server whose CA is in `caFile` is
+  held only to the rules of the other systems. A CA that the owner of the phone has installed and switched on is trusted, as iOS itself does.
+- **Android** gives a list, and WiseSip checks the certificate against it itself. The list follows the phone's settings: a CA that its owner
+  has switched off is not trusted from the next connection on. One that the owner or a company has added is not trusted either, so name it in `caFile`.
+- **Revoked certificates:** Android is not asked about them. On iOS WiseSip does not let the check go to the network, so only
+  what the phone already knows, or the server sends along, counts.
+- **A C app on Android** without WiseSip's JNI library has nothing that can read the list, and needs `ca_file`. Without it the connection
+  fails with "loading the OS trust roots".
+
+`scripts/verify-mobile-tls.sh` checks this on the iOS simulator and an Android emulator, against a public server and one with a CA of its own.
 
 TLS encrypts the signalling only. To encrypt the audio and video of calls too, see [Encrypted media](srtp.md).
 
