@@ -32,7 +32,7 @@ describe('LaunchOptions', () => {
       q({
         'data-dir': '/tmp/run-1', account: '1211:test1211@127.0.0.1:5071', transport: 'tls', 'ca-file': '/tmp/ca.pem',
         'media-encryption': 'required', 'key-exchange': 'dtls', ice: 'relayOnly', turn: 'anna:turn-word@192.0.2.7:3479',
-        'turn-later': 'bob:later-word@192.0.2.8:3480', synthetic: '1', appearance: 'dark', lang: 'uk',
+        'turn-later': 'bob:later-word@192.0.2.8:3480', 'follow-network': '1', synthetic: '1', appearance: 'dark', lang: 'uk',
       }),
     );
     expect(options.dataDir).toBe('/tmp/run-1');
@@ -46,6 +46,7 @@ describe('LaunchOptions', () => {
     expect([options.turn?.user, options.turn?.password, options.turn?.host, options.turn?.port]).toEqual(['anna', 'turn-word', '192.0.2.7', 3479]);
     const later = options.turnLater;
     expect([later?.user, later?.password, later?.host, later?.port]).toEqual(['bob', 'later-word', '192.0.2.8', 3480]);
+    expect(options.followNetwork).toBe(true);
     expect(options.caFile).toBe('/tmp/ca.pem');
     expect(options.synthetic).toBe(true);
     expect(options.appearance).toBe('dark');
@@ -57,6 +58,7 @@ describe('LaunchOptions', () => {
     expect(isEmpty(parse('?'))).toBe(true);
     expect(isEmpty(parse('?synthetic'))).toBe(false);
     expect(isEmpty(parse('?ice=on'))).toBe(false);
+    expect(isEmpty(parse('?follow-network'))).toBe(false);
     expect(isEmpty(parse(q({ turn: 'anna:pw@192.0.2.7:3478' })))).toBe(false);
     expect(isEmpty(parse(q({ 'turn-later': 'anna:pw@192.0.2.7:3478' })))).toBe(false);
     expect(isEmpty(parse('wisesip-messenger://launch'))).toBe(true);

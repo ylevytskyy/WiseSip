@@ -40,6 +40,39 @@ class UDPServer: @unchecked Sendable {
     deinit { source.cancel() }
 }
 
+/// A TCP SIP server on the loopback interface that accepts one registration and then closes the connection.
+final class TCPServerThatHangsUp: Sendable {
+    let port: UInt16
+
+    init() throws {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, length) == 0 && getsockname(descriptor, $0, &length) == 0
+            }
+        }
+        guard descriptor >= 0, bound, listen(descriptor, 1) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        port = UInt16(bigEndian: address.sin_port)
+        Thread.detachNewThread {
+            let connection = accept(descriptor, nil, nil)
+            var request = [UInt8](), chunk = [UInt8](repeating: 0, count: 4096), reply: [UInt8]?
+            while reply == nil {
+                let count = recv(connection, &chunk, chunk.count, 0)
+                guard count > 0 else { break }
+                request += chunk[..<count]
+                reply = SIPTestServer.reply(to: String(decoding: request, as: UTF8.self), answer: nil, offers: Seen(), contacts: Seen())
+            }
+            if let reply { _ = send(connection, reply, reply.count, 0) }
+            close(connection)
+            close(descriptor)
+        }
+    }
+}
+
 /// A list that a server's queue fills and a test reads.
 final class Seen<Item: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
@@ -141,19 +174,24 @@ final class ICETestServer: UDPServer, @unchecked Sendable {
 final class SIPTestServer: UDPServer, @unchecked Sendable {
     /// The descriptions of the calls the phone made.
     let offers: Seen<String>
+    /// The Contact of each registration, in order.
+    let contacts: Seen<String>
 
     init(answer: String? = nil) throws {
         let offers = Seen<String>()
         self.offers = offers
-        try super.init { Self.reply(to: String(decoding: $0, as: UTF8.self), answer: answer, offers: offers) }
+        let contacts = Seen<String>()
+        self.contacts = contacts
+        try super.init { Self.reply(to: String(decoding: $0, as: UTF8.self), answer: answer, offers: offers, contacts: contacts) }
     }
 
-    private static func reply(to request: String, answer: String?, offers: Seen<String>) -> [UInt8]? {
+    fileprivate static func reply(to request: String, answer: String?, offers: Seen<String>, contacts: Seen<String>) -> [UInt8]? {
         guard let end = request.range(of: "\r\n\r\n") else { return nil }
         let lines = request[..<end.lowerBound].components(separatedBy: "\r\n")
         let start = lines[0].components(separatedBy: " ")
         guard start.count > 1, start[0] != "ACK", start[0] != "SIP/2.0" else { return nil }
         func of(_ name: String) -> [String] { lines.filter { $0.lowercased().hasPrefix(name.lowercased() + ":") } }
+        if start[0] == "REGISTER" { of("Contact").forEach(contacts.add) }
         var status = "200 OK", body = ""
         if start[0] == "INVITE" {
             offers.add(String(request[end.upperBound...]))

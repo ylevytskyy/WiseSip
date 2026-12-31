@@ -11,6 +11,7 @@
 # SRTP_MIN_PICTURES pictures of the other's camera, and the far end must hear the app's tone. The app must get the far end's tone
 # through the relay (as captured there), and count its packets (the messengers, .NET and Python) or its blocks that are not silent
 # (the Kotlin sample). The .NET and Python programs also write what they hear to a file, which must be the far end's tone.
+# The messengers' accounts also follow network changes, which the Expo module refuses when its native part cannot.
 # The Expo apps make a second call, named "later": their account has no TURN server, and gets it when it runs already.
 # Logs: .logs/verify-sdks-<stage>[-later]-<app|run|far|...>.log, the captures and what the far end heard beside them.
 # shellcheck disable=SC2034  # STAGE_REASON is read by scripts/verify-sdks.sh

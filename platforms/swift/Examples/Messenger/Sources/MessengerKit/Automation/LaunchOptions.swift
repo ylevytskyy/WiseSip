@@ -122,6 +122,8 @@ public struct LaunchOptions: Equatable, Sendable {
     public var iceServers: [Phone.ICEServer] {
         turn.map { [Phone.ICEServer(.turnUDP, host: $0.host, port: $0.port, user: $0.user, password: $0.password)] } ?? []
     }
+    /// `--follow-network`: every account of this run follows network changes; not stored.
+    public var followNetwork = false
     public var synthetic = false
     /// `--seed`: fill an empty store with the sample chats and calls (`DemoSeed`).
     public var seed = false
@@ -179,6 +181,7 @@ public struct LaunchOptions: Equatable, Sendable {
             case "--turn":
                 guard let turn = Account(try value(for: option)) else { throw LaunchOptionsError.badValue(option: option) }
                 options.turn = turn
+            case "--follow-network": options.followNetwork = true
             case "--synthetic": options.synthetic = true
             case "--seed": options.seed = true
             case "--shots-dir": options.shotsDir = try value(for: option)

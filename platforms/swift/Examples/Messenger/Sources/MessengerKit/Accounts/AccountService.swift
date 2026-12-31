@@ -43,6 +43,8 @@ public enum AccountNotice: Equatable, Sendable {
     @ObservationIgnored public var keyExchange = Phone.KeyExchange.sdes
     @ObservationIgnored public var ice = Phone.ICE.off
     @ObservationIgnored public var iceServers: [Phone.ICEServer] = []
+    /// Whether those accounts follow network changes.
+    @ObservationIgnored public var followsNetworkChanges = false
     @ObservationIgnored private let accountRemoved: (@MainActor (String) -> Void)?
     /// The account each user was last added with: what a later edit is compared with.
     @ObservationIgnored private var running: [String: Phone.Account] = [:]
@@ -191,7 +193,7 @@ public enum AccountNotice: Equatable, Sendable {
         let caFile = profile.caFileName.flatMap { name in caDirectory?.appendingPathComponent(name).path }
         return Phone.Account(user: profile.user, password: password, domain: profile.domain, port: profile.port,
                              transport: transport, caFile: caFile, mediaEncryption: mediaEncryption, keyExchange: keyExchange,
-                             ice: ice, iceServers: iceServers)
+                             ice: ice, iceServers: iceServers, followsNetworkChanges: followsNetworkChanges)
     }
 
     private func start(_ account: Phone.Account) async throws {

@@ -64,7 +64,7 @@ import org.wisesip.ui.IncomingCallScreen
 
 /**
  * Extras: user, password, server, port, transport (tls, else UDP), ca_pem, media_encryption (off, optional, required),
- * key_exchange (sdes, dtls), ice (off, on, relayOnly), turn_host, turn_port, turn_user, turn_password (a TURN server over UDP), synthetic, auto_call, auto_answer, no_telecom, gateway. Log tag WiseSipQuickstart.
+ * key_exchange (sdes, dtls), ice (off, on, relayOnly), turn_host, turn_port, turn_user, turn_password (a TURN server over UDP), follow_network, synthetic, auto_call, auto_answer, no_telecom, gateway. Log tag WiseSipQuickstart.
  * With gateway=<url> the phone is the one of PushCalls (it rings when the app is closed); that needs the google-services.json
  * of a Firebase project in platforms/android/sample, and without it a log line says push is off and the sample runs as before.
  *
@@ -130,6 +130,7 @@ class MainActivity : ComponentActivity() {
                     IceServer(IceServer.Kind.TurnUdp, it, extra("turn_port")?.toInt() ?: 0, extra("turn_user") ?: "", extra("turn_password") ?: "")
                 },
             ),
+            followsNetworkChanges = flag("follow_network"),
         )
     }
 
@@ -281,7 +282,8 @@ class MainActivity : ComponentActivity() {
         phone = p
         status = "Registered as ${account.user}"
         scope.launch {
-            p.incomingCalls.collect { call ->
+            // The state, not `incomingCalls`: a call may ring before this starts, and that flow keeps none.
+            p.incomingCall.filterNotNull().collect { call ->
                 report("incoming")
                 if (flag("auto_answer")) try { call.answer() } catch (e: PhoneException) { Log.w(TAG, "QUICKSTART_ERROR answer ${e.error}") }
             }
@@ -326,7 +328,7 @@ class MainActivity : ComponentActivity() {
                 status = "Registered as ${account.user}"
                 Log.i(TAG, "QUICKSTART_REGISTERED")
                 scope.launch {
-                    p.incomingCalls.collect { call ->
+                    p.incomingCall.filterNotNull().collect { call ->
                         report("incoming")
                         if (flag("auto_answer")) try { call.answer() } catch (e: PhoneException) { Log.w(TAG, "QUICKSTART_ERROR answer ${e.error}") }
                     }

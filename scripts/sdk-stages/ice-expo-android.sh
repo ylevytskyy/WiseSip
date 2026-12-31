@@ -12,7 +12,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/srtp-expo-android.sh"
 # ice_expo_android <turn|turn-later> <what srtp_expo_run takes first>...
 ice_expo_android() {
   srtp_expo_run android "${@:2}" "$ICE_SIP_PORT" \
-    "transport=udp&ice=relayOnly&$1=$(srtp_encode "$TURN_USER:$TURN_PASSWORD@10.0.2.2:$ICE_TURN_PORT")"
+    "transport=udp&ice=relayOnly&follow-network=1&$1=$(srtp_encode "$TURN_USER:$TURN_PASSWORD@10.0.2.2:$ICE_TURN_PORT")"
 }
 
 ice_expo_android_launch() { ice_expo_android turn "$@"; }

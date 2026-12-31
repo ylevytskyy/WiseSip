@@ -22,6 +22,7 @@ struct CoreConfig: @unchecked Sendable, Equatable {
     var keyExchange: Phone.KeyExchange = .sdes
     var ice: Phone.ICE = .off
     var iceServers: [Phone.ICEServer] = []
+    var followsNetworkChanges = false
     /// Non-zero: the phone sends this tone instead of a microphone (a plain phone only).
     var toneHz: UInt32 = 0
     /// The Content-Types of the messages the phone accepts; empty: the Core's default, `text/plain`.
@@ -102,7 +103,8 @@ extension CoreConfig {
             user: account.user, password: account.password, domain: account.domain, port: account.port,
             transport: transport, outboundProxy: account.outboundProxy, caFile: account.caFile,
             mediaEncryption: account.mediaEncryption, keyExchange: account.keyExchange, ice: account.ice,
-            iceServers: account.iceServers, toneHz: toneHz, messageTypes: messageTypes, e2eKey: endToEnd?.key, e2eState: endToEnd?.state, bridge: bridge)
+            iceServers: account.iceServers, followsNetworkChanges: account.followsNetworkChanges, toneHz: toneHz,
+            messageTypes: messageTypes, e2eKey: endToEnd?.key, e2eState: endToEnd?.state, bridge: bridge)
     }
 }
 
@@ -408,11 +410,15 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
     /// The Core's phone. A command counts itself in it while it calls the Core and holds no lock, so `stop` waits for the
     /// commands running, never frees the phone under one, and a command from a callback does not wait for `stop`.
     private let gate: Gate<OpaquePointer>
+    /// Tells the Core of the device's networks; nil: the account does not ask for it.
+    private let follower: NetworkFollower?
     /// Guards `stopTask`; nothing that waits runs under it.
     private let lock = NSLock()
     private var stopTask: Task<Void, Never>?
 
-    init(config: CoreConfig, save: (@Sendable (Data) -> Void)? = nil) throws(PhoneError) {
+    init(
+        config: CoreConfig, save: (@Sendable (Data) -> Void)? = nil, networks: NetworkSource = systemNetworks
+    ) throws(PhoneError) {
         guard ws_abi_version() == UInt32(WS_ABI_VERSION) else { throw .abiMismatch }
 
         var continuation: AsyncStream<CoreInput>.Continuation!
@@ -492,6 +498,8 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
                                 raw.e2e_state_len = stateLength
                                 (raw.media_encryption, raw.key_exchange) = config.encryption
                                 raw.ice = config.iceValue
+                                raw.network_changes = Int32(
+                                    config.followsNetworkChanges ? WS_NETWORK_CHANGES_ON : WS_NETWORK_CHANGES_OFF)
                                 return CoreConfig.withICEServers(config.iceServers) { servers, count in
                                     raw.ice_servers = servers
                                     raw.ice_server_count = count
@@ -512,13 +520,18 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
         }
         self.box = box
         self.context = context
-        self.gate = Gate(phone)
+        let gate = Gate(phone)
+        self.gate = gate
+        follower =
+            config.followsNetworkChanges
+            ? NetworkFollower(networks) { _ = gate.run { ws_phone_network_changed($0) } } : nil
     }
 
     deinit {
         // A phone dropped without `stop` is stopped in the background (never here: this may be a Core callback thread).
         // Its callback context and event queue are kept until the stop has returned OK, so nothing the Core calls back
         // into is freed under it.
+        follower?.stop()
         if let taken = gate.close() {
             let phone = HandOver(pointer: taken)
             let context = context
@@ -745,6 +758,7 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
     /// The blocking `ws_phone_stop` runs on a global queue, never on the caller's executor. A second
     /// call (also at the same time) waits for the first one's end.
     func stop() async {
+        follower?.stop()
         let task: Task<Void, Never> = lock.withLock {
             if let stopTask { return stopTask }
             let task = Task { await self.blockingStop() }

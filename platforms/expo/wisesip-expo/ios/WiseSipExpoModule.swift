@@ -83,6 +83,7 @@ struct AccountRecord: Record {
     @Field var keyExchange: String = "sdes"
     @Field var ice: String = iceUnlessNamed
     @Field var iceServers: [IceServerRecord] = []
+    @Field var followsNetworkChanges: Bool = false
 
     /// The account, or the `PhoneRefused` that `add` rejects with.
     var account: Result<Phone.Account, any Error> {
@@ -91,7 +92,7 @@ struct AccountRecord: Record {
                 try accountOf(
                     user: user, password: password, domain: domain, port: port, transport: transport, outboundProxy: outboundProxy,
                     caFile: caFile, mediaEncryption: mediaEncryption, keyExchange: keyExchange, ice: ice,
-                    iceServers: IceServerRecord.servers(iceServers)))
+                    iceServers: IceServerRecord.servers(iceServers), followsNetworkChanges: followsNetworkChanges))
         } catch {
             return .failure(PhoneRefused(error))
         }
@@ -466,6 +467,9 @@ public final class WiseSipExpoModule: Module {
 
     public func definition() -> ModuleDefinition {
         Name("WiseSipExpo")
+
+        // JavaScript asks it before it gives an account the setting: an older module would drop it in silence.
+        Constant("followsNetworkChanges") { true }
 
         Events("onRegistrationChanged", "onCallEvent", "onMessageEvent")
 

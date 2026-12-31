@@ -24,6 +24,7 @@ import org.wisesip.internal.CallSnapshot
 import org.wisesip.internal.CoreBridge
 import org.wisesip.internal.CoreEvent
 import org.wisesip.internal.NativeCoreBridge
+import org.wisesip.internal.SystemNetworks
 import org.wisesip.internal.PathChange
 import org.wisesip.media.CameraDriver
 import org.wisesip.media.MediaController
@@ -76,7 +77,7 @@ enum class CameraFacing { Front, Back }
  * One registration and its calls. Stop it with [stop] or [close]; a phone nobody stops keeps
  * its registration and its threads.
  *
- * The session layer calls no Android API; the [context] is only used by the media drivers.
+ * The session layer calls no Android API; the [context] is only used by the media drivers and to watch the networks.
  * [MediaOptions.Automatic] needs it (the SDK never asks for a permission itself: the app does,
  * and [missingPermissions] says which).
  */
@@ -156,7 +157,8 @@ class Phone internal constructor(
      * type is refused, and an entry that is not `type/subtype` makes the Core refuse the phone
      * with [PhoneError.InvalidArgument]. [endToEnd]: end-to-end text with the app's key and saved state (see
      * [EndToEnd]); a key that is not 32 bytes, or a state that is empty, damaged or of another key, makes the start
-     * throw [PhoneError.InvalidArgument].
+     * throw [PhoneError.InvalidArgument]. [context]: needed with [MediaOptions.Automatic] and for an account with
+     * [Account.followsNetworkChanges]; without it these throw [PhoneError.InvalidArgument] too.
      */
     constructor(
         account: Account,
@@ -167,7 +169,7 @@ class Phone internal constructor(
         endToEnd: EndToEnd? = null,
     ) : this(
         media, contextFor(media, context),
-        NativeCoreBridge.start(account, PLAYBACK_RATE, toneHz, messageTypes = messageTypes, endToEnd = endToEnd),
+        NativeCoreBridge.start(account, PLAYBACK_RATE, toneHz, messageTypes = messageTypes, endToEnd = endToEnd, networks = context?.let(::SystemNetworks)),
         Dispatchers.Default, account, hasEndToEnd = endToEnd != null,
     )
 

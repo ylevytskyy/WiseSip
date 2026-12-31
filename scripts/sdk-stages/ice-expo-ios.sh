@@ -11,7 +11,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/srtp-expo-ios.sh"
 
 # ice_expo_ios <turn|turn-later> <what srtp_expo_run takes first>...
 ice_expo_ios() {
-  srtp_expo_run ios "${@:2}" "$ICE_SIP_PORT" "transport=udp&ice=relayOnly&$1=$TURN_USER:$TURN_PASSWORD@127.0.0.1:$ICE_TURN_PORT"
+  srtp_expo_run ios "${@:2}" "$ICE_SIP_PORT" "transport=udp&ice=relayOnly&follow-network=1&$1=$TURN_USER:$TURN_PASSWORD@127.0.0.1:$ICE_TURN_PORT"
 }
 ice_expo_ios_launch() { ice_expo_ios turn "$@"; }
 ice_expo_ios_later() { ice_expo_ios turn-later "$@"; }

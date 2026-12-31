@@ -68,6 +68,7 @@ export async function startApp(options: StartOptions): Promise<Started> {
   model.accounts.mediaEncryption = launch.mediaEncryption;
   model.accounts.keyExchange = launch.keyExchange;
   model.accounts.ice = launch.ice;
+  if (launch.followNetwork) model.accounts.followsNetworkChanges = true;
   if (launch.turn) model.accounts.iceServers = [turnServer(launch.turn)];
   if (launch.turnLater) model.accounts.laterIceServers = [turnServer(launch.turnLater)];
   if (!hasAutomation(launch)) {

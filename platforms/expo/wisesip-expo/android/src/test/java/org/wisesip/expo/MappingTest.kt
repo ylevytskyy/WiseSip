@@ -111,6 +111,7 @@ class MappingTest {
             mapOf(
                 "user" to "u", "password" to "pw", "domain" to "d", "port" to 5070, "transport" to "tcp", "outboundProxy" to null,
                 "caFile" to null, "mediaEncryption" to "off", "keyExchange" to "sdes", "ice" to "off", "iceServers" to emptyList<Any>(),
+                "followsNetworkChanges" to false,
             ),
             accountPayload(Account("u", "pw", "d", 5070, Transport.Tcp, null)),
         )
@@ -183,6 +184,18 @@ class MappingTest {
         "turnTcp" to IceServer(IceServer.Kind.TurnTcp, "2001:db8::7", 1, "boris", "другий"),
         "turnTls" to IceServer(IceServer.Kind.TurnTls, "turn.example.org", 65535, "clara", "third"),
     )
+
+    @Test fun whether_it_follows_network_changes_goes_both_ways() {
+        for (follows in listOf(true, false)) {
+            val account = accountOf("u", "pw", "d", 5070, "udp", null, followsNetworkChanges = follows)
+            assertEquals(Account("u", "pw", "d", 5070, followsNetworkChanges = follows), account)
+            assertEquals(follows, accountPayload(account)["followsNetworkChanges"])
+        }
+        assertEquals(false, accountOf("u", "pw", "d", 5070, "udp", null).followsNetworkChanges)
+        // What JavaScript gives, on its way to the mapping.
+        assertEquals(false, AccountRecord().account().followsNetworkChanges)
+        assertEquals(true, AccountRecord().apply { followsNetworkChanges = true }.account().followsNetworkChanges)
+    }
 
     @Test fun ice_and_its_servers_go_both_ways() {
         val settings = mapOf("off" to Ice.Off, "on" to Ice.On, "relayOnly" to Ice.RelayOnly)

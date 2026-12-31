@@ -134,7 +134,7 @@ internal class SipServer(
     /** The Contact of every REGISTER. */
     val contacts: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
 ) : Udp({ packet -> listOfNotNull(replyTo(String(packet), answer, offers, contacts)?.toByteArray()) }) {
-    private companion object {
+    companion object {
         fun replyTo(request: String, answer: String?, offers: MutableList<String>, contacts: MutableList<String>): String? {
             val lines = request.substringBefore("\r\n\r\n").split("\r\n")
             val method = lines[0].substringBefore(' ')

@@ -36,6 +36,7 @@ internal data class StoredSignIn(val account: Account, val deviceId: String, val
         .put("key_exchange", account.keyExchange.name)
         .put("ice", account.ice.name)
         .put("ice_servers", JSONArray(account.iceServers.map(::jsonOf)))
+        .put("follows_network_changes", account.followsNetworkChanges)
         .put("device_id", deviceId)
         .put("secret", secret)
         .toString()
@@ -55,7 +56,7 @@ internal data class StoredSignIn(val account: Account, val deviceId: String, val
 
         private fun serversOf(json: JSONArray): List<IceServer> = List(json.length()) { serverOf(json.getJSONObject(it)) }
 
-        /** A sign-in saved before the settings of encryption or ICE existed has none of them: they are Off. An unknown one throws. */
+        /** A sign-in saved before the settings of encryption, ICE or network changes existed has none of them: they are off. An unknown one throws. */
         fun fromJson(text: String): StoredSignIn {
             val json = JSONObject(text)
             return StoredSignIn(
@@ -71,6 +72,7 @@ internal data class StoredSignIn(val account: Account, val deviceId: String, val
                     keyExchange = if (json.has("key_exchange")) KeyExchange.valueOf(json.getString("key_exchange")) else KeyExchange.Sdes,
                     ice = if (json.has("ice")) Ice.valueOf(json.getString("ice")) else Ice.Off,
                     iceServers = if (json.has("ice_servers")) serversOf(json.getJSONArray("ice_servers")) else emptyList(),
+                    followsNetworkChanges = json.has("follows_network_changes") && json.getBoolean("follows_network_changes"),
                 ),
                 json.getString("device_id"),
                 json.getString("secret"),

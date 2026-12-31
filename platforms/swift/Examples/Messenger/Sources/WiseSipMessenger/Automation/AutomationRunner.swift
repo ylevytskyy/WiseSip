@@ -123,6 +123,7 @@ import WiseSip
         model.accounts.keyExchange = options.keyExchange ?? .sdes
         model.accounts.ice = options.ice ?? .off
         model.accounts.iceServers = options.iceServers
+        model.accounts.followsNetworkChanges = options.followNetwork
         await model.accounts.restoreAtLaunch()
         if let account = options.account {
             user = account.user

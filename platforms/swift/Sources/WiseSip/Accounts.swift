@@ -123,12 +123,17 @@ import Observation
 
     /// `microphoneToneHz` non-zero: the Bridge's microphone is that tone (for tests and demos).
     public convenience init(media: MediaOptions = .automatic, microphoneToneHz: UInt32 = 0) throws(PhoneError) {
+        try self.init(media: media, microphoneToneHz: microphoneToneHz, networks: systemNetworks)
+    }
+
+    /// The phones of accounts that follow the device's networks watch `networks`.
+    convenience init(media: MediaOptions, microphoneToneHz: UInt32 = 0, networks: @escaping NetworkSource) throws(PhoneError) {
         let bridge = try BridgeCore(playbackRate: 48000, toneHz: microphoneToneHz)
         self.init(bridge: bridge, media: media, makeCoreFor: { account, messageTypes, endToEnd throws(PhoneError) in
             guard let handle = bridge.handle else { throw .stopped }
             return try CoreBridge(
                 config: CoreConfig(account: account, messageTypes: messageTypes, bridge: handle, endToEnd: endToEnd),
-                save: endToEnd?.save)
+                save: endToEnd?.save, networks: networks)
         })
     }
 

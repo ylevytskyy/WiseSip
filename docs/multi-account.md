@@ -199,8 +199,8 @@ is imported (Python; it checks each one at load), an `UnsatisfiedLinkError` that
 
 ## Limits
 
-- On a real iPhone only the two-account check has run (`scripts/verify-ios-device.sh`, iPhone 11 Pro, with a tone in place of the
-  microphone); nothing was run on a real Android phone yet (`scripts/verify-android-device.sh` has not passed). This text promises nothing about device audio, CallKit (also with an `Accounts`) or Android Telecom with several calls. The
+- Of several accounts, only the two-account check has run on a real iPhone (`scripts/verify-ios-device.sh`, iPhone 11 Pro, with a tone in place of the
+  microphone), and nothing on a real Android phone yet (`scripts/verify-android-device.sh` has not passed). This text promises nothing about device audio, CallKit (also with an `Accounts`) or Android Telecom with several calls. The
   device audio of `WiseSip.Windows` is tested with fake drivers only.
 - A caller's BYE while the callee still rings gets 481, and the callee goes on ringing until its user acts or a CANCEL comes.
 - While the phone registers, an incoming call is kept and rings once the phone is registered. At most 4 are kept; normally one rings

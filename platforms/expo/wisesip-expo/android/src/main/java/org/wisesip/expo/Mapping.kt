@@ -126,6 +126,7 @@ fun accountPayload(account: Account): Map<String, Any?> = linkedMapOf(
     "iceServers" to account.iceServers.map {
         linkedMapOf("kind" to iceServerKindName(it.kind), "host" to it.host, "port" to it.port, "user" to it.user, "password" to it.password)
     },
+    "followsNetworkChanges" to account.followsNetworkChanges,
 )
 
 /** `off`, `on`, `relayOnly`. */
@@ -182,6 +183,7 @@ fun transportName(transport: Transport): String = when (transport) {
 fun accountOf(
     user: String, password: String, domain: String, port: Int, transport: String, outboundProxy: String?, caFile: String? = null,
     mediaEncryption: String = "off", keyExchange: String = "sdes", ice: String = "off", iceServers: List<IceServer> = emptyList(),
+    followsNetworkChanges: Boolean = false,
 ): Account {
     val mapped = when (transport) {
         "tls" -> Transport.Tls
@@ -193,6 +195,7 @@ fun accountOf(
     val way = Ice.entries.find { iceName(it) == ice } ?: throw PhoneRefused(PhoneError.InvalidArgument)
     return Account(
         user, password, domain, port.coerceIn(0, 65535), mapped, outboundProxy, caFile, encryption, keys, way, iceServers,
+        followsNetworkChanges,
     )
 }
 

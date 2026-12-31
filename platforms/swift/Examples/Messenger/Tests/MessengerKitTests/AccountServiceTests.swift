@@ -47,9 +47,11 @@ import WiseSip
         let turn = Phone.ICEServer(.turnUDP, host: "192.0.2.7", user: "anna", password: "turn-word")
         r.service.ice = .relayOnly
         r.service.iceServers = [turn]
+        r.service.followsNetworkChanges = true
         try await r.service.save(AccountService.newProfile(user: "1212", domain: "127.0.0.1"), password: "pw")
         #expect(r.fake.added.map(\.account.ice) == [.off, .relayOnly])
         #expect(r.fake.added.map(\.account.iceServers) == [[], [turn]])
+        #expect(r.fake.added.map(\.account.followsNetworkChanges) == [false, true])
     }
 
     // 1

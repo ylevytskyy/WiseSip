@@ -294,13 +294,34 @@ stops then: `Stopped` is its last event, and its calls end. With the setting bel
 TLS, with every kind of keys.
 
 **What we tried:** calls with ICE through Asterisk from behind one router to behind another, over UDP and TCP without keys, and over TLS
-with DTLS keys and video. Calls without ICE and those with keys in the description moved only in tests on one machine. Not tried yet:
-a call that goes through a TURN server, one with DTLS keys but without ICE, and a move between a network with IPv4 and one that has IPv6
-only.
+with DTLS keys and video. On an Android emulator, a video call through a TURN server over UDP went on from Wi-Fi to the mobile network and back.
+On a real iPhone and a real Samsung phone, calls with ICE over TLS without media keys went on when Wi-Fi was switched off by hand, with less
+than 10 s without sound; with the setting off they died. Those were our sample apps, open on the screen, with made-up sound instead of the
+microphone, and each kind of call was made only once or twice. Calls without ICE and those with keys in the description moved only in tests on one
+machine. Not tried yet: a call with DTLS keys but without ICE; on real phones also a call with media keys, the way back to Wi-Fi, and
+Expo on Android. A move between a network with IPv4 and one that has IPv6 only was not tested as such. The iPhone's mobile network may have
+been one: there it reached the server by a host name, but not by its IPv4 address.
 
-**The app has to say it.** Nothing in WiseSip watches the networks of the device yet. Turn the setting on when the phone starts, and call the
-function each time the device can use another network. Don't wait for the phone to notice: over TCP and TLS it can take long until a
-connection to a network that is gone counts as lost.
+**In Swift, Kotlin and Expo the setting is all.** The SDK watches the networks of the device itself, for as long as the phone runs:
+
+| | The setting |
+| --- | --- |
+| Swift | `followsNetworkChanges: true` in the `Account` |
+| Kotlin | `followsNetworkChanges = true` in the `Account` |
+| Expo | `followsNetworkChanges: true` in the account |
+
+- **What counts as another network:** the one that the system now prefers is another one, or all addresses of the device in it are new. A
+  network that comes back after there was none counts as well. An address that comes beside a kept one does not, nor does the loss of a
+  network: the phone waits for the next.
+- **On Android** the SDK's manifest declares `ACCESS_NETWORK_STATE`, which is granted at install without a prompt. The phone needs a
+  `Context` for it: `Phone.register` and `Accounts` without one refuse such an account with `PhoneError.InvalidArgument`.
+- **An app that iOS or Android has suspended** sees no change until it runs again.
+- **An older native part of the Expo module** refuses an account with the setting with `unsupported`.
+- **An account that was saved** by an earlier version has it off.
+
+**With C, .NET and Python the app has to say it.** Nothing there watches the networks of the device. Turn the setting on when the phone
+starts, and call the function each time the device can use another network. Don't wait for the phone to notice: over TCP and TLS it can
+take long until a connection to a network that is gone counts as lost.
 
 | | The setting | Another network is there |
 | --- | --- | --- |
@@ -308,14 +329,15 @@ connection to a network that is gone counts as lost.
 | .NET | `FollowsNetworkChanges = true` in the `Account` | `phone.NetworkChanged()` |
 | Python | `follows_network_changes=True` for `Phone` or `Account` | `phone.network_changed()` |
 
-The Swift, Kotlin and Expo SDKs and the `wisesip` CLI do not have it yet.
+The `wisesip` CLI does not have it.
 
 - **The phone connects anew,** from a new socket, and registers again: the app gets another "registered" event. It takes its old address back,
   so that a new call does not ring there.
 - **Each call goes on:** the phone sends the far end a new description, with its new address and, with ICE, new credentials and candidates.
-  In our tests with Asterisk the sound was nearly always back within 0.3 s, with DTLS keys and video too, and the keys stayed the same.
-  Where the other phone of the call changed networks as well, and came back 1 s later, it took up to 1.5 s.
-- **Without a connection the phone waits 30 s** for the app to say so, or since the app last said so, and tries to connect until
+  In our tests between routers with Asterisk the sound was nearly always back within 0.3 s, with DTLS keys and video too, and the keys
+  stayed the same. Where the other phone of the call changed networks as well, and came back 1 s later, it took up to 1.5 s.
+  On the two real phones the sound was away for up to about 2 s at a time.
+- **Without a connection the phone waits 30 s** for the word of another network, or since the last one, and tries to connect until
   then. After that it stops as without the setting. Over UDP there is no connection to lose: the phone stops when a registration gets no
   answer for 32 s. Several networks in a row are one move, to the last.
 - **A call without sound still ends** after the time of its media timeout, 30 s by default, as [above](#when-the-way-is-lost). So does one whose far end
@@ -526,8 +548,10 @@ async with Phone("1001", secret, "sip.example.com", ice="on", ice_servers=server
 
 ## Limits
 
-- **On iOS and Android a call does not move to another network yet,** nor with the CLI. In C, .NET and Python the app itself has to
-  [say when to](#when-the-phone-changes-networks).
+- **With the CLI a call does not move to another network.** In C, .NET and Python the app itself has to
+  [say when to](#when-the-phone-changes-networks). On iOS and Android it has been tried on one real phone each, from Wi-Fi to mobile data.
+  On iOS the SDK does not notice a change to another Wi-Fi network where the device has the same address as before, unless iOS reports
+  mobile data, or no network at all, in between.
 - **Tested with** Linux routers, coturn 4.18, Asterisk 22 and WiseSip itself at the far end. Other routers, TURN servers, PBXs and phones have not been tried.
 - **One address of each family:** a phone offers the address from which it reaches its SIP server and, of the other family, that of its default
   route. If the way to the SIP server is a VPN, the far end learns the phone's address in it. It offers none of any other network: two phones that
@@ -615,6 +639,9 @@ Android emulator, with "relay only": through an Asterisk and a coturn of its own
 relay alone, all of its media goes through it, and each end gets the sound and the pictures of the other. The Expo app then makes a second call
 with a TURN server that its phone was given while it ran. `scripts/verify-sdks.sh ice-dotnet ice-python` makes the same call from a small
 program on the .NET SDK, in Docker, and one on the Python SDK, on this machine. Each must also hear the tone of the other end.
+
+`scripts/verify-sdks.sh move-kotlin` switches the Wi-Fi of an Android emulator off during a call and on again 15 s later. After both changes the app
+and the far end must hear each other again within 10 s, in the same call; with the setting off that call must end.
 
 The code is in `crates/wisesip-ice` (STUN, TURN and the ICE agent, with no sockets), `crates/wisesip-sdp/src/ice.rs`,
 `crates/wisesip-core/src/ice.rs`, `crates/wisesip-core/src/gather.rs`,

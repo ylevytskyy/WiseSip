@@ -18,7 +18,9 @@ import WiseSip
             "--data-dir", "/tmp/run-1", "--account", "1211:test1211@127.0.0.1:5071", "--transport", "tls",
             "--ca-file", "/tmp/ca.pem", "--synthetic", "--appearance", "dark", "--lang", "uk",
             "--media-encryption", "required", "--key-exchange", "dtls", "--ice", "relayOnly", "--turn", "anna:turn-word@192.0.2.7:3479",
+            "--follow-network",
         ])
+        #expect(options.followNetwork)
         #expect(options.mediaEncryption == .required)
         #expect(options.keyExchange == .dtls)
         #expect(options.ice == .relayOnly)

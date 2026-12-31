@@ -72,6 +72,11 @@ export interface NativeWiseSipIce {
   setIceServers(phone: PhoneId, servers: IceServer[]): Promise<void>;
 }
 
+/** What a native module that can follow network changes has; an older one would take the setting for nothing. */
+export interface NativeWiseSipNetworkChanges {
+  readonly followsNetworkChanges: boolean;
+}
+
 export interface NativeWiseSip {
   /** `microphoneToneHz` 0: none given (the module's own tone). */
   createAccounts(media: MediaMode, microphoneToneHz: number): Promise<void>;
@@ -141,10 +146,11 @@ async function refused<T>(call: Promise<T>): Promise<T> {
 /**
  * `native` may be a module older than this file. Without the messaging functions each messaging command rejects
  * `PhoneException('unsupported')`; without ICE so do `setIceServers` and an account with `ice`: that module would drop the
- * setting in silence, and a `relayOnly` phone would show its addresses.
+ * setting in silence, and a `relayOnly` phone would show its addresses. An account with `followsNetworkChanges` is refused in the
+ * same way by a module that cannot follow them.
  */
 export function createPhone(
-  native: NativeWiseSip & Partial<NativeWiseSipMessaging & NativeWiseSipIce>,
+  native: NativeWiseSip & Partial<NativeWiseSipMessaging & NativeWiseSipIce & NativeWiseSipNetworkChanges>,
 ): WiseSipPhone & WiseSipMessaging & WiseSipIce {
   type Later = NativeWiseSipMessaging & NativeWiseSipIce;
   const later = <K extends keyof Later>(name: K) =>
@@ -152,12 +158,13 @@ export function createPhone(
       const fn = native[name] as ((...a: unknown[]) => unknown) | undefined;
       return (fn ? refused(fn.apply(native, args) as Promise<unknown>) : Promise.reject(new PhoneException('unsupported'))) as ReturnType<Later[K]>;
     };
-  const checkIce = ({ ice }: Account) => {
+  const checkSettings = ({ ice, followsNetworkChanges }: Account) => {
+    if (followsNetworkChanges && !native.followsNetworkChanges) throw new PhoneException('unsupported');
     if (ice !== undefined && ice !== 'off' && !native.setIceServers) throw new PhoneException('unsupported');
   };
   return {
     addWithEndToEnd: async (account, namespace) => {
-      checkIce(account);
+      checkSettings(account);
       return later('addWithEndToEnd')(account, namespace);
     },
     sendText: async (phone, to, text) => {
@@ -176,7 +183,7 @@ export function createPhone(
     list: () => refused(native.list()),
     calls: async () => (await refused(native.calls())).map(callInfoOf),
     add: async (account) => {
-      checkIce(account);
+      checkSettings(account);
       return refused(native.add(account));
     },
     remove: (phone) => refused(native.remove(phone)),

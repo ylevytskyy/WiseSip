@@ -69,6 +69,16 @@ describe('startApp', () => {
     expect(add.mock.calls.map(([a]) => [a.user, a.mediaEncryption, a.keyExchange])).toEqual([['1221', 'required', 'dtls']]);
   });
 
+  it.each(['', '&script=wait=1'])('the saved accounts follow network changes when the launch says so (%s)', async (more) => {
+    const r = rig(query(`?follow-network=1${more}`));
+    r.store.saveProfile(AccountService.newProfile('1221', 'sim.test'));
+    await r.secrets.setPassword('test1221', '1221');
+    const add = jest.spyOn(r.phone, 'addWithEndToEnd').mockResolvedValue({ phone: '1221@sim.test', newIdentity: false });
+    await r.start();
+    await pass(r.time, 1_000);
+    expect(add.mock.calls.map(([a]) => a.followsNetworkChanges)).toEqual([true]);
+  });
+
   it.each(['', '&script=wait=1'])('the ICE of the launch and its TURN server are those of the saved accounts too (%s)', async (more) => {
     const r = rig(query(`?ice=relayOnly&turn=anna:turn-word@192.0.2.7:3479${more}`));
     r.store.saveProfile(AccountService.newProfile('1221', 'sim.test'));

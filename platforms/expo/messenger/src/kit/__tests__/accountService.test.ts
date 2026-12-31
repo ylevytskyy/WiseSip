@@ -73,6 +73,16 @@ describe('AccountService', () => {
     expect(r.fake.added.map((a) => [a.account.mediaEncryption, a.account.keyExchange])).toEqual([[undefined, undefined], ['required', 'dtls']]);
   });
 
+  it('starts an account that follows network changes when the run says so, and again when that changed', async () => {
+    const r = rig();
+    const profile = newProfile('1211', '127.0.0.1');
+    await r.service.save(profile, 'pw');
+    r.service.followsNetworkChanges = true;
+    await r.service.save(profile, 'pw', { editing: true });
+    await r.service.save(profile, 'pw', { editing: true });
+    expect(r.fake.added.map((a) => a.account.followsNetworkChanges)).toEqual([undefined, true]);
+  });
+
   it('starts an account with the ICE of the run, and again when the servers changed', async () => {
     const r = rig();
     const profile = newProfile('1211', '127.0.0.1');

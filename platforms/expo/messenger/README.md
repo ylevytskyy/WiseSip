@@ -36,7 +36,7 @@ scripts/run-expo-messenger.sh --android
 ## Launch options
 
 The gate drives the app with a query: launch arguments on iOS, the link `wisesip-messenger://launch?<query>` on Android, the address on the web. Keys:
-- `data-dir`, `account`, `transport`, `ca-file`, `ca-pem`, `media-encryption`, `key-exchange`, `ice`, `turn`, `turn-later`, `synthetic`, `appearance`, `lang`, `seed`, `shots-dir`;
+- `data-dir`, `account`, `transport`, `ca-file`, `ca-pem`, `media-encryption`, `key-exchange`, `ice`, `turn`, `turn-later`, `follow-network`, `synthetic`, `appearance`, `lang`, `seed`, `shots-dir`;
 - `script`: steps such as `wait`, `text`, `call`, `call-audio`, `answer`, `accept-key`, `open`, `screen`, `screenshot`, `hang-up`, `quit`.
 
 The full grammar is in `src/kit/launchOptions.ts`.
