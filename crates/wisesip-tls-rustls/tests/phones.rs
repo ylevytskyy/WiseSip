@@ -11,7 +11,9 @@ use tokio_rustls::{
         HandshakeKind, ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer,
     },
 };
-use wisesip_core::{Driver, TlsError, TlsErrorKind, TlsTransport};
+#[cfg(target_os = "android")]
+use wisesip_core::TlsErrorKind;
+use wisesip_core::{Driver, TlsError, TlsTransport};
 use wisesip_tls_rustls::RustlsProvider;
 
 /// A CA of that name, and a TLS server with a certificate of it that tells how each handshake went.
