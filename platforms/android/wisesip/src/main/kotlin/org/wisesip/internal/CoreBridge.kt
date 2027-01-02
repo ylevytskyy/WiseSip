@@ -597,7 +597,7 @@ internal class NativeCoreBridge private constructor(
     override fun answer(call: Long, video: Boolean) = withPhone { check(Native.answer(it, call, video)) }
     override fun decline(call: Long) = withPhone { check(Native.decline(it, call)) }
     override fun hangUp(call: Long) = withPhone { check(Native.hangUp(it, call)) }
-    override fun hold(call: Long) = withPhone { check(Native.hold(it, call)) }
+    override fun hold(call: Long) = withPhone { check(Native.resume(it, call)) }
     override fun resume(call: Long) = withPhone { check(Native.resume(it, call)) }
     override fun sendDtmf(call: Long, digits: String) = withPhone { check(Native.sendDtmf(it, call, digits)) }
     override fun setMuted(muted: Boolean) = withPhone { check(Native.setMuted(it, muted)) }

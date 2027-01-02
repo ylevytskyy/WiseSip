@@ -14,7 +14,7 @@ public static class CallClock
         var h = total / 3600;
         var m = total % 3600 / 60;
         var s = total % 60;
-        var ss = s < 10 ? "0" + s.ToString(CultureInfo.InvariantCulture) : s.ToString(CultureInfo.InvariantCulture);
+        var ss = s < 10 ? "" + s.ToString(CultureInfo.InvariantCulture) : s.ToString(CultureInfo.InvariantCulture);
         if (h == 0) return m.ToString(CultureInfo.InvariantCulture) + ":" + ss;
         var mm = m < 10 ? "0" + m.ToString(CultureInfo.InvariantCulture) : m.ToString(CultureInfo.InvariantCulture);
         return h.ToString(CultureInfo.InvariantCulture) + ":" + mm + ":" + ss;

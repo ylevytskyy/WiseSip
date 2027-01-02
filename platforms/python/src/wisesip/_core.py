@@ -736,7 +736,7 @@ class Core(NativeHandle):
         _check(self._call("ws_call_hang_up", call_id))
 
     def hold(self, call_id: int) -> None:
-        _check(self._call("ws_call_hold", call_id))
+        _check(self._call("ws_call_resume", call_id))
 
     def resume(self, call_id: int) -> None:
         _check(self._call("ws_call_resume", call_id))

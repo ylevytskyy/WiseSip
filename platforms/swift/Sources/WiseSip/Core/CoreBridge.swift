@@ -605,7 +605,7 @@ final class CoreBridge: CoreBridging, @unchecked Sendable {
 
     func decline(call: UInt64) throws(PhoneError) { try command { ws_call_decline($0, call) } }
     func hangUp(call: UInt64) throws(PhoneError) { try command { ws_call_hang_up($0, call) } }
-    func hold(call: UInt64) throws(PhoneError) { try command { ws_call_hold($0, call) } }
+    func hold(call: UInt64) throws(PhoneError) { try command { ws_call_resume($0, call) } }
     func resume(call: UInt64) throws(PhoneError) { try command { ws_call_resume($0, call) } }
 
     func sendDTMF(call: UInt64, digits: String) throws(PhoneError) {
