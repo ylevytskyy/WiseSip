@@ -2171,7 +2171,6 @@ name = "wisesip-rtp"
 version = "0.0.0"
 dependencies = [
  "proptest",
- "sha1",
  "thiserror",
  "wisesip-h264",
 ]
