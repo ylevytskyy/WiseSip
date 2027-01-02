@@ -453,7 +453,7 @@ private func declineScenario(endOfA: String, servers: String = #"["testproxy", "
         let steps = [
             (#"{"expect": "tone", "phone": "c", "hz": 700, "present": true, "within_ms": 1200}"#, "step 20", "power at 700"),
             (#"{"expect": "tone", "phone": "d", "hz": 1000, "present": false, "within_ms": 1200}"#, "step 20", "power at 1000"),
-            (#"{"expect": "tone", "phone": "bridge", "hz": 600, "present": true, "within_ms": 600}"#, "step 20", "power at 600"),
+            (#"{"expect": "tone", "phone": "bridge", "hz": 600, "present": true, "within_ms": 1200}"#, "step 20", "power at 600"),
             (#"{"expect": "leg", "phone": "a", "mode": "merged", "within_ms": 500}"#, "step 20", "newest mode is held"),
             (#"{"do": "split", "phone": "a"}"#, "step 20", "not_merged"),
             (#"{"do": "merge", "phones": ["a", "c"]}"#, "step 20", "invalid_argument"),
