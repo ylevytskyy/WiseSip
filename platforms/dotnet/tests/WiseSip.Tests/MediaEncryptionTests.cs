@@ -16,14 +16,31 @@ public sealed class MediaEncryptionTests
     /// <summary>A server that only listens: what reaches it was sent.</summary>
     private sealed class Silent : IDisposable
     {
-        private readonly UdpClient _udp = new(new IPEndPoint(IPAddress.Loopback, 0));
+        private readonly UdpClient _udp;
         private readonly TcpListener _tcp;
 
+        /// <summary>
+        /// Listens over TCP and UDP on one number. The system names a number that is free for TCP; where UDP may not have
+        /// it (Windows keeps whole ranges of numbers, other ones for each), another number is tried.
+        /// </summary>
         public Silent()
         {
-            Port = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
-            _tcp = new TcpListener(IPAddress.Loopback, Port);
-            _tcp.Start();
+            for (int left = 100; ; left--)
+            {
+                var tcp = new TcpListener(IPAddress.Loopback, 0);
+                tcp.Start();
+                int port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+                try
+                {
+                    _udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
+                    (_tcp, Port) = (tcp, port);
+                    return;
+                }
+                catch (SocketException) when (left > 0)
+                {
+                    tcp.Dispose();
+                }
+            }
         }
 
         public int Port { get; }

@@ -11,7 +11,7 @@
 #     freshness by file times, so two checkouts mounted at /work would otherwise share stale output;
 #   - no Docker socket: nothing in the container calls docker (the PBX checks run on the host).
 # Inside, it builds libwisesip.so, wisesip-testproxy and target/abi-layout.txt (scripts/abi-layout.sh, under gcc),
-# copies the library to platforms/dotnet/artifacts/native/linux-arm64/, sets WISESIP_ABI_LAYOUT to the layout file and
+# copies the library to platforms/dotnet/artifacts/native/linux-arm64/ (linux-x64/ on x86-64), sets WISESIP_ABI_LAYOUT to the layout file and
 # runs `dotnet <arguments>` in platforms/dotnet. WISESIP_TEST_* of the environment are passed through.
 # WISESIP_DOTNET_NETWORK: the Docker network the container joins (default: Docker's own), to call from the PBX's.
 # --with-testproxy runs that dotnet command under scripts/with-testproxy.sh, which starts the proxy inside the
