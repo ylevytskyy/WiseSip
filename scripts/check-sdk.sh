@@ -65,7 +65,9 @@ case "$sdk" in
     need swift
     scripts/build-apple-xcframework.sh --macos-only
     swift build --package-path platforms/swift --build-tests
-    tests scripts/with-testproxy.sh swift test --package-path platforms/swift
+    # One after another on GitHub: its Macs are slow, and over 300 tests at once share one main thread there.
+    # shellcheck disable=SC2086 # no argument at all when CI is not set
+    tests scripts/with-testproxy.sh swift test ${CI:+--no-parallel} --package-path platforms/swift
     ;;
   kotlin)
     [[ -n "${ANDROID_HOME:-}" ]] || setup_error "ANDROID_HOME is not set"
