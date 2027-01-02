@@ -257,7 +257,7 @@ namespace WiseSip.Internal
         public void Answer(ulong call, bool video) => Run(h => NativeMethods.ws_call_answer(h, call, video));
         public void Decline(ulong call) => Run(h => NativeMethods.ws_call_decline(h, call));
         public void HangUp(ulong call) => Run(h => NativeMethods.ws_call_hang_up(h, call));
-        public void Hold(ulong call) => Run(h => NativeMethods.ws_call_hold(h, call));
+        public void Hold(ulong call) => Run(h => NativeMethods.ws_call_resume(h, call));
         public void Resume(ulong call) => Run(h => NativeMethods.ws_call_resume(h, call));
         public void SendDtmf(ulong call, string digits) => Run(h => NativeMethods.ws_call_send_dtmf(h, call, digits));
         public void SetMuted(bool muted) => Run(h => NativeMethods.ws_phone_set_muted(h, muted));
