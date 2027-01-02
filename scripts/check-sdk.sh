@@ -57,8 +57,10 @@ fi
 mkdir -p .logs
 # The tests must use the proxy that is started here, not a server of the caller.
 unset WISESIP_TEST_SERVER WISESIP_TEST_SERVER_KIND WISESIP_TEST_USERS WISESIP_PBX_TLS WISESIP_TEST_REAL_DEVICES
-# tests <command...>: shows the output and keeps it for the judge.
-tests() { "$@" 2>&1 | tee "$log" || fail "the tests (log: $log)"; }
+# tests <command...>: shows the output and adds it to the log for the judge. Where a Core that tells no answer of a call
+# leaves the other tests waiting past the job's time (Swift, Python), the scenarios go first: they name what is wrong.
+: >"$log"
+tests() { "$@" 2>&1 | tee -a "$log" || fail "the tests (log: $log)"; }
 
 case "$sdk" in
   swift)
@@ -67,7 +69,9 @@ case "$sdk" in
     swift build --package-path platforms/swift --build-tests
     # One after another on GitHub: its Macs are slow, and over 300 tests at once share one main thread there.
     # shellcheck disable=SC2086 # no argument at all when CI is not set
-    tests scripts/with-testproxy.sh swift test ${CI:+--no-parallel} --package-path platforms/swift
+    for part in --filter --skip; do
+      tests scripts/with-testproxy.sh swift test ${CI:+--no-parallel} --package-path platforms/swift $part '^WiseSipConformanceTests\.'
+    done
     ;;
   kotlin)
     [[ -n "${ANDROID_HOME:-}" ]] || setup_error "ANDROID_HOME is not set"
@@ -93,7 +97,8 @@ case "$sdk" in
     scripts/abi-layout.sh
     scripts/build-python-sdk.sh
     # -s shows the runner's lines. The tests start the proxy themselves.
-    tests uv run --locked --project platforms/python pytest -s -rs platforms/python/tests
+    tests uv run --locked --project platforms/python pytest -s -rs platforms/python/tests/conformance
+    tests uv run --locked --project platforms/python pytest -s -rs platforms/python/tests --ignore platforms/python/tests/conformance
     ;;
 esac
 judge
