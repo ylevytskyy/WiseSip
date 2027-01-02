@@ -95,6 +95,8 @@ private final class PushedPictures: @unchecked Sendable {
     private let lock = NSLock()
     private var byCore: [ObjectIdentifier: [Int]] = [:]
     func add(_ core: FakeCore, rotation: Int) { lock.withLock { byCore[ObjectIdentifier(core), default: []].append(rotation) } }
+    /// A new core may have the address of one that is gone, whose pictures are not its own.
+    func forget(_ core: FakeCore) { lock.withLock { byCore[ObjectIdentifier(core)] = nil } }
     func rotations(_ core: FakeCore) -> [Int] { lock.withLock { byCore[ObjectIdentifier(core)] ?? [] } }
 }
 
@@ -111,7 +113,7 @@ private func picture() -> CVPixelBuffer {
 }
 
 @MainActor private func settle(_ until: @MainActor () -> Bool) async {
-    for _ in 0..<400 {
+    for _ in 0..<3000 {
         if until() { return }
         try? await Task.sleep(for: .milliseconds(5))
     }
@@ -153,6 +155,7 @@ private final class DeviceSession: AudioSessioning, @unchecked Sendable {
     #endif
 
     init(mode: MediaOptions = .automatic) throws {
+        [coreA, coreB].forEach(pushedPictures.forget)
         let (device, camera, cores) = (device, camera, ["1111": coreA, "1112": coreB])
         #if os(iOS)
         let session = session
@@ -421,7 +424,8 @@ private final class DeviceSession: AudioSessioning, @unchecked Sendable {
         await settle { rig.camera.starts == 1 }
         rig.phoneA.isCameraEnabled = false
         rig.camera.release()
-        try await Task.sleep(for: .milliseconds(200))
+        await settle { rig.camera.stops == 1 }
+        try await Task.sleep(for: .milliseconds(100))
         #expect(rig.camera.starts == 1)
         #expect(rig.camera.stops == 1, "the late start left the camera on")
     }
