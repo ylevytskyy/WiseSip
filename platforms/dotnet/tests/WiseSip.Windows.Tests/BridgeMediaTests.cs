@@ -928,8 +928,9 @@ public sealed class BridgeMediaTests
         Task stop = rig.Accounts.StopAsync();
         await Until(() => rig.Audio.Stops == 1, "the microphone closes");
         opening.Release();
+        await Until(() => rig.Camera.Stops == 1, "the camera closes once it has opened"); // its turn comes after the microphone's
         await rig.Media.IdleAsync();
-        Assert.Equal((1, 1), (rig.Camera.Starts, rig.Camera.Stops)); // closed as soon as it had opened
+        Assert.Equal((1, 1), (rig.Camera.Starts, rig.Camera.Stops));
         alice.IsCameraEnabled = false;
         alice.IsCameraEnabled = true;
         rig.Alice.Inner.SendCall(CoreChange.Resumed, Live(1));
