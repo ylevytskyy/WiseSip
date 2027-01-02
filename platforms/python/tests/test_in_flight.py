@@ -1346,6 +1346,12 @@ class Switches(FakeCore):
         self.camera_enabled = bool(getattr(enabled, "value", enabled))
 
 
+def trace_opcodes() -> None:
+    """Python 3.12 reports no bytecode in a process's first trace, unless a frame asked for
+    bytecodes before `sys.settrace`."""
+    sys._getframe().f_trace_opcodes = True
+
+
 def at_step(number: int, outer: Callable[[], object], inner: Callable[[], object]) -> bool:
     """Run `outer` and, just before the bytecode `number` of phone.py that it runs, all of
     `inner`, as another thread could. False when `outer` has no such bytecode."""
@@ -1365,6 +1371,7 @@ def at_step(number: int, outer: Callable[[], object], inner: Callable[[], object
         return trace
 
     before = sys.gettrace()
+    trace_opcodes()
     sys.settrace(trace)
     try:
         outer()
@@ -1699,6 +1706,7 @@ def at_each_step(
 
         raised: BaseException | None = None
         before = sys.gettrace()
+        trace_opcodes()
         sys.settrace(trace)
         try:
             outer()
