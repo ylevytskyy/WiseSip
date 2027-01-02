@@ -1356,7 +1356,7 @@ fn run_step(
                         Target::Phone(other) => server.users[*other].0.clone(),
                         Target::Literal(t) => t.clone(),
                     };
-                    let (status, id) = slots[*phone].side().map_err(&at)?.dial(&target, *video);
+                    let (status, id) = slots[*phone].side().map_err(at)?.dial(&target, *video);
                     if status == WS_OK {
                         slots[*phone].dialled = id;
                     }
@@ -1369,7 +1369,7 @@ fn run_step(
                 } => {
                     let target = server.users[*to].0.clone();
                     let slot = &slots[*phone];
-                    let side = slot.side().map_err(&at)?;
+                    let side = slot.side().map_err(at)?;
                     let (target_c, text_c) = (
                         CString::new(target).map_err(|e| at(e.to_string()))?,
                         CString::new(text.as_str()).map_err(|e| at(e.to_string()))?,
@@ -1441,7 +1441,7 @@ fn run_step(
                 }
                 Action::Stop => {
                     let slot = &mut slots[*phone];
-                    slot.side().map_err(&at)?;
+                    slot.side().map_err(at)?;
                     let status = slot.side.as_mut().unwrap().stop();
                     check(status, "stop")
                 }
@@ -1488,7 +1488,7 @@ fn run_step(
                         .as_ref()
                         .ok_or_else(|| at("no bridge was started".to_string()))?;
                     let phone_ptr =
-                        |phone: usize| slots[phone].side().map(|side| side.phone).map_err(&at);
+                        |phone: usize| slots[phone].side().map(|side| side.phone).map_err(at);
                     let status = unsafe {
                         match action {
                             Action::Merge { phones } => {
@@ -1507,7 +1507,7 @@ fn run_step(
                 }
                 _ => {
                     let slot = &slots[*phone];
-                    let side = slot.side().map_err(&at)?;
+                    let side = slot.side().map_err(at)?;
                     let id = slot.newest_id();
                     let status = unsafe {
                         match action {
@@ -1659,7 +1659,7 @@ fn run_step(
                         }
                     }
                     Expect::Leg { mode } => {
-                        let phone = slot.side().map_err(&at)?.phone as usize;
+                        let phone = slot.side().map_err(at)?.phone as usize;
                         let newest = bridge
                             .as_ref()
                             .ok_or_else(|| at("no bridge was started".to_string()))?
