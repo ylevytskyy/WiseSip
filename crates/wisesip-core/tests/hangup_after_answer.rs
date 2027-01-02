@@ -958,17 +958,44 @@ impl Far {
 /// counts: ports are used again, and a call of another test may still send to this one.
 ///
 /// The socket is not the runtime's, which says that nothing is there until it has been told
-/// otherwise: this one is asked itself.
+/// otherwise. A thread of its own reads it all the time: the pictures that come while a test
+/// sleeps are more than the receive buffer of Linux holds, which drops the rest.
 struct Stream {
     socket: std::net::UdpSocket,
+    /// The port that each packet came from, in the order of their arrival.
+    senders: std::sync::Mutex<std::sync::mpsc::Receiver<u16>>,
     from: u16,
+}
+
+/// Ends the thread that reads a [`Stream`]'s socket.
+const END_OF_STREAM: &[u8] = b"end of stream";
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self
+            .socket
+            .send_to(END_OF_STREAM, ("127.0.0.1", self.port()));
+    }
 }
 
 impl Stream {
     async fn bind() -> Stream {
         let socket = std::net::UdpSocket::bind(LOOPBACK).unwrap();
-        socket.set_nonblocking(true).unwrap();
-        Stream { socket, from: 0 }
+        let reader = socket.try_clone().unwrap();
+        let (sender, senders) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = reader.recv_from(&mut buf) {
+                if &buf[..len] == END_OF_STREAM || sender.send(from.port()).is_err() {
+                    break;
+                }
+            }
+        });
+        Stream {
+            socket,
+            senders: std::sync::Mutex::new(senders),
+            from: 0,
+        }
     }
 
     fn port(&self) -> u16 {
@@ -989,12 +1016,8 @@ impl Stream {
 
     /// How many packets of the phone's have come since the last look.
     fn arrived(&self) -> usize {
-        let mut buf = [0u8; 2048];
-        let mut count = 0;
-        while let Ok((_, from)) = self.socket.recv_from(&mut buf) {
-            count += usize::from(from.port() == self.from);
-        }
-        count
+        let senders = self.senders.lock().unwrap();
+        senders.try_iter().filter(|port| *port == self.from).count()
     }
 
     /// How many packets of the phone's have come since the last look, with all that was sent
@@ -1005,18 +1028,16 @@ impl Stream {
         let own = marker.local_addr().unwrap().port();
         let to = self.socket.local_addr().unwrap();
         marker.send_to(b"marker", to).unwrap();
-        let deadline = Instant::now() + WAIT;
-        let mut buf = [0u8; 2048];
+        let senders = self.senders.lock().unwrap();
         let mut count = 0;
         loop {
-            match self.socket.recv_from(&mut buf) {
-                Ok((_, from)) if from.port() == own => return count,
-                Ok((_, from)) => count += usize::from(from.port() == self.from),
-                Err(_) => {
-                    assert!(Instant::now() < deadline, "the marker does not arrive");
-                    std::thread::sleep(Duration::from_micros(200));
-                }
+            let port = senders
+                .recv_timeout(WAIT)
+                .expect("the marker does not arrive");
+            if port == own {
+                return count;
             }
+            count += usize::from(port == self.from);
         }
     }
 
