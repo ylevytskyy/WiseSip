@@ -45,7 +45,7 @@ is project facts only.
 - Test PBX accounts `1001`/`test1001` and `1003`/`test1003`; `1002` is WebRTC-only.
   The messengers use `1221`–`1224` (`test<n>`) over TLS on port 5071 (CA `docker/asterisk/tls/ca.pem`, git-ignored).
 - `.github/workflows/windows.yml` was written on a Mac; a run on GitHub is the only proof of the Windows parts. It starts
-  on every pull request, and by hand for a branch without one (`gh workflow run windows.yml --ref <branch>`).
+  on every pull request, on `main`, and by hand for a branch without one (`gh workflow run windows.yml --ref <branch>`).
 - Push gateway secrets (APNs `.p8`, FCM) go into `docker/gateway/secrets/`, which is gitignored
   (`docs/push.md`).
 - The Expo sample (`platforms/expo/wise_sip_demo`) must have every feature of the macOS demo (`platforms/swift/Examples/WiseSipDemo`): a gap is a bug, not scope creep. Change Expo first or both. Making Expo the primary sample is undecided: ask before restructuring docs or scripts around it.
