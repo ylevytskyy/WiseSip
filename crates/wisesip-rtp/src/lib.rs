@@ -16,7 +16,4 @@ pub use packet::{RtpError, RtpHeader, RtpPacket, write_rtp};
 pub use rtcp::{ReportBlock, RtcpError, RtcpPacket, parse_rtcp, write_rtcp};
 pub use stats::ReceiveStats;
 
-/// Planted.
-pub fn planted(v: &Vec<u8>) -> usize {
-    v.len()
-}
+pub  fn planted( ) { }
