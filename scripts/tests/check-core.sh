@@ -54,6 +54,9 @@ two::needs_streams'
 
 run "the tests stage tells how many ran and how many it left out" 0 "TESTS listed=5 passed=3 ignored=1 left_out=1" "$GOOD" -- tests
 run "a failing test fails the stage and is named" 1 "test four ... FAILED" "$GOOD" STUB_RED=four -- tests
+printf '# streams\ntwo::needs_streams\ngone' >"$WORK/no-newline"
+run "a last name without a line end counts too" 1 "names no test: gone" "" WISESIP_LEFT_OUT="$WORK/no-newline" -- tests
+run "a missing list fails" 1 "cannot read" "" WISESIP_LEFT_OUT="$WORK/nowhere" -- tests
 run "a name that matches no test fails" 1 "names no test: gone" "$GOOD"$'\ngone' -- tests
 printf '%s\n' four five two::needs_streams >"$WORK/tests-b"
 run "a name that two tests have fails" 1 "names 2 tests: two::needs_streams" "$GOOD" -- tests

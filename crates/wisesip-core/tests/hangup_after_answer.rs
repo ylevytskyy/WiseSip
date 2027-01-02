@@ -1029,10 +1029,11 @@ impl Stream {
         let to = self.socket.local_addr().unwrap();
         marker.send_to(b"marker", to).unwrap();
         let senders = self.senders.lock().unwrap();
+        let deadline = Instant::now() + WAIT;
         let mut count = 0;
         loop {
             let port = senders
-                .recv_timeout(WAIT)
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("the marker does not arrive");
             if port == own {
                 return count;
@@ -1385,10 +1386,10 @@ async fn nothing_is_sent_after_the_hang_up_while_the_bye_waits_for_the_ack() {
     sound.runs("sound").await;
     phone.phone.hang_up(call).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    sound.arrived();
+    sound.sent_before_now();
     // No ACK has come, so the call is not told as over yet: 15 packets' time.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(sound.arrived(), 0, "audio after the hang up");
+    assert_eq!(sound.sent_before_now(), 0, "audio after the hang up");
 }
 
 #[tokio::test]
@@ -1659,12 +1660,16 @@ async fn a_bridged_call_hung_up_before_its_ack_sends_no_sound_or_picture_and_no_
         }
         phone.phone.hang_up(call).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        sound.arrived();
-        pictures.arrived();
+        sound.sent_before_now();
+        pictures.sent_before_now();
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(sound.arrived(), 0, "{routed:?}: sound after the hang up");
         assert_eq!(
-            pictures.arrived(),
+            sound.sent_before_now(),
+            0,
+            "{routed:?}: sound after the hang up"
+        );
+        assert_eq!(
+            pictures.sent_before_now(),
             0,
             "{routed:?}: a picture after the hang up"
         );

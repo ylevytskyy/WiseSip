@@ -52,7 +52,7 @@ is project facts only.
 
 ## Delivery
 - Git: base branch and diff base `origin/main` (public repo `ylevytskyy/WiseSip`); work on a feature branch and merge into `main` through a PR, never commit to `main` directly
-- CI on every pull request: `.github/workflows/core.yml` (the Core on Linux). By hand: `.github/workflows/windows.yml` (the Core's C ABI,
+- CI on every pull request: `.github/workflows/core.yml` (the Core on Linux). By hand, or on a push to two old branches: `.github/workflows/windows.yml` (the Core's C ABI,
   the .NET SDK and the .NET demo on Windows); last green on 2026-12-31 (`96f62890`)
 - Release: unknown (no publishing config found)
 - Deploy target: push gateway Docker image (`docker/gateway`, `scripts/verify-gateway-image.sh`), host unknown; SDKs not published

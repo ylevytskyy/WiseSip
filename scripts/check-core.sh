@@ -7,6 +7,7 @@
 #   tests  every test of the workspace, release build, but those that scripts/core-tests-left-out.txt names: they read the
 #          H.264 streams or JM, which a clean machine does not have. Each name must match exactly one test, and every test
 #          listed must have run, be ignored or be named there, so none goes missing unseen. Needs ffmpeg and python3.
+#          Not seen here: tests built for another system only (Apple, Android, Windows), and how many are marked `ignore`.
 # Exit 0: all pass; 1: a stage failed (the others still run); 2: usage or setup error.
 # shellcheck disable=SC2329  # the stage_* functions are called by name
 set -euo pipefail
@@ -30,11 +31,12 @@ stage_tests() {
   if [[ -z "${WISESIP_G711_READY:-}" ]]; then scripts/audio/make-g711-vectors.sh || return 1; fi
   # An inherited WISESIP_H264_SETS would shrink the conformance test to some of its streams.
   unset WISESIP_H264_SETS
+  [[ -r "$LEFT_OUT" ]] || { echo "cannot read $LEFT_OUT"; return 1; }
   cargo test --workspace --release --locked -- --list >"$WORK/list" || return 1
   sed -n 's/: test$//p' "$WORK/list" >"$WORK/names"
   listed="$(wc -l <"$WORK/names" | tr -d ' ')"
   (( listed > 0 )) || { echo "no test was listed"; return 1; }
-  while IFS= read -r name; do
+  while IFS= read -r name || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
     hits="$(grep -cFx -- "$name" "$WORK/names" || true)"
     case "$hits" in
