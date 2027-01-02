@@ -74,11 +74,6 @@ fn state_number(state: CallState) -> i32 {
     }
 }
 
-/// Planted fault: the Core does not report that the far end rings.
-fn call_state_is_told() -> bool {
-    false
-}
-
 /// What a call event adds to the call as the state has it.
 struct Detail {
     state: i32,
@@ -115,13 +110,14 @@ fn call_change(
         PhoneEvent::Ringing { .. } => {
             let ringing = after.is_some_and(|c| c.state == CallState::Ringing);
             let was_calling = before.is_some_and(|c| c.state == CallState::Calling);
-            if ringing && was_calling && call_state_is_told() {
+            if ringing && was_calling {
                 live(WS_CHANGE_RINGING)
             } else {
                 None
             }
         }
-        PhoneEvent::Answered { .. } => live(WS_CHANGE_ANSWERED),
+        // Planted fault: the Core does not report that a call was answered.
+        PhoneEvent::Answered { .. } => None,
         PhoneEvent::Held { .. } => live(WS_CHANGE_HELD),
         PhoneEvent::Resumed { .. } => live(WS_CHANGE_RESUMED),
         PhoneEvent::RemoteHold { .. } => live(WS_CHANGE_REMOTE_HELD),
