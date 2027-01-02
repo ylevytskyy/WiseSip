@@ -22,7 +22,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${WISESIP_DOTNET_IMAGE:-wisesip-dotnet:latest}"
 PLATFORM=linux/arm64
+# The library's folder: of the container, or of the Linux machine that scripts/check-sdk.sh runs this script on directly.
 RID=linux-arm64
+[[ "${WISESIP_IN_DOTNET_CONTAINER:-}" != 1 || "$(uname -m)" != x86_64 ]] || RID=linux-x64
 
 with_testproxy=0
 if [[ "${1:-}" == "--with-testproxy" ]]; then

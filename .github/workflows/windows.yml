@@ -1,17 +1,24 @@
 # The Core and the C# SDK on Windows (plan M8.5 and M8.6, decision D1 option a).
+# For every pull request, and for main (so that pull requests find a warm cache).
 # Written on a Mac, with no Windows machine in reach: a run on GitHub is its only proof.
 name: windows
 
 on:
+  pull_request:
   push:
-    branches: [feat/platform-sdks, feat/dotnet-demo]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   windows:
+    name: windows # main's merge rule names the jobs: a new name here needs a new rule there
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -19,18 +26,36 @@ jobs:
         shell: bash
     env:
       CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: 1.101.0 # pinned, as in core.yml
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned by commit: a tag can be moved to other code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
 
-      - uses: actions/setup-dotnet@v6
+      # Saved on main only (the last step): each pull request starts from main's.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            windows-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: platforms/dotnet/samples/global.json
 
       # The runner's C compiler is MSVC: the layout file is made with it, from the same layout.c as scripts/abi-layout.sh.
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       # Root cause of every failed run since 2026-11-24: bash steps run in Git Bash, whose PATH starts with
       # C:\Program Files\Git\usr\bin, so rustc's "link.exe" is the GNU coreutils link (it makes hard links), not MSVC link.exe.
@@ -73,7 +98,7 @@ jobs:
         run: |
           mkdir -p .logs
           cargo test -p wisesip-abi --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
-          grep -q 'CONFORMANCE TOTAL pass=17 skip=0 fail=0' .logs/windows-abi-test.log
+          scripts/conformance-total.sh .logs/windows-abi-test.log conformance/scenarios conformance/bridge conformance/messages
 
       - name: Core tests, test proxy
         run: |
@@ -123,22 +148,35 @@ jobs:
             dotnet test "tests/$project/$project.csproj" --logger "console;verbosity=detailed" --logger "trx;LogFileName=$project.trx" \
               --results-directory "$GITHUB_WORKSPACE/.logs/dotnet-results" 2>&1 | tee -a "$GITHUB_WORKSPACE/.logs/windows-dotnet-test.log"
           done
-          grep -q 'CONFORMANCE TOTAL pass=15 skip=0 fail=0' "$GITHUB_WORKSPACE/.logs/windows-dotnet-test.log"
+          cd "$GITHUB_WORKSPACE"
+          scripts/conformance-total.sh .logs/windows-dotnet-test.log conformance/scenarios conformance/bridge
 
       - name: Upload the library and the test results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wisesip-win-x64
           if-no-files-found: error
+          retention-days: 7
           include-hidden-files: true # .logs/ is a hidden directory; the action skips hidden files by default
           path: |
             platforms/dotnet/artifacts/native/win-x64/wisesip_native.dll
             target/abi-layout.txt
             .logs/
 
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+
   # The .NET demo for Windows, in its own job so a Core test failure in the job above does not hide whether it builds.
   demo:
+    name: windows demo
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -146,18 +184,36 @@ jobs:
         shell: bash
     env:
       CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: 1.101.0 # pinned, as in core.yml
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned by commit: a tag can be moved to other code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
 
-      - uses: actions/setup-dotnet@v6
+      # Saved on main only (the last step): each pull request starts from main's.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-demo-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            windows-demo-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: platforms/dotnet/samples/global.json
 
       # The runner's C compiler is MSVC: the layout file is made with it, from the same layout.c as scripts/abi-layout.sh.
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       # Root cause of every failed run since 2026-11-24: bash steps run in Git Bash, whose PATH starts with
       # C:\Program Files\Git\usr\bin, so rustc's "link.exe" is the GNU coreutils link (it makes hard links), not MSVC link.exe.
@@ -211,11 +267,22 @@ jobs:
 
       - name: Upload the demo
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: demo-win-x64
           if-no-files-found: warn
+          retention-days: 7
           include-hidden-files: true
           path: |
             artifacts/demo-win-x64/
             .logs/
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-demo-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}

@@ -17,8 +17,8 @@
     <Compile Include="../../src/WiseSip.Windows/Media/BridgeMedia.cs;../../src/WiseSip.Windows/Media/MediaController.cs;../../src/WiseSip.Windows/Media/IDrivers.cs;../../src/WiseSip.Windows/Media/DeviceInput.cs" LinkBase="Media" />
   </ItemGroup>
   <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
-    <!-- The native library scripts/dotnet.sh built; a missing file fails the build, loudly. -->
-    <None Include="../../artifacts/native/linux-arm64/libwisesip_native.so" Link="libwisesip_native.so" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The native library scripts/dotnet.sh built, for this machine's processor; a missing file fails the build, loudly. -->
+    <None Include="../../artifacts/native/linux-$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())/libwisesip_native.so" Link="libwisesip_native.so" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
     <!-- The library the Windows workflow built (cargo build of wisesip-abi, release profile); a missing file fails the build, loudly. -->
