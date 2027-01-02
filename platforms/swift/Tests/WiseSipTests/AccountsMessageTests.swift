@@ -201,7 +201,10 @@ private final class MadeWith: @unchecked Sendable {
         #expect(await settle { phoneB.incomingCall != nil }, "no call rang")
         let far = try #require(phoneB.incomingCall)
         try far.answer(video: false)
-        #expect(await settle { call.state == .active && far.state == .active && call.mode != .idle && far.mode != .idle })
+        // Each call takes the sound when it becomes active, and the other is held a moment later: wait for that, too.
+        #expect(
+            await settle { call.state == .active && far.state == .active && Set([call.mode, far.mode]) == [.private, .held] },
+            "the calls did not settle")
         let (stateA, modeA, stateB, modeB) = (call.state, call.mode, far.state, far.mode)
         // The log reads `events` on a task of its own, so it may lag behind what the calls show: take the snapshot of the
         // events only when the newest mode event of each call is the mode the call has.
