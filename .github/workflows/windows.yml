@@ -97,7 +97,7 @@ jobs:
         timeout-minutes: 25
         run: |
           mkdir -p .logs
-          cargo test -p wisesip-abi --release --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
+          cargo test -p wisesip-abi --release --no-fail-fast --no-default-features --features wisesip-abi/tls,wisesip-abi/e2e,wisesip-abi/srtp,wisesip-abi/dtls -- --nocapture 2>&1 | tee .logs/windows-abi-test.log
           scripts/conformance-total.sh .logs/windows-abi-test.log conformance/scenarios conformance/bridge conformance/messages
 
       - name: Core tests, test proxy

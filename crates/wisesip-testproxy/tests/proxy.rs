@@ -388,16 +388,17 @@ fn a_route_added_by_hand_sends_requests_for_that_user_to_the_given_address() {
 #[test]
 fn an_answer_goes_back_to_where_a_request_with_rport_came_from() {
     let proxy = TestProxy::start(0).unwrap();
-    let new = || {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let wait = Some(Duration::from_millis(500));
-        socket.set_read_timeout(wait).unwrap();
-        socket
-    };
+    let new = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let (caller, named, callee) = (new(), new(), new());
     proxy.add_route("callee", callee.local_addr().unwrap());
     let port = named.local_addr().unwrap().port();
     let options = raw("OPTIONS", "sip:callee@x", Some("<sip:callee@x>"), "", port);
+    // What must come may take long on a busy machine.
+    let wait = |socket: &std::net::UdpSocket, ms| {
+        let time = Some(Duration::from_millis(ms));
+        socket.set_read_timeout(time).unwrap();
+    };
+    wait(&callee, 10_000);
     let mut buf = [0u8; 2048];
     for rport in [true, false] {
         let request = match rport {
@@ -416,6 +417,8 @@ fn an_answer_goes_back_to_where_a_request_with_rport_came_from() {
             true => (&caller, &named),
             false => (&named, &caller),
         };
+        wait(gets, 10_000);
+        wait(not, 500);
         assert!(gets.recv_from(&mut buf).is_ok(), "rport: {rport}");
         assert!(not.recv_from(&mut buf).is_err(), "rport: {rport}");
     }

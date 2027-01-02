@@ -99,7 +99,11 @@ private final class Flag: @unchecked Sendable {
             _ = await accounts.stop()
         }
         await far.stop()
-        await until({ events.contains { $0.hasPrefix("mode idle") } }, tries: 500)
+        // The reader is slow: the end has been read when a call event comes after the idle.
+        await until {
+            guard let idle = events.lastIndex(of: "mode idle \(call.id)") else { return false }
+            return events[idle...].contains("call \(call.id)")
+        }
         try await Task.sleep(for: .milliseconds(300))  // anything that wrongly follows the end would be read by now
         reading.cancel()
 
