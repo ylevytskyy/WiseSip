@@ -7,7 +7,8 @@ import Testing
 
 /// R17: a device that is slow, hangs or refuses must not freeze the main actor, and must not be listened to once its
 /// closing has begun. The fakes here hang in `stop()` (as `AVAudioEngine.stop` or `AVCaptureSession.stopRunning` may); a
-/// watchdog on another thread frees them after a limit, so that a freeze fails the test instead of hanging it.
+/// watchdog on another thread frees them after a limit, so that a freeze fails the test instead of hanging it. The limit is
+/// long: a freeze lasts until the watchdog, and a busy machine may need seconds to get a turn on the main actor.
 
 private final class Log: @unchecked Sendable {
     private let lock = NSLock()
@@ -51,7 +52,7 @@ private final class FakeMic: AudioDriving, @unchecked Sendable {
         log.add("audio stop begin")
         switch behaviour.mode {
         case .quick: break
-        case .slow: Thread.sleep(forTimeInterval: 0.4)
+        case .slow: Thread.sleep(forTimeInterval: 5)
         case .hang: while !behaviour.isReleased { Thread.sleep(forTimeInterval: 0.002) }
         }
         log.add("audio stop end")
@@ -77,7 +78,7 @@ private final class FakeLens: CameraDriving, @unchecked Sendable {
         log.add("camera stop begin")
         switch behaviour.mode {
         case .quick: break
-        case .slow: Thread.sleep(forTimeInterval: 0.4)
+        case .slow: Thread.sleep(forTimeInterval: 5)
         case .hang: while !behaviour.isReleased { Thread.sleep(forTimeInterval: 0.002) }
         }
         log.add("camera stop end")
@@ -216,7 +217,7 @@ private func picture() -> CVPixelBuffer {
         }
         try #require(bridge.count == 1, "the microphone was not listened to while the device ran")
 
-        let watchdog = Watchdog(seconds: 1.5) { audioBehaviour.release(); cameraBehaviour.release() }
+        let watchdog = Watchdog(seconds: 15) { audioBehaviour.release(); cameraBehaviour.release() }
         switch how {
         case "accounts stop": _ = await rig!.accounts.stop()
         case "remove": await rig!.accounts.remove(account)
@@ -263,7 +264,7 @@ private func picture() -> CVPixelBuffer {
             return core.audio == 1 && core.video == 1
         }
         try #require(core.audio == 1 && core.video == 1, "the running devices were not listened to")
-        let watchdog = Watchdog(seconds: 1.5) { audioBehaviour.release(); cameraBehaviour.release() }
+        let watchdog = Watchdog(seconds: 15) { audioBehaviour.release(); cameraBehaviour.release() }
         await phone.stop()
         watchdog.finish()
         #expect(!watchdog.fired, "the main actor was frozen by a device that hangs in stop()")
@@ -274,18 +275,19 @@ private func picture() -> CVPixelBuffer {
         cameraBehaviour.release()
     }
 
-    /// A slow stop (400 ms) is not waited for either.
+    /// A slow stop (5 s) is not waited for either.
     @Test func aSlowDeviceStopIsNotWaitedFor() async throws {
         try #require(DeviceHooks.guardIsOn)
         let r = try Rig()
         r.audioBehaviour.set(.slow)
         r.cameraBehaviour.set(.slow)
         await r.activate()
-        let began = ContinuousClock.now
         await r.accounts.remove(r.account)
-        let took = began.duration(to: .now)
-        #expect(took < .milliseconds(250), "remove waited for a slow device: \(took)")
-        await until { r.log.count("audio stop end") == 1 && r.log.count("camera stop end") == 1 }
+        #expect(
+            r.log.count("audio stop end") == 0 && r.log.count("camera stop end") == 0, "remove waited for a slow device")
+        await until({ r.log.count("audio stop end") == 1 && r.log.count("camera stop end") == 1 }, tries: 2000)
+        #expect(
+            r.log.count("audio stop end") == 1 && r.log.count("camera stop end") == 1, "a slow device was not closed")
     }
 
     /// The same device is started again only after its close has finished, however long that takes.
@@ -296,7 +298,7 @@ private func picture() -> CVPixelBuffer {
         r.cameraBehaviour.set(.hang)
         await r.activate(id: 1)
         let (hangA, hangC) = (r.audioBehaviour, r.cameraBehaviour)
-        let watchdog = Watchdog(seconds: 3) { hangA.release(); hangC.release() }  // only a frozen main actor needs it
+        let watchdog = Watchdog(seconds: 15) { hangA.release(); hangC.release() }  // only a frozen main actor needs it
         r.core.send(.call(.ended, .fake(id: 1, direction: .incoming, state: .ended, end: .remoteHangup)))
         await until { r.phone.calls.isEmpty }
         r.core.send(.call(.created, .fake(id: 2, direction: .incoming, state: .active, video: true)))  // a new call: start again

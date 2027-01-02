@@ -1,0 +1,92 @@
+# The Swift, Kotlin, .NET and Python SDKs on the test proxy, for every pull request and for main (so that pull requests find
+# a warm cache). What each job does: scripts/check-sdk.sh. The .NET SDK on Windows: windows.yml.
+name: sdks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sdk:
+    name: sdk ${{ matrix.sdk }} # main's merge rule names the jobs: a new name here needs a new rule there
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false # each SDK tells its own result
+      matrix:
+        include:
+          - { sdk: swift, machine: xcode-27 }
+          - { sdk: kotlin, machine: ubuntu-24.04 }
+          - { sdk: dotnet, machine: ubuntu-24.04 }
+          - { sdk: python, machine: ubuntu-24.04 }
+    env:
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: 1.101.0 # pinned, as in core.yml
+    steps:
+      # Actions are pinned by commit: a tag can be moved to other code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+
+      # Saved on main only (the last step): each pull request starts from main's.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+            target
+          key: sdk-${{ matrix.sdk }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            sdk-${{ matrix.sdk }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Xcode
+        if: matrix.sdk == 'swift'
+        run: |
+          echo "DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer swift --version
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.sdk == 'dotnet'
+        with:
+          global-json-file: platforms/dotnet/samples/global.json
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.sdk == 'python'
+        with:
+          version: 0.14.0
+          enable-cache: false
+
+      - name: The scripts' own tests
+        run: scripts/tests/conformance-total.sh && scripts/tests/check-sdk.sh
+
+      - name: ${{ matrix.sdk }}
+        run: scripts/check-sdk.sh ${{ matrix.sdk }}
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+            target
+          key: sdk-${{ matrix.sdk }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}

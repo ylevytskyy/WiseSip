@@ -21,7 +21,8 @@ is project facts only.
 ## Commands
 - Test the Core: `cargo test --workspace --release` (2027-01-02: 2,364 passed, 16 ignored); it needs the H.264 streams and JM (`scripts/h264/`)
 - What a pull request checks: `scripts/check-core.sh [fmt|lint|deps|tests]`, without the tests that read those streams
-  (`scripts/core-tests-left-out.txt`: a new test of that kind is added there by its name)
+  (`scripts/core-tests-left-out.txt`: a new test of that kind is added there by its name), and
+  `scripts/check-sdk.sh swift|kotlin|dotnet|python`: the SDK's tests on the test proxy, every scenario file of its runner played
 - Full MVP gate: `scripts/verify-mvp.sh`; other gates `scripts/verify-*.sh` (SDKs, macOS sample,
   Linux, Python, gateway image)
 - Live NAT and ICE checks, in Docker networks of their own: `scripts/verify-nat.sh <stage>...` (`docs/nat.md`)
@@ -43,8 +44,8 @@ is project facts only.
   Practical crates (tokio, serde, tracing) are allowed (ADR 0004).
 - Test PBX accounts `1001`/`test1001` and `1003`/`test1003`; `1002` is WebRTC-only.
   The messengers use `1221`–`1224` (`test<n>`) over TLS on port 5071 (CA `docker/asterisk/tls/ca.pem`, git-ignored).
-- `.github/workflows/windows.yml` was written on a Mac; a run on GitHub is the only proof of the Windows parts. It starts by hand
-  (`gh workflow run windows.yml --ref <branch>`) and on a push to `feat/platform-sdks` or `feat/dotnet-demo`.
+- `.github/workflows/windows.yml` was written on a Mac; a run on GitHub is the only proof of the Windows parts. It starts
+  on every pull request, on `main`, and by hand for a branch without one (`gh workflow run windows.yml --ref <branch>`).
 - Push gateway secrets (APNs `.p8`, FCM) go into `docker/gateway/secrets/`, which is gitignored
   (`docs/push.md`).
 - The Expo sample (`platforms/expo/wise_sip_demo`) must have every feature of the macOS demo (`platforms/swift/Examples/WiseSipDemo`): a gap is a bug, not scope creep. Change Expo first or both. Making Expo the primary sample is undecided: ask before restructuring docs or scripts around it.
@@ -52,8 +53,8 @@ is project facts only.
 
 ## Delivery
 - Git: base branch and diff base `origin/main` (public repo `ylevytskyy/WiseSip`); work on a feature branch and merge into `main` through a PR, never commit to `main` directly
-- CI on every pull request: `.github/workflows/core.yml` (the Core on Linux). By hand, or on a push to two old branches: `.github/workflows/windows.yml` (the Core's C ABI,
-  the .NET SDK and the .NET demo on Windows); last green on 2026-12-31 (`96f62890`)
+- CI on every pull request: `.github/workflows/core.yml` (the Core on Linux), `sdks.yml` (the Swift, Kotlin, .NET and Python SDKs), `windows.yml` (the Core's C ABI,
+  the .NET SDK and the .NET demo on Windows). `main` refuses a merge until all ten jobs are green; its rule names them, so a renamed job needs a new rule
 - Release: unknown (no publishing config found)
 - Deploy target: push gateway Docker image (`docker/gateway`, `scripts/verify-gateway-image.sh`), host unknown; SDKs not published
 - Environments: local Docker test PBX (`docker/asterisk`); others unknown
